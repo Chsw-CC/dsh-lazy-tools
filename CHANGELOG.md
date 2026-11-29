@@ -12,7 +12,11 @@
   when the question was about tools. The section is omitted unless the query
   matched a skill or the skill provider failed.
 
-Tests 58 -> 60.
+- **A parallel-call regression test pins the depth frame.** Eight sibling nested
+  calls on one agent all run at depth 2 instead of stacking a shared counter, so a
+  fan-out of nested tool calls cannot trip the nesting guard on its own.
+
+Tests 58 -> 61.
 
 ## 0.4.4
 

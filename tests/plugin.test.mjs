@@ -292,6 +292,30 @@ test('the nesting guard also covers calls made without an agent object', async (
   }
 })
 
+test('parallel nested calls on one agent get independent depth frames', async () => {
+  const toolbox = mount()
+  const agent = makeAgent('agent-parallel')
+  let expanded = false
+  globalThis.__reenter = async () => {
+    if (expanded) return
+    expanded = true
+    const children = await Promise.all(Array.from({ length: 8 }, (_, index) => (
+      toolbox.execute({ action: 'call', tool: 'read', arguments: { path: 'p' + index } }, makeExec(agent))
+    )))
+    assert.equal(children.length, 8)
+    assert.equal(children.every(child => child.ok), true,
+      'siblings share a depth, not a counter: eight of them are depth 2, not depth 9')
+  }
+  try {
+    prepared.length = 0
+    const result = await toolbox.execute({ action: 'call', tool: 'read', arguments: { path: 'outer' } }, makeExec(agent))
+    assert.equal(result.ok, true)
+    assert.equal(prepared.length, 9, 'every parallel dispatch reached the pipeline')
+  } finally {
+    delete globalThis.__reenter
+  }
+})
+
 // --- robustness of the call and listing paths -------------------------------
 
 test('call forwards a nested concludesTurn marker to the outer result', async () => {
