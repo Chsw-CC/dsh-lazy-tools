@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.4
+
+- **A nested `concludesTurn` now reaches the outer result.** A tool called through
+  `call` that ended its turn returned success, but the toolbox dropped the marker,
+  so the loop ran another model step it had been told to skip. `callTool` now calls
+  `exec.concludeTurn()` when the nested result carries the flag; ordinary calls are
+  unchanged.
+- Reachable only once `call` actually dispatches, which 0.4.3 fixed.
+
+Tests 56 -> 58.
+
 ## 0.4.3
 
 Real-runtime compatibility fix found by running the plugin inside an actual
