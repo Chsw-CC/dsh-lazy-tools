@@ -52,7 +52,7 @@ mock.module('@deepseek-ai/dsh-tools/pipeline', () => ({
       if (globalThis.__nestedFails === true) {
         return { isError: true, error: { message: 'invalid arguments' }, content: [] }
       }
-      return nestedOutcome
+      return globalThis.__nestedConcludes === true ? { ...nestedOutcome, concludesTurn: true } : nestedOutcome
     }
   },
   toolErrorMessage: error => (error instanceof Error ? error.message : String(error)),
@@ -88,6 +88,8 @@ function makeExec(agent) {
     signal: new AbortController().signal,
     toolSet: undefined,
     deferred: [],
+    concluded: 0,
+    concludeTurn() { this.concluded++ },
     deferContext(message) { this.deferred.push(message) },
   }
 }
@@ -277,6 +279,26 @@ test('a tool that calls back into the toolbox hits the nesting guard', async () 
 })
 
 // --- robustness of the call and listing paths -------------------------------
+
+test('call forwards a nested concludesTurn marker to the outer result', async () => {
+  const toolbox = mount()
+  const exec = makeExec(makeAgent())
+  globalThis.__nestedConcludes = true
+  try {
+    const result = await toolbox.execute({ action: 'call', tool: 'read', arguments: { path: 'a' } }, exec)
+    assert.equal(result.ok, true)
+    assert.equal(exec.concluded, 1, 'the outer turn ends when the nested tool ended it')
+  } finally {
+    delete globalThis.__nestedConcludes
+  }
+})
+
+test('an ordinary call leaves the turn open', async () => {
+  const toolbox = mount()
+  const exec = makeExec(makeAgent())
+  await toolbox.execute({ action: 'call', tool: 'read', arguments: {} }, exec)
+  assert.equal(exec.concluded, 0)
+})
 
 test('call accepts an argument object sent as a JSON string', async () => {
   const toolbox = mount()
