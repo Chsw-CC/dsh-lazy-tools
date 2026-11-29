@@ -278,6 +278,20 @@ test('a tool that calls back into the toolbox hits the nesting guard', async () 
   }
 })
 
+test('the nesting guard also covers calls made without an agent object', async () => {
+  const toolbox = mount()
+  globalThis.__reenter = () => toolbox.execute({ action: 'call', tool: 'read', arguments: {} }, makeExec(undefined))
+  try {
+    await assert.rejects(
+      () => toolbox.execute({ action: 'call', tool: 'read', arguments: {} }, makeExec(undefined)),
+      /nesting limit reached/,
+      'the depth comes from the async call chain, not from a WeakMap key',
+    )
+  } finally {
+    delete globalThis.__reenter
+  }
+})
+
 // --- robustness of the call and listing paths -------------------------------
 
 test('call forwards a nested concludesTurn marker to the outer result', async () => {
@@ -368,6 +382,20 @@ test('run_code stays eager in PTC compositions that provide it', () => {
   handlers.get('tools/change')?.()
   step(agent)
   assert.deepEqual(restricted[0].allow, ['toolbox', 'read', 'bash', 'run_code'])
+})
+
+test('a tool-only query does not print an empty skill section', async () => {
+  const ctx = makeContext()
+  ctx.get = key => (key === 'skills'
+    ? { list: async () => [{ name: 'pdf', description: 'Read and write PDF files.' }] }
+    : undefined)
+  definitions = liveDefinitions()
+  registered.length = 0
+  apply(ctx, {})
+  const toolbox = registered.at(-1)
+  const result = await toolbox.execute({ action: 'list', query: 'mcp_github' }, makeExec(undefined))
+  assert.ok(result.text.startsWith('Tools ('), result.text.slice(0, 80))
+  assert.equal(result.text.includes('Skills ('), false, 'the question named tools, not skills')
 })
 
 test('skills:false disables the skill action and its guide line', async () => {
