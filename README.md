@@ -89,6 +89,8 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
+
+**提示词里点名调用的工具必须留在 `eager` 里。** 有些插件会往系统提示词里写“先调 `send_meme`”这类指令；这些工具一旦被收窄，模型按提示词直接调用会解析不到，只能先 `list` 再 `call`，反而多付一次往返。把这类工具加进 `eager`（常见的有 `send_meme`、`session_dm_send`、`generate_image`），其余长尾继续留在工具箱。
 `keep` 是它的旧拼写，仍然可读。
 
 ## 动作
