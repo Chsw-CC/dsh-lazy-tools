@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.5
+
+- **The nesting guard now follows the async call chain.** Depth was a `WeakMap`
+  keyed by `exec.agent`, so any embedding that called the toolbox without an
+  agent object had no guard at all — a tool that called back into the toolbox
+  could recurse until the request died. `AsyncLocalStorage` carries the depth
+  through every await, with or without an agent.
+- **A tool-only `list` query no longer prints an empty skill section.** A query
+  naming tools answered `Skills (0): (none)`, which reads as "no skills exist"
+  when the question was about tools. The section is omitted unless the query
+  matched a skill or the skill provider failed.
+
+Tests 58 -> 60.
+
 ## 0.4.4
 
 - **A nested `concludesTurn` now reaches the outer result.** A tool called through
