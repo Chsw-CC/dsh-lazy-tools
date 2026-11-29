@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.3
+
+Real-runtime compatibility fix found by running the plugin inside an actual
+`@deepseek-ai/dsh@0.2.2-rc.5` tool pipeline instead of the test double.
+
+- **`call` now hands the pipeline an argument object, not a JSON string.** The real
+  `pipeline.prepare()` validates its input envelope and rejects a string field
+  (`invalid arguments: "arguments" must be an object`), so every `toolbox` call
+  failed at dispatch on the real runtime even though the mocked pipeline accepted
+  the string. The object is passed verbatim; models that send a JSON *string* are
+  still parsed first, so both forms work.
+- **Both test doubles and assertions updated** to pin the object contract, which is
+  what the real registry verifies.
+- Verified against a real `ToolsService` + real native executor + 40 registered
+  tools: view narrowed to 8 core tools + `toolbox`, `list` 1.2k tokens for 40 tools,
+  `schema`, `call` (object and string forms), core-tool dispatch, and the
+  closest-name error all behave as documented.
+
+Tests stay at 56.
+
 ## 0.4.2
 
 Reliability fix for the last-resort prefix-group tier. Rendering was correct, but the
