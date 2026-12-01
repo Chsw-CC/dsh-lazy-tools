@@ -206,18 +206,38 @@ test('call dispatches a deferred tool with the parent token', async () => {
   assert.equal(prepared[0].agent, exec.agent)
 })
 
-test('a rejected call answers with the schema that would have fixed it', async () => {
+test('a rejected call is a real tool error carrying the schema that would have fixed it', async () => {
   const toolbox = mount()
   globalThis.__nestedFails = true
   try {
-    const result = await toolbox.execute({ action: 'call', tool: 'read', arguments: { wrong: 1 } }, makeExec(undefined))
-    assert.equal(result.ok, false)
-    assert.ok(result.text.includes('invalid arguments'))
-    assert.ok(result.text.includes('Parameters of read'), 'the retry needs no extra request')
-    assert.ok(result.text.includes('"path"'))
+    await assert.rejects(
+      () => toolbox.execute({ action: 'call', tool: 'read', arguments: { wrong: 1 } }, makeExec(undefined)),
+      error => {
+        assert.ok(error.message.includes('invalid arguments'))
+        assert.ok(error.message.includes('Parameters of read'), 'the retry needs no extra request')
+        assert.ok(error.message.includes('"path"'))
+        return true
+      }
+    )
   } finally {
     delete globalThis.__nestedFails
   }
+})
+
+test('call without arguments is rejected at the wrapper, not by the inner tool', async () => {
+  const toolbox = mount()
+  await assert.rejects(
+    () => toolbox.execute({ action: 'call', tool: 'read' }, makeExec(undefined)),
+    /WITHOUT a valid "arguments" field/
+  )
+})
+
+test('schema accepts the tools array as a JSON string', async () => {
+  const toolbox = mount()
+  const result = await toolbox.execute({ action: 'schema', tools: '["read"]' }, makeExec(undefined))
+  assert.equal(result.ok, true)
+  assert.ok(result.text.includes('"name": "read"'))
+  assert.ok(!result.text.includes('unknown tool'))
 })
 
 test('an unknown tool names its closest matches instead of sending the model to list', async () => {
