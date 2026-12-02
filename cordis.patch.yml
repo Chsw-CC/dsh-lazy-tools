@@ -3,4 +3,4 @@
 # from the composition, so every plugin keeps its own settings.
 - insert:
     - id: dsh-lazy-tools
-      name: dsh-lazy-tools
+      name: "@chsw/dsh-lazy-tools"
