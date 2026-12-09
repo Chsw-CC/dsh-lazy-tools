@@ -164,6 +164,8 @@ test('a plugin installed later is classified from its description, without a new
     { name: 'brand_new_paint', description: 'Render an interactive UI card inside the conversation.', parameters: {} },
     { name: 'history_fold', description: 'Compress a range of history into a summary when the context grows.', parameters: {} },
     { name: 'optional_extra', description: 'Generate a picture from a prompt.', parameters: {} },
+    { name: 'compress_image', description: 'Compress a PNG image to a smaller file.', parameters: {} },
+    { name: 'summary_report', description: 'Summarize the document for a report.', parameters: {} },
   ])
   handlers.get('tools/change')?.()
   const agent = makeAgent('agent-late-plugin')
@@ -171,7 +173,9 @@ test('a plugin installed later is classified from its description, without a new
   const allow = restricted.at(-1).allow
   assert.ok(allow.includes('brand_new_paint'), 'a UI tool installed later must paint without a release')
   assert.ok(allow.includes('history_fold'), 'a compression tool installed later must fold without a release')
-  assert.ok(!allow.includes('optional_extra'), 'a feature tool is still optional')
+  for (const name of ['optional_extra', 'compress_image', 'summary_report']) {
+    assert.ok(!allow.includes(name), name + ' is a feature tool and must stay in the toolbox')
+  }
   assert.ok(toolbox !== undefined)
 })
 

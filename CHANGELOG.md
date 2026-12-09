@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.10
+
+- **Compression classification no longer catches file compression.** A tool
+  named `compress_image` or described as “compress a PNG” stays in the toolbox;
+  only names that mean context compaction (`compress`, `decompress`,
+  `compact`, `*_context`, `*_history`, `fold_history`) and descriptions that
+  tie compression to conversation/context/history are eager. Prevents an
+  optional image tool from becoming a permanent schema.
+
 ## 0.4.9
 
 - **Structural tools are classified at runtime, not at release time.** When a
