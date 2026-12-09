@@ -93,6 +93,8 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 **提示词里点名调用的工具必须留在 `eager` 里。** 有些插件会往系统提示词里写“先调 `send_meme`”这类指令；这些工具一旦被收窄，模型按提示词直接调用会解析不到，只能先 `list` 再 `call`，反而多付一次往返。把这类工具加进 `eager`（常见的有 `send_meme`、`session_dm_send`、`generate_image`），其余长尾继续留在工具箱。
 `keep` 是它的旧拼写，仍然可读。
 
+**UI 类和上下文压缩类插件的工具默认放行。** 生成式 UI 插件（`render_ui`、`ui_render`、`sidebar_open` 等）靠工具调用出画面，压缩插件（`compress`、`decompress`、`mark_compress_point` 等）靠模型主动调用来折叠历史；这些名字已包含在默认 `eager` 集合里。如果你把 `eager` 改成自定义列表，记得把它们一起带上，否则插件会“装了但没反应”。
+
 ## 动作
 
 | action | 参数 | 结果 |
