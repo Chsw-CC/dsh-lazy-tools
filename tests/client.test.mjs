@@ -27,6 +27,7 @@ test('client entry registers a Settings section and its dictionaries', () => {
   assert.deepEqual(loaded.inject, ['slots', 'locale', 'configForms', 'remote.pluginInventory'])
 
   const registrations = []
+  const injected = []
   const dictionaries = []
   const ctx = {
     effect: factory => factory(),
@@ -36,16 +37,38 @@ test('client entry registers a Settings section and its dictionaries', () => {
       resolveText: text => String(text),
     },
     slots: {
-      inject: (_slot, register) => { register(); return () => {} },
+      inject: (slot, register) => { injected.push(slot); register(); return () => {} },
       register: (options, component) => { registrations.push({ options, component }); return () => {} },
     },
-    configForms: { get: id => ({ id }) },
+    configForms: { get: id => ({ id, getSnapshot: () => ({ status: 'ready', writable: true }), subscribe: () => () => {} }) },
     remote: { pluginInventory: { list: async () => ({ ok: true, value: { entries: [] } }) } },
   }
   loaded.apply(ctx)
   assert.equal(dictionaries.length, 1)
+  assert.equal(injected.length, 1, 'the page waits for the slot the plugins page declares')
+  assert.equal(injected[0], 'plugins.bundle.config')
   assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].options.name, 'settings.section')
-  assert.equal(registrations[0].options.id, 'lazy-tools')
+  assert.equal(registrations[0].options.name, 'plugins.bundle.config')
+  assert.equal(registrations[0].options.key, '@chsw/dsh-lazy-tools')
   assert.equal(typeof registrations[0].component, 'function')
+})
+
+test('the form is read from the first namespace the Host serves', () => {
+  const asked = []
+  const forms = {
+    '@chsw/dsh-lazy-tools': { getSnapshot: () => ({ status: 'unavailable' }), subscribe: () => () => {} },
+    'dsh-lazy-tools': { getSnapshot: () => ({ status: 'ready', writable: true }), subscribe: () => () => {} },
+  }
+  const ctx = {
+    effect: factory => factory(),
+    locale: { register: () => () => {}, bind: () => key => key, resolveText: text => String(text) },
+    slots: { inject: (_slot, register) => { register(); return () => {} }, register: () => () => {} },
+    configForms: {
+      get: id => { asked.push(id); return forms[id] },
+    },
+    remote: { pluginInventory: { list: async () => ({ ok: true, value: { entries: [] } }) } },
+  }
+  const module = factory(() => React)
+  module.apply(ctx)
+  assert.deepEqual(asked, ['@chsw/dsh-lazy-tools', 'dsh-lazy-tools'], 'both candidates are probed')
 })

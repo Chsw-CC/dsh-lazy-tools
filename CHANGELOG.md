@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.1
+
+- **The inclusion page moves to the Plugins page.** A plugin's own configuration
+  belongs on the Plugins page, not in Settings: the page now registers into
+  `plugins.bundle.config`, keyed by the bundle package. The Settings slot it used
+  before was declared by a page that reads its form from the same namespace it
+  was supposed to fill, so it rendered "this deployment exposes no editable
+  configuration".
+
+- **The generated form is no longer withdrawn.** `settings.configure({ auto: false })`
+  removes the namespace from the Host's settings describe, which is exactly the
+  namespace the custom page reads its form from - the page could never load.
+  The flag is gone, so the namespace stays served and the volatile
+  `includePlugins` field remains writable.
+
+- **The page degrades instead of throwing.** An undefined form now renders the
+  unavailable notice, and the entry probes both the package name and the patch id
+  for its namespace, because either can be the loader entry id a profile uses.
+
 ## 1.0.0
 
 - **Image-returning tools are classified and kept eager.** `toolbox` answers
