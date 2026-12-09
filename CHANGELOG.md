@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.0
+
+- **A sidebar control panel chooses which tool groups stay eager.** The panel is
+  served over HTTP at the deployment's own origin and works without the Settings
+  framework: no client bundle, no slot registration, no config form. Each group
+  (`ui_*`, `univer_*`, `ego_*`, …) shows its tool count and the schema tokens it
+  costs, and a two-way switch moves it between eager and the toolbox.
+
+- **The selection is a file, not a patch edit.** It is stored under the DSH home
+  as `plugins-data/dsh-lazy-tools/eager.json` and merged over the configured
+  `eager` list when a view is installed. Rewriting a user's Cordis patch would
+  reorder a file the deployment owns; a separate file leaves the composition
+  intact and makes the choice reversible by deleting it.
+
+- **A change applies to new sessions, never mid-conversation.** The visible tool
+  surface is the cached prompt prefix, so rewriting it in place would re-price
+  every request in the running session.
+
 ## 1.0.1
 
 - **The inclusion page moves to the Plugins page.** A plugin's own configuration
