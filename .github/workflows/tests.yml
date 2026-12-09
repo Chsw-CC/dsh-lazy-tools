@@ -30,8 +30,11 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Install config schema runtime
+        run: npm install --no-save --no-package-lock @deepseek-ai/schemastery@3.19.0
+
       - name: Syntax check
-        run: node --check lib/index.js && node --check lib/catalog.js
+        run: node --check lib/index.js && node --check lib/catalog.js && node --check lib/client.js
 
       - name: Test suite
         run: bun test tests/

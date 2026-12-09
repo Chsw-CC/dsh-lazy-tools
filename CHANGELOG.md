@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- **Settings → 插件收录 panel.** A new Web Settings section lists the active
+  profile's plugins with checkboxes. Selected plugins are stored as Loader entry
+  ids in the volatile `includePlugins` field, so choosing them does not remount
+  the plugin; the next session's view promotes their tools.
+- **Tools follow plugin name roots.** `dsh-image-gen` promotes `generate_image`
+  and `edit_image`; `dsh-session-dm` promotes `session_dm_send`;
+  `dsh-univer-office` promotes `univer_api`. This is a naming convention, not a
+  registry owner link: unmatched tools stay in the toolbox and can be added
+  explicitly with `eager`.
+- The settings page is shipped as `lib/client.js` through `dsh.client` and
+  `exports["./client"]`; the Host page suppresses the generic generated form
+  with `settings.configure({ auto: false })`.
+- Tests 64 -> 67, including a selected plugin promoting its tools while an
+  unselected plugin stays deferred, a config-schema check for the volatile
+  `includePlugins` field, and a bundle-wiring test for the Settings client entry.
+
 ## 0.4.10
 
 - **Compression classification no longer catches file compression.** A tool

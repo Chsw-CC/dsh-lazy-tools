@@ -20,6 +20,7 @@ function liveDefinitions() {
 }
 
 let definitions = liveDefinitions()
+let loaderEntries = []
 
 mock.module('@deepseek-ai/dsh-tools', () => ({
   defineTool: definition => definition,
@@ -59,7 +60,7 @@ mock.module('@deepseek-ai/dsh-tools/pipeline', () => ({
   executeToolBatch: async () => ({ results: [], additionalContexts: [], concluded: false }),
 }))
 
-const { apply } = await import('../lib/index.js')
+const { apply, Config } = await import('../lib/index.js')
 
 function makeContext() {
   return {
@@ -71,7 +72,7 @@ function makeContext() {
     },
     systemPrompt: { section: section => { sections.push(section); return () => {} } },
     on: (event, handler) => { handlers.set(event, handler) },
-    get: () => undefined,
+    get: key => key === 'loader' && loaderEntries.length > 0 ? { entries: () => loaderEntries } : undefined,
     logger: { warn: () => {} },
     effect: factory => factory(),
   }
@@ -109,6 +110,14 @@ function mount(options) {
 function step(agent) {
   handlers.get('agent/pre-step')({ agent }, () => undefined)
 }
+
+test('config schema keeps includePlugins volatile and accepts eager:false', () => {
+  const parsed = Config({})
+  assert.equal(parsed.toolName, 'toolbox')
+  assert.equal(parsed.autoEager, true)
+  assert.deepEqual(parsed.includePlugins.get(), [])
+  assert.equal(Config({ eager: false }).eager, false)
+})
 
 test('registers exactly one toolbox tool and a stable guide section', () => {
   const toolbox = mount()
@@ -177,6 +186,29 @@ test('a plugin installed later is classified from its description, without a new
     assert.ok(!allow.includes(name), name + ' is a feature tool and must stay in the toolbox')
   }
   assert.ok(toolbox !== undefined)
+})
+
+test('a plugin selected in Settings keeps its tools eager by name roots', () => {
+  loaderEntries = [
+    { id: 'image-gen', options: { name: 'dsh-image-gen' } },
+    { id: 'session-dm', options: { name: 'dsh-session-dm' } },
+  ]
+  const selection = ['image-gen']
+  const agent = makeAgent('agent-selected-plugin')
+  mount({ includePlugins: { get: () => selection } })
+  definitions = liveDefinitions().concat([
+    { name: 'generate_image', description: 'Paint a picture.', parameters: {} },
+    { name: 'edit_image', description: 'Retouch a picture.', parameters: {} },
+    { name: 'session_create', description: 'Create a session.', parameters: {} },
+    { name: 'unrelated_tool', description: 'Something else.', parameters: {} },
+  ])
+  step(agent)
+  const allow = restricted.at(-1).allow
+  assert.ok(allow.includes('generate_image'), 'image tools follow the selected image plugin')
+  assert.ok(allow.includes('edit_image'), 'every image-named tool follows the selected plugin')
+  assert.ok(!allow.includes('session_create'), 'an unselected plugin must not be promoted')
+  assert.ok(!allow.includes('unrelated_tool'), 'unmatched tools stay in the toolbox')
+  loaderEntries = []
 })
 
 test('autoEager: false leaves classification to the explicit eager list', () => {
