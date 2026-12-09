@@ -82,7 +82,8 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - bash
       - todo_write
       - run_code                  # 没有这个工具的部署会自动跳过
-    # eager: []                  # 全部收进工具箱，只留一张 schema
+    # eager: []                  # 显式列表为空；UI/压缩仍由 autoEager 放行；要全收请再设 autoEager:false
+    autoEager: true               # 按工具名/描述自动识别 UI 与上下文压缩工具；false = 只用显式 eager
     catalogDescriptionChars: 96  # 目录每行摘要长度
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
@@ -90,9 +91,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
 
-**UI 类和上下文压缩类插件的工具默认放行。** 生成式 UI 插件（`render_ui`、`ui_render`、`sidebar_open` 等）靠工具调用出画面，压缩插件（`compress`、`decompress`、`mark_compress_point` 等）靠模型主动调用来折叠历史；这些是会话结构性能力，缺了插件会“装了但没反应”，所以包含在默认 `eager` 集合里。
+**UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
-**其余插件不默认收录。** `send_meme`、`session_dm_send`、`generate_image`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。
+**其余插件不默认收录。** `send_meme`、`session_dm_send`、`generate_image`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。要完全关掉自动识别，设 `autoEager: false`。
 `keep` 是 `eager` 的旧拼写，仍然可读。
 
 ## 动作

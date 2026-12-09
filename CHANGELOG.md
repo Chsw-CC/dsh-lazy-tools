@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.9
+
+- **Structural tools are classified at runtime, not at release time.** When a
+  session builds its view, the plugin scans every registered tool's name and
+  description. UI tools (`render_ui`, `ui_*`, `sidebar_*`, “interactive UI”,
+  “UI card”, “sidebar”) and context-compression tools (`compress`,
+  `decompress`, `mark_compress_point`, `acp_status`, `search_context`,
+  “compress”, “fold history”, 压缩/折叠/上下文用量) are kept eager. A UI or
+  compression plugin installed later therefore works without waiting for
+  `dsh-lazy-tools` to add its tool names in a new release.
+- **`autoEager: false`** turns the classifier off and leaves only the explicit
+  `eager` list. Optional feature tools remain in the toolbox either way, so an
+  installed-but-unused plugin contributes no eager schema tokens.
+- Tests 62 -> 64, including a late-installed plugin whose tools are
+  description-only (no recognisable name prefix).
+
 ## 0.4.8
 
 - **UI plugins keep their paint tools eager.** `render_ui`, `validate_dsh_ui`,
