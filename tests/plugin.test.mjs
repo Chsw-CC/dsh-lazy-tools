@@ -130,6 +130,28 @@ test('the eager surface is the core tools, and unknown core names are dropped', 
   assert.deepEqual(restricted[0].allow, ['toolbox', 'read', 'bash'])
 })
 
+test('UI and context-compression tools stay eager by default', () => {
+  const toolbox = mount()
+  definitions = liveDefinitions().concat([
+    { name: 'render_ui', description: 'Render an interactive UI.', parameters: {} },
+    { name: 'ui_render', description: 'Render a UI.', parameters: {} },
+    { name: 'sidebar_open', description: 'Open a file in the sidebar.', parameters: {} },
+    { name: 'mark_compress_point', description: 'Mark a compression point.', parameters: {} },
+    { name: 'compress', description: 'Fold history into a summary.', parameters: {} },
+    { name: 'decompress', description: 'Restore a folded range.', parameters: {} },
+    { name: 'search_context', description: 'Search compressed history.', parameters: {} },
+    { name: 'acp_status', description: 'Show context usage.', parameters: {} },
+  ])
+  handlers.get('tools/change')?.()
+  const agent = makeAgent('agent-ui-compact')
+  step(agent)
+  const allow = restricted.at(-1).allow
+  for (const name of ['render_ui', 'ui_render', 'sidebar_open', 'mark_compress_point', 'compress', 'decompress', 'search_context', 'acp_status']) {
+    assert.ok(allow.includes(name), name + ' must stay directly callable')
+  }
+  assert.ok(toolbox !== undefined)
+})
+
 test('the view is installed once, so the prompt prefix cannot churn', () => {
   const agent = makeAgent()
   mount()

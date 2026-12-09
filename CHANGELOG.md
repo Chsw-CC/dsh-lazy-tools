@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.8
+
+- **UI plugins keep their paint tools eager.** `render_ui`, `validate_dsh_ui`,
+  `ui_render`, `ui_patch`, `ui_render_widget`, `ui_compose` and `sidebar_open`
+  are part of the default eager set. These plugins put a "call this tool" line in
+  their prompt section; narrowing the tool away turned the instruction into a
+  failed call, so the plugin looked installed but never painted.
+- **Context-compression tools keep their fold path reachable.**
+  `mark_compress_point` plus billion-context's `compress`, `decompress`,
+  `search_context` and `acp_status` stay eager. A compressor that has to be
+  discovered through `list` is a compressor the model does not use while the
+  window is filling up.
+- The web profile's explicit `eager` list carries the same names, because an
+  explicit list replaces the default rather than extending it.
+
+Tests 61 -> 62.
+
 ## 0.4.5
 
 - **The nesting guard now follows the async call chain.** Depth was a `WeakMap`
