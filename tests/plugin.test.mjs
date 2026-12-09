@@ -158,6 +158,36 @@ test('UI and context-compression tools stay eager by default', () => {
   assert.ok(toolbox !== undefined)
 })
 
+test('a plugin installed later is classified from its description, without a new eager list', () => {
+  const toolbox = mount()
+  definitions = liveDefinitions().concat([
+    { name: 'brand_new_paint', description: 'Render an interactive UI card inside the conversation.', parameters: {} },
+    { name: 'history_fold', description: 'Compress a range of history into a summary when the context grows.', parameters: {} },
+    { name: 'optional_extra', description: 'Generate a picture from a prompt.', parameters: {} },
+  ])
+  handlers.get('tools/change')?.()
+  const agent = makeAgent('agent-late-plugin')
+  step(agent)
+  const allow = restricted.at(-1).allow
+  assert.ok(allow.includes('brand_new_paint'), 'a UI tool installed later must paint without a release')
+  assert.ok(allow.includes('history_fold'), 'a compression tool installed later must fold without a release')
+  assert.ok(!allow.includes('optional_extra'), 'a feature tool is still optional')
+  assert.ok(toolbox !== undefined)
+})
+
+test('autoEager: false leaves classification to the explicit eager list', () => {
+  const toolbox = mount({ autoEager: false })
+  definitions = liveDefinitions().concat([
+    { name: 'brand_new_paint', description: 'Render an interactive UI card inside the conversation.', parameters: {} },
+  ])
+  handlers.get('tools/change')?.()
+  const agent = makeAgent('agent-auto-off')
+  step(agent)
+  const allow = restricted.at(-1).allow
+  assert.ok(!allow.includes('brand_new_paint'))
+  assert.ok(toolbox !== undefined)
+})
+
 test('the view is installed once, so the prompt prefix cannot churn', () => {
   const agent = makeAgent()
   mount()
