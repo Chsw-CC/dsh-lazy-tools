@@ -14,6 +14,11 @@
   window is filling up.
 - The web profile's explicit `eager` list carries the same names, because an
   explicit list replaces the default rather than extending it.
+- **The default list stays structural.** Optional feature tools (`send_meme`,
+  `session_dm_send`, `generate_image`, `univer_api` and friends) are not added
+  just because their plugin is installed; they stay in the toolbox and cost
+  nothing until the session calls them. A prompt-named tool is added by hand
+  only when that feature is actually used often.
 
 Tests 61 -> 62.
 
