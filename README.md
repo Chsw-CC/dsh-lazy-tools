@@ -90,10 +90,10 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
 
-**提示词里点名调用的工具必须留在 `eager` 里。** 有些插件会往系统提示词里写“先调 `send_meme`”这类指令；这些工具一旦被收窄，模型按提示词直接调用会解析不到，只能先 `list` 再 `call`，反而多付一次往返。把这类工具加进 `eager`（常见的有 `send_meme`、`session_dm_send`、`generate_image`），其余长尾继续留在工具箱。
-`keep` 是它的旧拼写，仍然可读。
+**UI 类和上下文压缩类插件的工具默认放行。** 生成式 UI 插件（`render_ui`、`ui_render`、`sidebar_open` 等）靠工具调用出画面，压缩插件（`compress`、`decompress`、`mark_compress_point` 等）靠模型主动调用来折叠历史；这些是会话结构性能力，缺了插件会“装了但没反应”，所以包含在默认 `eager` 集合里。
 
-**UI 类和上下文压缩类插件的工具默认放行。** 生成式 UI 插件（`render_ui`、`ui_render`、`sidebar_open` 等）靠工具调用出画面，压缩插件（`compress`、`decompress`、`mark_compress_point` 等）靠模型主动调用来折叠历史；这些名字已包含在默认 `eager` 集合里。如果你把 `eager` 改成自定义列表，记得把它们一起带上，否则插件会“装了但没反应”。
+**其余插件不默认收录。** `send_meme`、`session_dm_send`、`generate_image`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。
+`keep` 是 `eager` 的旧拼写，仍然可读。
 
 ## 动作
 
