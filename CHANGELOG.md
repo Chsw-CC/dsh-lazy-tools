@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.0
+
+- **Image-returning tools are classified and kept eager.** `toolbox` answers
+  with text only, so an image block sent back through it arrives as JSON and the
+  picture disappears: the call succeeds and the user sees nothing. `generate_image`,
+  `generate_images`, `edit_image`, `view_canvas`, `decompose_image_layers` and any name ending in
+  `_screenshot` now join the runtime classifier, matched by name convention and by
+  description. A plugin installed later is handled the same way.
+
+- **Toolbox wrapper-contract errors are real tool errors.** A call with a missing
+  or non-object `arguments` field now fails at the wrapper with a message naming the
+  layer, instead of forwarding `{}` and letting the inner tool report a missing property.
+  A model told the wrong layer retried the wrapper; this names the fix once.
+
+- **1.0.0** marks the surface as stable: the toolbox contract, the config keys
+  and the runtime classification are what later breaking changes will be measured
+  against.
+
 ## 0.5.0
 
 - **Settings → 插件收录 panel.** A new Web Settings section lists the active
