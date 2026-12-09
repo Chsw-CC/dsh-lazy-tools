@@ -20,8 +20,15 @@ export interface Config {
   hideOthers?: boolean
   /** Include the skill catalog and the `skill` action (default true). */
   skills?: boolean
+  /**
+   * Loader entry ids of plugins whose tools stay eager, written by the
+   * Settings “Plugin inclusion” panel. Volatile: committed without a remount,
+   * applied to the next session's view.
+   */
+  includePlugins?: string[]
 }
 
+export declare const Config: unknown
 export declare const name: string
 export declare const inject: string[]
 export declare function apply(ctx: unknown, config?: Config): void

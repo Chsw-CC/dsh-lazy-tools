@@ -84,12 +84,17 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - run_code                  # 没有这个工具的部署会自动跳过
     # eager: []                  # 显式列表为空；UI/压缩仍由 autoEager 放行；要全收请再设 autoEager:false
     autoEager: true               # 按工具名/描述自动识别 UI 与上下文压缩工具；false = 只用显式 eager
+    includePlugins: []            # 设置页“插件收录”保存的 Loader entry id；新会话生效
     catalogDescriptionChars: 96  # 目录每行摘要长度
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
+
+### 设置页「插件收录」
+
+设置页的「插件收录」面板会列出当前 profile 里运行的插件，勾选后把 entry id 写进 `includePlugins`。新会话建立视图时，插件按模块名的词根匹配工具名：`dsh-image-gen` 匹配 `generate_image`、`edit_image`，`dsh-session-dm` 匹配 `session_dm_send`，`dsh-univer-office` 匹配 `univer_api`。这是命名约定，不是注册表的 owner 元数据；名字不含词根的工具仍留在工具箱，也可以手动加进 `eager`。选择保存到当前 profile，已有会话的可见面不会改写，重启或新建会话后生效。
 
 **UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
