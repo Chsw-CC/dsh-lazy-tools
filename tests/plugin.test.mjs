@@ -158,10 +158,10 @@ test('UI and context-compression tools stay eager by default', () => {
   const agent = makeAgent('agent-ui-compact')
   step(agent)
   const allow = restricted.at(-1).allow
-  for (const name of ['render_ui', 'ui_render', 'sidebar_open', 'mark_compress_point', 'compress', 'decompress', 'search_context', 'acp_status']) {
+  for (const name of ['render_ui', 'ui_render', 'sidebar_open', 'mark_compress_point', 'compress', 'decompress', 'search_context', 'acp_status', 'generate_image']) {
     assert.ok(allow.includes(name), name + ' must stay directly callable')
   }
-  for (const name of ['send_meme', 'generate_image', 'univer_api']) {
+  for (const name of ['send_meme', 'univer_api']) {
     assert.ok(!allow.includes(name), name + ' is optional and must stay in the toolbox')
   }
   assert.ok(toolbox !== undefined)
@@ -222,6 +222,23 @@ test('autoEager: false leaves classification to the explicit eager list', () => 
   const allow = restricted.at(-1).allow
   assert.ok(!allow.includes('brand_new_paint'))
   assert.ok(toolbox !== undefined)
+})
+
+test('an image-returning tool stays eager, because the wrapper would flatten it', () => {
+  // The toolbox answers with text: an image block sent back through it arrives
+  // as JSON and the picture is lost. Such a tool must be called directly.
+  const agent = makeAgent()
+  mount()
+  definitions = [
+    { name: 'toolbox', description: 'the lazy entry point', parameters: { action: { type: 'string', required: true } } },
+    { name: 'generate_image', description: 'Generate a new image.', parameters: {} },
+    { name: 'ego_screenshot', description: 'Capture a screenshot of the page.', parameters: {} },
+    { name: 'unlisted_tool', description: 'An ordinary deferred tool.', parameters: {} },
+  ]
+  step(agent)
+  assert.ok(restricted[0].allow.includes('generate_image'), 'image tools must stay resident')
+  assert.ok(restricted[0].allow.includes('ego_screenshot'), 'screenshot tools must stay resident')
+  assert.ok(!restricted[0].allow.includes('unlisted_tool'), 'ordinary tools stay deferred')
 })
 
 test('the view is installed once, so the prompt prefix cannot churn', () => {

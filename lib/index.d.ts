@@ -12,6 +12,13 @@ export interface Config {
   eager?: string[] | false
   /** The earlier name for `eager`; both are read. */
   keep?: string[] | false
+  /**
+   * Also keep structural plugin tools eager by classifying them at runtime:
+   * UI tools, context-compression tools, and tools whose result is an image
+   * (the toolbox answers in text, so an image handed back through it is lost).
+   * Default true. Set false to keep only the explicit `eager` names.
+   */
+  autoEager?: boolean
   /** Characters of each description kept in a catalog line (default 96). */
   catalogDescriptionChars?: number
   /** Token budget for one listing; the listing degrades instead of overrunning it (default 1200). */

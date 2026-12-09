@@ -98,7 +98,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
-**其余插件不默认收录。** `send_meme`、`session_dm_send`、`generate_image`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。要完全关掉自动识别，设 `autoEager: false`。
+**图片类工具同样默认放行。** `toolbox` 只回文本，内容块里的图片会被压成 JSON——调用成功但图不显示。所以 `generate_image`、`generate_images`、`edit_image`、`view_canvas` 以及名字以 `_screenshot` 结尾的工具也归为运行时识别，直接放行。
+
+**其余插件不默认收录。** `send_meme`、`session_dm_send`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。要完全关掉自动识别，设 `autoEager: false`。
 `keep` 是 `eager` 的旧拼写，仍然可读。
 
 ## 动作
