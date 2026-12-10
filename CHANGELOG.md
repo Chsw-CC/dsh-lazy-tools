@@ -1,5 +1,81 @@
 # Changelog
 
+## 1.2.3
+
+- Show translucent glass cards and a source catalog for installed plugins.
+- Mark inferred tool-group ownership and unknown installation sources explicitly.
+- Preserve per-group choices across new sessions while keeping core and protected tools native.
+- Fix choices for single tools, reset, and groups included in the deployment configuration.
+
+## 1.2.0
+
+- **The panel is a card grid, one card per tool group.** Each card carries the
+  owning plugin's name and version, the group's tool count and a few sample tool
+  names, the plugin's own introduction, the schema tokens the group costs, and the
+  eager/lazy switch. A single column of rows hid the description behind an
+  ellipsis; a grid shows it.
+
+- **The introduction is read from each package's README**, not just its one-line
+  manifest description: the first real paragraph, skipped past headings, badges
+  and code fences, clipped at 320 characters. Packages without a README fall back
+  to the manifest line, and packages with neither say so instead of borrowing
+  someone else's words.
+
+- **The list scrolls inside the pane.** 34 groups were being clipped by the host
+  container and the page had nothing to scroll, so the controls and the lower
+  groups were unreachable. The header and the controls are fixed, the grid owns
+  the scroll, and a viewport cap keeps it scrollable even when the slot supplies
+  no fixed height.
+
+## 1.1.9
+
+- The panel scrolls its list instead of growing the page; a test pins the rule.
+
+- Hosting packages (`@deepseek-ai/*`) are no longer credited with tool groups. A
+  package that merely contains the word would otherwise take `remote_*` from the
+  plugin that defines those tools.
+
+## 1.1.8
+
+- **The panel names the plugin behind every group.** A row shows the owning
+  package and its manifest description beside the tool prefix, so `ego_*`
+  reads as *Agent 浏览器* rather than as an opaque prefix. Attribution matches
+  the group against the plugin's distinctive name roots, preferring the package
+  whose name begins with the group; that keeps `dsh-free-search` from being
+  credited to `dsh-our-free-model`, which also carries the word `free`.
+
+- **The catalog survives compositions that expose no loader service.** Module
+  specifiers come from the Loader when it exists, then from the profile's
+  `profileContext`, then from the profile manifest on disk. Descriptions are
+  read from each package's `package.json` without importing the package.
+
+- **Search covers the plugin name and description**, because a reader looks
+  for "browser" or "univer", not for a tool prefix they have not memorised.
+
+## 1.1.3
+
+- **The browser bundle registers under its own package name.** DSH resolves
+  the client module by package name and reports *loaded without registering
+  "<name>" via `__ModuleLoader__.load`* when a bundle registers under anything
+  else. This bundle once registered as `dsh-lazy-tools`, which no lookup ever
+  matched, so the whole browser half stayed unmounted and every surface it
+  carries was silently absent. Nothing throws in that case; the page is simply
+  not there.
+
+- **The panel moved to the workspace rail.** DSH 0.2.1-rc.1 retired the
+  settings-page plugin slot. `sidebar.panellist` seats the rail entry and
+  `main` renders its page - the same pair a first-party feature uses.
+
+## 1.1.2
+
+- Fields the client reads (`includePlugins`) stay volatile so the Settings
+  page can write them without remounting the plugin.
+
+
+## 1.1.1
+
+- The selection panel release (superseded by 1.1.2 for the client id fix).
+
 ## 1.1.0
 
 - **A sidebar control panel chooses which tool groups stay eager.** The panel is

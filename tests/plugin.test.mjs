@@ -111,6 +111,67 @@ function step(agent) {
   handlers.get('agent/pre-step')({ agent }, () => undefined)
 }
 
+test('panel group changes preserve core tools and reset deployment defaults', async () => {
+  const previous = process.env.DSH_HOME
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = mkdtempSync(join(tmpdir(), 'dsh-lazy-panel-'))
+  process.env.DSH_HOME = home
+  try {
+    registered.length = 0
+    handlers.clear()
+    definitions = liveDefinitions().concat([
+      { name: 'weather', description: 'Forecast', parameters: {} },
+      { name: 'weather_now', description: 'Current weather', parameters: {} },
+      { name: 'render_ui', description: 'Render a UI', parameters: {} },
+    ])
+    const routes = new Map()
+    const ctx = makeContext()
+    const profile = join(home, 'selected-profile')
+    mkdirSync(profile, { recursive: true })
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'demo-github': 'github:example/demo#main', 'demo-npm': '1.2.3', 'demo-local': 'file:../demo', 'extra-local': 'file:../extra' }, dsh: { profile: { bundles: ['demo-github', 'demo-npm', 'demo-local'] } } }))
+    ctx.get = key => key === 'profileContext' ? { dir: profile } : key === 'loader' ? { entries: () => ['internal-host-module'].map(name => ({ options: { name, id: name } })) } : undefined
+    ctx.inject = (_services, callback) => callback({
+      webServer: { register: route => { routes.set(route.path, route.handler); return () => {} } },
+      effect: factory => factory(),
+    })
+    apply(ctx, { eager: ['read', 'bash', 'mcp_github__create_issue'] })
+    const handler = routes.get('/lazy-tools/api')
+    assert.equal(typeof handler, 'function')
+    async function request(method, body) {
+      let status, text
+      const req = { method, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)) } }
+      const res = { writeHead(code) { status = code }, end(value) { text = value } }
+      await handler(req, res)
+      return { status, body: JSON.parse(text) }
+    }
+    let result = await request('GET')
+    const origins = Object.fromEntries(result.body.plugins.map(plugin => [plugin.module, plugin.origin.kind]))
+    assert.deepEqual(origins, { 'demo-github': 'github', 'demo-npm': 'npm', 'demo-local': 'local', 'extra-local': 'local' })
+    result = await request('POST', { group: 'mcp', mode: 'lazy' })
+    assert.equal(result.status, 200)
+    assert.equal(result.body.groups.find(row => row.key === 'mcp').mode, 'lazy')
+    result = await request('POST', { group: 'weather', mode: 'eager' })
+    assert.equal(result.body.groups.find(row => row.key === 'weather').mode, 'eager')
+    result = await request('POST', { group: 'read', mode: 'lazy' })
+    assert.equal(result.body.groups.find(row => row.key === 'read').mode, 'eager')
+    result = await request('POST', { all: 'lazy' })
+    assert.equal(result.body.groups.find(row => row.key === 'weather').mode, 'lazy')
+    assert.equal(result.body.groups.find(row => row.key === 'read').mode, 'eager')
+    assert.equal(result.body.groups.find(row => row.key === 'render').mode, 'eager')
+    result = await request('DELETE')
+    assert.equal(result.body.groups.find(row => row.key === 'mcp').mode, 'eager')
+    assert.equal(result.body.groups.find(row => row.key === 'weather').mode, 'lazy')
+    result = await request('POST', { group: 'absent', mode: 'eager' })
+    assert.equal(result.status, 400)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('config schema keeps includePlugins volatile and accepts eager:false', () => {
   const parsed = Config({})
   assert.equal(parsed.toolName, 'toolbox')

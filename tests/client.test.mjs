@@ -3,72 +3,93 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'bun:test'
 
 // The client entry is a browser bundle wrapped for DSH's module table. Run the
-// wrapper with a fake module loader and a minimal React surface: this test
-// covers registration wiring, not component rendering.
+// wrapper with a fake loader and a minimal React surface: these tests cover the
+// registration wiring, not component rendering.
 const code = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
-let factory
-const window = { __ModuleLoader__: { load: spec => { factory = spec.factory } } }
+let spec
+const window = { __ModuleLoader__: { load: s => { spec = s } } }
 new Function('window', code)(window)
-assert.equal(typeof factory, 'function')
+assert.equal(typeof spec.factory, 'function')
 
 const React = {
   createElement: () => null,
   useEffect: () => {},
-  useRef: () => ({ current: undefined }),
   useState: value => [typeof value === 'function' ? value() : value, () => {}],
 }
 
-test('client entry registers a Settings section and its dictionaries', () => {
-  const loaded = factory(name => {
-    assert.equal(name, 'react')
-    return React
-  })
-  assert.equal(typeof loaded.apply, 'function')
-  assert.deepEqual(loaded.inject, ['slots', 'locale', 'configForms', 'remote.pluginInventory'])
+const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
-  const registrations = []
+test('source cards show each plugin origin and group buttons send the group choice', () => {
+  function renderPanel(state) {
+    const treeReact = {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
+      useEffect: () => {},
+      useState: () => [state.shift(), () => {}],
+    }
+    const registrations = []
+    const ctx = {
+      effect: fn => fn(),
+      locale: { register: () => () => {}, bind: () => key => key },
+      slots: { inject: (_slot, fn) => fn(), register: (options, component) => { registrations.push({ options, component }); return () => {} } },
+    }
+    spec.factory(() => treeReact).apply(ctx)
+    return registrations.find(row => row.options.name === 'main').component({ t: key => key })
+  }
+  function flatten(node) {
+    if (!node || typeof node !== 'object') return [node]
+    return [node, ...node.children.flatMap(flatten)]
+  }
+  const plugin = { module: 'demo-plugin', title: 'Demo plugin', version: '1.0.0', intro: 'A useful plugin', origin: { kind: 'local' } }
+  const group = { key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 12 }
+  const sourceTree = flatten(renderPanel([[group], [plugin], 'sources', '', '', '']))
+  assert.ok(sourceTree.includes('Demo plugin'))
+  assert.ok(sourceTree.includes('demo-plugin'))
+  assert.ok(sourceTree.includes('source · originLocal'))
+  assert.ok(sourceTree.includes('A useful plugin'))
+  const groupTree = flatten(renderPanel([[group], [plugin], 'groups', '', '', '']))
+  const button = groupTree.find(node => node && node.type === 'button' && node.children.includes('eager'))
+  let sent
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (_url, options) => { sent = JSON.parse(options.body); return Promise.resolve({ json: async () => ({ ok: true, groups: [], plugins: [] }) }) }
+  try {
+    button.props.onClick()
+    assert.deepEqual(sent, { group: 'weather', mode: 'eager' })
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test('the browser module id is the package name the host looks up', () => {
+  // DSH resolves the browser module by package name and reports
+  //   loaded without registering "<name>" via __ModuleLoader__.load
+  // when the bundle registered under anything else. A mismatch is not a throw;
+  // the client half simply never mounts.
+  assert.equal(spec.id, pkg.name)
+})
+
+test('the panel occupies the workspace rail and its main page', () => {
+  const module = spec.factory(() => React)
+  assert.equal(typeof module.apply, 'function')
+  assert.deepEqual(module.inject, ['slots', 'locale'], 'no configForms: the panel reads its own route')
+
   const injected = []
+  const registrations = []
   const dictionaries = []
   const ctx = {
     effect: factory => factory(),
     locale: {
       register: (ns, values) => { dictionaries.push({ ns, values }); return () => {} },
       bind: () => key => key,
-      resolveText: text => String(text),
     },
     slots: {
       inject: (slot, register) => { injected.push(slot); register(); return () => {} },
       register: (options, component) => { registrations.push({ options, component }); return () => {} },
     },
-    configForms: { get: id => ({ id, getSnapshot: () => ({ status: 'ready', writable: true }), subscribe: () => () => {} }) },
-    remote: { pluginInventory: { list: async () => ({ ok: true, value: { entries: [] } }) } },
   }
-  loaded.apply(ctx)
-  assert.equal(dictionaries.length, 1)
-  assert.equal(injected.length, 1, 'the page waits for the slot the plugins page declares')
-  assert.equal(injected[0], 'plugins.bundle.config')
-  assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].options.name, 'plugins.bundle.config')
-  assert.equal(registrations[0].options.key, '@chsw/dsh-lazy-tools')
-  assert.equal(typeof registrations[0].component, 'function')
-})
-
-test('the form is read from the first namespace the Host serves', () => {
-  const asked = []
-  const forms = {
-    '@chsw/dsh-lazy-tools': { getSnapshot: () => ({ status: 'unavailable' }), subscribe: () => () => {} },
-    'dsh-lazy-tools': { getSnapshot: () => ({ status: 'ready', writable: true }), subscribe: () => () => {} },
-  }
-  const ctx = {
-    effect: factory => factory(),
-    locale: { register: () => () => {}, bind: () => key => key, resolveText: text => String(text) },
-    slots: { inject: (_slot, register) => { register(); return () => {} }, register: () => () => {} },
-    configForms: {
-      get: id => { asked.push(id); return forms[id] },
-    },
-    remote: { pluginInventory: { list: async () => ({ ok: true, value: { entries: [] } }) } },
-  }
-  const module = factory(() => React)
   module.apply(ctx)
-  assert.deepEqual(asked, ['@chsw/dsh-lazy-tools', 'dsh-lazy-tools'], 'both candidates are probed')
+  assert.equal(dictionaries.length, 1)
+  assert.deepEqual(injected.sort(), ['main', 'sidebar.panellist'])
+  const byName = new Map(registrations.map(row => [row.options.name, row.options]))
+  assert.equal(byName.get('sidebar.panellist').id, 'lazy-tools')
+  assert.equal(Number(byName.get('sidebar.panellist').order), 45)
+  assert.equal(byName.get('main').key, 'lazy-tools')
+  for (const row of registrations) assert.equal(typeof row.component, 'function')
 })

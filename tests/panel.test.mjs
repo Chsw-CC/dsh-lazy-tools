@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
-import { buildGroups, expandPatterns, groupKey, readSelection, tokensForGroup, writeSelection } from '../lib/panel.js'
+import {
+  applyGroupChoices, buildGroups, expandPatterns, groupKey, originOfSpec, packageFacts, pluginCatalog, pluginForGroup,
+  readSelection, repositoryUrl, rootsOf, tokensForGroup, writeSelection,
+} from '../lib/panel.js'
 import { renderPanel } from '../lib/panel-page.js'
 
 function fakeIndex(names) {
@@ -37,14 +40,133 @@ test('patterns expand against the live registry only', () => {
   assert.deepEqual([...expandPatterns(['absent'], index)], ['absent'])
 })
 
-test('the selection round-trips through its file, and an absent file reads as undefined', () => {
-  const before = readSelection().eager
-  writeSelection(['ui_*', 'univer_api'])
-  assert.deepEqual(readSelection().eager, ['ui_*', 'univer_api'])
-  writeSelection([])
-  assert.deepEqual(readSelection().eager, [])
-  if (before === undefined) writeSelection([])
-  else writeSelection(before)
+test('the selection round-trips without modifying the user profile', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const previous = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'dsh-lazy-selection-'))
+  process.env.DSH_HOME = home
+  try {
+    assert.equal(readSelection().eager, undefined)
+    writeSelection(['ui_*', 'univer_api'], { weather: 'lazy' })
+    assert.deepEqual(readSelection().eager, ['ui_*', 'univer_api'])
+    assert.equal(readSelection().groups.weather, 'lazy')
+    writeSelection([])
+    assert.deepEqual(readSelection().eager, [])
+    assert.deepEqual(Object.keys(readSelection().groups), [])
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('plugin roots drop packaging words and keep distinctive ones', () => {
+  assert.deepEqual(rootsOf('dsh-free-search'), ['free', 'search'])
+  assert.deepEqual(rootsOf('@deepseek-ai/dsh-experimental-session-titles-bundle'), ['experimental', 'session', 'titles'])
+  assert.deepEqual(rootsOf('dsh-ego-browser'), ['ego', 'browser'])
+  assert.deepEqual(rootsOf('@chsw/dsh-lazy-tools'), ['lazy'])
+})
+
+test('a group is attributed to the plugin whose name begins with it', () => {
+  const catalog = [
+    { id: 'our-free-model', module: 'dsh-our-free-model', title: 'Our Free Model', description: '', roots: ['our', 'free', 'model'] },
+    { id: 'free-search', module: 'dsh-free-search', title: 'Free Search', description: '', roots: ['free', 'search'] },
+    { id: 'ego', module: 'dsh-ego-browser', title: 'Ego Browser', description: '', roots: ['ego', 'browser'] },
+  ]
+  // Both plugins carry the root `free`; the one whose name starts with the
+  // group wins, so the panel does not credit the wrong package.
+  assert.equal(pluginForGroup('free', catalog).id, 'free-search')
+  assert.equal(pluginForGroup('ego', catalog).id, 'ego')
+  assert.equal(pluginForGroup('send', catalog), undefined)
+})
+
+test('a hosting package never takes a group from the plugin that owns it', () => {
+  const catalog = [
+    { id: 'api-remote-access', module: '@deepseek-ai/dsh-api-remote-access', title: 'Access', description: '', roots: ['remote', 'access'] },
+    { id: 'harness-remote', module: 'ds-harness-remote', title: 'Remote', description: '', roots: ['harness', 'remote'] },
+  ]
+  // `@deepseek-ai/dsh-api-remote-access` starts with `remote`, so without the
+  // scope rule it would win on the name-prefix bonus.
+  assert.equal(pluginForGroup('remote', catalog).id, 'harness-remote')
+  assert.equal(pluginForGroup('remote', catalog.slice(0, 1)), undefined, 'core alone yields nothing')
+})
+
+test('a group row carries the owning plugin when a catalog is supplied', () => {
+  const index = new Map([
+    ['ego_click', { description: 'Click a page element.' }],
+    ['ego_navigate', { description: 'Open a URL.' }],
+    ['read', { description: 'Read a file.' }],
+  ])
+  const catalog = [{ id: 'ego', module: 'dsh-ego-browser', title: 'Ego Browser', description: 'Browser automation.', roots: ['ego', 'browser'] }]
+  const groups = buildGroups(index, ['read'], 'toolbox', catalog)
+  const ego = groups.find(row => row.key === 'ego')
+  assert.equal(ego.plugin.title, 'Ego Browser')
+  assert.equal(ego.plugin.description, 'Browser automation.')
+  const read = groups.find(row => row.key === 'read')
+  assert.equal(read.plugin, undefined, 'an unattributed group stays plain')
+})
+
+test('package facts fall back to the module name when nothing is readable', () => {
+  const facts = packageFacts('dsh-definitely-not-installed-anywhere')
+  assert.equal(facts.title, 'dsh-definitely-not-installed-anywhere')
+  assert.equal(facts.description, '')
+})
+test('a dependency spec names where the plugin came from', () => {
+  assert.equal(originOfSpec('0.18.0').kind, 'npm')
+  assert.equal(originOfSpec('^1.2.3').label, 'npm')
+  const gh = originOfSpec('github:yushui6666/dsh-learning-mode#55df39c')
+  assert.equal(gh.kind, 'github')
+  assert.equal(gh.detail, 'yushui6666/dsh-learning-mode')
+  assert.equal(gh.href, 'https://github.com/yushui6666/dsh-learning-mode')
+  assert.equal(originOfSpec('github:aureth-labs/dsh-aurabot-qq#v1.5.0-beta.1').detail, 'aureth-labs/dsh-aurabot-qq')
+  const local = originOfSpec('file:C:/work/plugin')
+  assert.equal(local.kind, 'local')
+  assert.equal(originOfSpec('link:../sibling').kind, 'local')
+  assert.equal(originOfSpec(undefined).kind, 'unknown')
+  assert.equal(originOfSpec('').kind, 'unknown')
+  assert.equal(originOfSpec('unsupported:source').kind, 'unknown')
+})
+
+test('a repository field becomes an https link', () => {
+  assert.equal(repositoryUrl('git+https://github.com/a/b.git'), 'https://github.com/a/b')
+  assert.equal(repositoryUrl('git@github.com:a/b.git'), 'https://github.com/a/b')
+  assert.equal(repositoryUrl({ url: 'https://github.com/a/b' }), 'https://github.com/a/b')
+  assert.equal(repositoryUrl(undefined), '')
+  assert.equal(repositoryUrl('javascript:alert(1)'), '')
+})
+
+test('the catalog attaches each plugin origin to its rows', () => {
+  const entries = [{ options: { name: 'dsh-free-search', id: 'free-search' } }]
+  const rows = pluginCatalog(entries, { 'dsh-free-search': 'github:someone/dsh-free-search#v1' })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].origin.kind, 'github')
+  assert.equal(rows[0].origin.detail, 'someone/dsh-free-search')
+})
+
+test('group choices handle bare names and preserve protected tools', () => {
+  const index = fakeIndex(['toolbox', 'read', 'weather', 'weather_now', 'ui_render', 'free_search'])
+  const allowed = ['toolbox', 'read', 'weather', 'ui_render']
+  const choices = { weather: 'lazy', ui: 'lazy', free: 'eager' }
+  const result = applyGroupChoices(index, allowed, choices, new Set(['toolbox', 'read', 'ui_render']))
+  assert.deepEqual(result, ['toolbox', 'read', 'ui_render', 'free_search'])
+  assert.ok(applyGroupChoices(index, result, { weather: 'eager' }, new Set()).includes('weather'))
+  assert.ok(applyGroupChoices(index, result, { weather: 'eager' }, new Set()).includes('weather_now'))
+})
+
+test('the standalone page contains executable panel JavaScript', () => {
+  const html = renderPanel('/lazy-tools/api')
+  const script = html.split('<script>')[1].split('</script>')[0]
+  assert.doesNotThrow(() => new Function(script))
+})
+
+test('the panel document scrolls its list instead of growing the page', () => {
+  // 34 groups do not fit a pane; the list must own the scroll so the header and
+  // the controls stay reachable.
+  const html = renderPanel('/lazy-tools/api')
+  assert.ok(html.includes('#list{flex:1 1 auto;min-height:0;overflow-y:auto'))
+  assert.ok(html.includes('html,body{height:100%}'))
 })
 
 test('the panel document carries the API path and no placeholder', () => {
