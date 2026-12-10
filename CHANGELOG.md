@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.4
+
+- Show tool-level plugin provenance within each group, including MCP server names.
+- Allow correcting one tool or a group, and toggling the currently associated tools by plugin.
+- Require explicit confirmation of inferred sources before plugin-wide changes, and preserve core and UI protections.
+
 ## 1.2.3
 
 - Show translucent glass cards and a source catalog for installed plugins.

@@ -49,9 +49,11 @@ test('the selection round-trips without modifying the user profile', async () =>
   process.env.DSH_HOME = home
   try {
     assert.equal(readSelection().eager, undefined)
-    writeSelection(['ui_*', 'univer_api'], { weather: 'lazy' })
+    writeSelection(['ui_*', 'univer_api'], { weather: 'lazy' }, { weather_now: 'eager' }, { weather_now: 'demo-plugin' })
     assert.deepEqual(readSelection().eager, ['ui_*', 'univer_api'])
     assert.equal(readSelection().groups.weather, 'lazy')
+    assert.equal(readSelection().tools.weather_now, 'eager')
+    assert.equal(readSelection().assignments.weather_now, 'demo-plugin')
     writeSelection([])
     assert.deepEqual(readSelection().eager, [])
     assert.deepEqual(Object.keys(readSelection().groups), [])
@@ -153,6 +155,41 @@ test('group choices handle bare names and preserve protected tools', () => {
   assert.deepEqual(result, ['toolbox', 'read', 'ui_render', 'free_search'])
   assert.ok(applyGroupChoices(index, result, { weather: 'eager' }, new Set()).includes('weather'))
   assert.ok(applyGroupChoices(index, result, { weather: 'eager' }, new Set()).includes('weather_now'))
+  const specific = applyGroupChoices(index, result, { weather: 'lazy' }, new Set(), { weather_now: 'eager' })
+  assert.ok(!specific.includes('weather'))
+  assert.ok(specific.includes('weather_now'))
+})
+
+test('standalone panel sends plugin and source correction actions', async () => {
+  const fixture = { ok: true, plugins: [{ module: 'demo-plugin', title: 'Demo', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'] }], groups: [{ key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 10, tools: [{ name: 'weather', owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }] }] }
+  const ids = ['q', 'tab-groups', 'tab-sources', 'hint', 'all', 'reset', 'msg', 'list']
+  const elements = Object.fromEntries(ids.map(id => [id, { value: '', innerHTML: '', textContent: '', listeners: {}, addEventListener(event, handler) { this.listeners[event] = handler } }]))
+  const document = { getElementById: id => elements[id] }
+  const sent = []
+  const fetch = (_url, options) => { if (options && options.body) sent.push(JSON.parse(options.body)); return Promise.resolve({ json: async () => fixture }) }
+  const script = renderPanel('/lazy-tools/api').split('<script>')[1].split('</script>')[0]
+  new Function('document', 'fetch', script)(document, fetch)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.ok(elements.list.innerHTML.includes('Demo · 源码推测'))
+  const list = elements.list.listeners
+  const action = (kind, value) => ({ target: { closest: selector => selector === 'button[' + kind + ']' ? { getAttribute: () => value } : null } })
+  list.click(action('data-expand', 'weather'))
+  assert.ok(elements.list.innerHTML.includes('data-edit="weather"'))
+  list.click(action('data-edit', 'weather'))
+  assert.ok(elements.list.innerHTML.includes('data-assign-tool="weather"'))
+  list.change({ target: { value: 'demo-plugin', matches: selector => selector === 'select[data-assign-tool]', getAttribute: () => 'weather' } })
+  assert.deepEqual(sent.at(-1), { assignTool: 'weather', plugin: 'demo-plugin' })
+  list.change({ target: { value: '__automatic__', matches: selector => selector === 'select[data-assign-group]', getAttribute: () => 'weather' } })
+  assert.deepEqual(sent.at(-1), { assignGroup: 'weather', plugin: null })
+  elements['tab-sources'].listeners.click()
+  assert.ok(elements.list.innerHTML.includes('data-plugin="demo-plugin"'))
+  assert.ok(elements.list.innerHTML.includes('weather_extra'))
+  list.click(action('data-accept', 'demo-plugin'))
+  assert.deepEqual(sent.at(-1), { acceptPlugin: 'demo-plugin' })
+  const card = { hasAttribute: name => name === 'data-plugin', getAttribute: () => 'demo-plugin' }
+  const button = { disabled: false, getAttribute: () => 'lazy', closest: () => card }
+  list.click({ target: { closest: selector => selector === 'button[data-v]' ? button : null } })
+  assert.deepEqual(sent.at(-1), { plugin: 'demo-plugin', mode: 'lazy' })
 })
 
 test('the standalone page contains executable panel JavaScript', () => {

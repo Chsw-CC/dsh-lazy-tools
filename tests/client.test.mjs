@@ -39,14 +39,17 @@ test('source cards show each plugin origin and group buttons send the group choi
     if (!node || typeof node !== 'object') return [node]
     return [node, ...node.children.flatMap(flatten)]
   }
-  const plugin = { module: 'demo-plugin', title: 'Demo plugin', version: '1.0.0', intro: 'A useful plugin', origin: { kind: 'local' } }
-  const group = { key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 12 }
+  const plugin = { module: 'demo-plugin', title: 'Demo plugin', version: '1.0.0', intro: 'A useful plugin', origin: { kind: 'local' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'] }
+  const group = { key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 12, tools: [{ name: 'weather', mode: 'lazy', owner: { kind: 'plugin', title: 'Demo plugin', module: 'demo-plugin', evidence: 'source' } }] }
   const sourceTree = flatten(renderPanel([[group], [plugin], 'sources', '', '', '']))
   assert.ok(sourceTree.includes('Demo plugin'))
   assert.ok(sourceTree.includes('demo-plugin'))
   assert.ok(sourceTree.includes('source · originLocal'))
   assert.ok(sourceTree.includes('A useful plugin'))
-  const groupTree = flatten(renderPanel([[group], [plugin], 'groups', '', '', '']))
+  const groupTree = flatten(renderPanel([[group], [plugin], 'groups', '', '', '', { weather: true }, '']))
+  assert.ok(groupTree.includes('Demo plugin · inferredSource'))
+  const pluginButton = sourceTree.find(node => node && node.type === 'button' && node.children.includes('eager'))
+  const confirmButton = sourceTree.find(node => node && node.type === 'button' && node.children.includes('confirmSuggestions'))
   const button = groupTree.find(node => node && node.type === 'button' && node.children.includes('eager'))
   let sent
   const originalFetch = globalThis.fetch
@@ -54,6 +57,10 @@ test('source cards show each plugin origin and group buttons send the group choi
   try {
     button.props.onClick()
     assert.deepEqual(sent, { group: 'weather', mode: 'eager' })
+    pluginButton.props.onClick()
+    assert.deepEqual(sent, { plugin: 'demo-plugin', mode: 'eager' })
+    confirmButton.props.onClick()
+    assert.deepEqual(sent, { acceptPlugin: 'demo-plugin' })
   } finally { globalThis.fetch = originalFetch }
 })
 
