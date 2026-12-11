@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Cache tool indexes, projected schemas, plugin inventory and ownership results across requests, with explicit invalidation on registry changes.
+- Split HTTP panel routes from the plugin entry point and share one browser panel between the workspace slot and standalone page.
+- Persist panel selections through an atomic replacement and expand CI syntax coverage for all runtime modules.
+
 ## 1.3.0
 
 - Prefer Chinese plugin introductions and add on-demand Chinese translations of plugin and tool descriptions using the DSH default model.

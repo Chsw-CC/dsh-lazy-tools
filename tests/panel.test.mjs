@@ -169,65 +169,11 @@ test('group choices handle bare names and preserve protected tools', () => {
   assert.ok(specific.includes('weather_now'))
 })
 
-test('standalone cards show descriptions and wire individual and bulk controls', async () => {
-  const tool = { name: 'weather', mode: 'lazy', description: 'Forecast & <conditions>', canTranslate: true, owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }
-  const fixture = {
-    ok: true,
-    plugins: [{ module: 'demo-plugin', title: 'Demo', intro: 'A detailed README introduction.', description: 'Package description.', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'], canTranslate: true, tools: [tool] }],
-    groups: [{ key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 10, tools: [tool] }],
-  }
-  const ids = ['q', 'tab-groups', 'tab-sources', 'hint', 'all', 'reset', 'msg', 'list']
-  const elements = Object.fromEntries(ids.map(id => [id, {
-    value: '', innerHTML: '', textContent: '', listeners: {},
-    addEventListener(event, handler) { this.listeners[event] = handler },
-    setAttribute(name, value) { this[name] = value },
-  }]))
-  const document = { getElementById: id => elements[id] }
-  const sent = []
-  const fetch = async (url, options) => {
-    if (options?.body) sent.push(JSON.parse(options.body))
-    return { json: async () => url.endsWith('/translate') ? { ok: true, text: '天气预报' } : fixture }
-  }
-  const script = renderPanel('/lazy-tools/api').split('<script>')[1].split('</script>')[0]
-  new Function('document', 'fetch', script)(document, fetch)
-  const settle = () => new Promise(resolve => setTimeout(resolve, 0))
-  await settle()
-  assert.ok(elements.list.innerHTML.includes('Package description.'))
-  assert.ok(elements.list.innerHTML.includes('全部收纳'))
-  assert.ok(!elements.list.innerHTML.includes('A detailed README introduction.'))
-  const list = elements.list.listeners
-  const expand = key => list.click({ target: { closest: selector => selector === 'button[data-expand]' ? { getAttribute: name => name === 'data-expand' ? key : 'false' } : null } })
-  expand('description:plugin:demo-plugin')
-  assert.ok(elements.list.innerHTML.includes('A detailed README introduction.'))
-  expand('plugin:demo-plugin')
-  assert.ok(elements.list.innerHTML.includes('weather_extra'))
-  const action = (kind, value) => ({ target: { closest: selector => selector === 'button[' + kind + ']' ? { getAttribute: () => value } : null } })
-  const clickMode = (kind, name) => {
-    const card = { hasAttribute: attribute => attribute === kind, getAttribute: () => name }
-    const button = { disabled: false, getAttribute: () => 'lazy', closest: () => card }
-    list.click({ target: { closest: selector => selector === 'button[data-v]' ? button : null } })
-  }
-  list.click(action('data-accept', 'demo-plugin'))
-  assert.deepEqual(sent.at(-1), { acceptPlugin: 'demo-plugin' })
-  await settle()
-  clickMode('data-plugin', 'demo-plugin')
-  assert.deepEqual(sent.at(-1), { plugin: 'demo-plugin', mode: 'lazy' })
-  await settle()
-  elements['tab-groups'].listeners.click()
-  assert.ok(elements.list.innerHTML.includes('Demo · 源码推测'))
-  assert.ok(elements.list.innerHTML.includes('Forecast &amp; &lt;conditions&gt;'))
-  assert.ok(elements.list.innerHTML.includes('data-tool="weather"'))
-  list.click({ target: { closest: selector => selector === 'button[data-translate-kind]' ? { getAttribute: name => name === 'data-translate-kind' ? 'tool' : 'weather' } : null } })
-  await settle()
-  assert.ok(elements.list.innerHTML.includes('天气预报'))
-  assert.deepEqual(sent.at(-1), { tool: 'weather' })
-  clickMode('data-tool', 'weather')
-  assert.deepEqual(sent.at(-1), { tool: 'weather', mode: 'lazy' })
-  await settle()
-  list.click(action('data-edit', 'weather'))
-  assert.ok(elements.list.innerHTML.includes('data-assign-tool="weather"'))
-  list.change({ target: { value: 'demo-plugin', matches: selector => selector === 'select[data-assign-tool]', getAttribute: () => 'weather' } })
-  assert.deepEqual(sent.at(-1), { assignTool: 'weather', plugin: 'demo-plugin' })
+test('the standalone page embeds the shared browser entry', () => {
+  const html = renderPanel('/lazy-tools/api')
+  assert.ok(html.includes('const panelCss ='))
+  assert.ok(html.includes('data-lazy-tools-api="/lazy-tools/api"'))
+  assert.ok(html.includes('mountPanel(standalone, standalone.dataset.lazyToolsApi'))
 })
 
 test('the standalone page contains executable panel JavaScript', () => {
@@ -241,7 +187,7 @@ test('the panel document scrolls its list instead of growing the page', () => {
   // the controls stay reachable.
   const html = renderPanel('/lazy-tools/api')
   assert.match(html, /\.lazy-grid\s*\{[^}]*min-height:\s*0;[^}]*overflow:\s*auto;/)
-  assert.ok(html.includes('html,body{height:100%}'))
+  assert.ok(html.includes('html,body,#lazy-tools-root{height:100%}'))
 })
 
 test('the panel document carries the API path and no placeholder', () => {
