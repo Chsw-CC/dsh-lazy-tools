@@ -5,6 +5,7 @@
 - Show tool-level plugin provenance within each group, including MCP server names.
 - Allow correcting one tool or a group, and toggling the currently associated tools by plugin.
 - Require explicit confirmation of inferred sources before plugin-wide changes, and preserve core and UI protections.
+- Show marketplace-style cards with each plugin and tool description, and an eager or lazy control under that plugin or tool.
 
 ## 1.2.3
 
