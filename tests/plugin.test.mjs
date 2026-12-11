@@ -133,11 +133,29 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     const fakePlugin = join(profile, 'node_modules', 'demo-github')
     mkdirSync(fakePlugin, { recursive: true })
     writeFileSync(join(fakePlugin, 'index.js'), "defineTool({name:'weather'}); defineTool({name:'weather_now'}); defineTool({name:'render_ui'}); defineTool({name:'mcp_github__create_issue'})")
+    writeFileSync(join(fakePlugin, 'package.json'), JSON.stringify({ name: 'demo-github', description: 'A localized forecast plugin.' }))
+    writeFileSync(join(fakePlugin, 'README_ZH.md'), '# 天气插件\n\n查看城市天气、逐日预报和降水趋势，支持按地名及经纬度查询。')
     const otherPlugin = join(profile, 'node_modules', 'demo-npm')
     mkdirSync(otherPlugin, { recursive: true })
     writeFileSync(join(otherPlugin, 'index.js'), "defineTool({name:'mcp_github__create_issue'})")
     writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'demo-github': 'github:example/demo#main', 'demo-npm': '1.2.3', 'demo-local': 'file:../demo', 'extra-local': 'file:../extra' }, dsh: { profile: { bundles: ['demo-github', 'demo-npm', 'demo-local'] } } }))
-    ctx.get = key => key === 'profileContext' ? { dir: profile } : key === 'loader' ? { entries: () => ['internal-host-module'].map(name => ({ options: { name, id: name } })) } : undefined
+    let requests = 0
+    let modelInput
+    const llm = {
+      async *stream(options) {
+        requests++
+        modelInput = options
+        yield { type: 'reasoning-delta', text: 'excluded reasoning', index: 0 }
+        yield { type: 'text-delta', text: '当前天气', index: 1 }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const admitted = { requestRejection: req => req.headers?.authorization === 'test' ? undefined : { status: 403 } }
+    ctx.get = key => ({
+      profileContext: { dir: profile }, connection: admitted, llm,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'example', model: 'default' }) },
+      loader: { entries: () => ['internal-host-module'].map(name => ({ options: { name, id: name } })) },
+    })[key]
     ctx.inject = (_services, callback) => callback({
       webServer: { register: route => { routes.set(route.path, route.handler); return () => {} } },
       effect: factory => factory(),
@@ -145,17 +163,42 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     apply(ctx, { eager: ['read', 'bash', 'mcp_github__create_issue'] })
     const handler = routes.get('/lazy-tools/api')
     assert.equal(typeof handler, 'function')
-    async function request(method, body) {
+    async function request(method, body, endpoint = handler, authorized = true) {
       let status, text
-      const req = { method, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)) } }
+      const headers = { 'content-type': 'application/json', authorization: authorized ? 'test' : undefined }
+      const req = { method, headers, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)) } }
       const res = { writeHead(code) { status = code }, end(value) { text = value } }
-      await handler(req, res)
+      await endpoint(req, res)
       return { status, body: JSON.parse(text) }
     }
+    const translate = routes.get('/lazy-tools/api/translate')
+    assert.equal(typeof translate, 'function')
+    assert.equal((await request('POST', { tool: 'weather_now' }, translate, false)).status, 403)
+    assert.equal((await request('POST', { tool: 'unknown', description: 'caller input' }, translate)).status, 404)
+    assert.equal(requests, 0)
+    for (let i = 0; i < 2; i++) {
+      const response = await request('POST', { tool: 'weather_now', description: 'caller input' }, translate)
+      assert.equal(response.status, 200)
+      assert.equal(response.body.text, '当前天气')
+    }
+    assert.equal(requests, 1)
+    assert.equal(modelInput.provider, 'example')
+    assert.equal(modelInput.model, 'default')
+    assert.equal(modelInput.tools, undefined)
+    assert.deepEqual(JSON.parse(modelInput.messages[0].content[0].text), { description: 'Current weather' })
+    const localized = await request('POST', { plugin: 'demo-github' }, translate)
+    assert.equal(localized.status, 200)
+    assert.equal(localized.body.original, true)
+    assert.equal(requests, 1)
     let result = await request('GET')
     const origins = Object.fromEntries(result.body.plugins.map(plugin => [plugin.module, plugin.origin.kind]))
     assert.deepEqual(origins, { 'demo-github': 'github', 'demo-npm': 'npm', 'demo-local': 'local', 'extra-local': 'local' })
-    assert.equal(result.body.plugins.find(p => p.module === 'demo-github').toolCount, 0)
+    const demo = result.body.plugins.find(p => p.module === 'demo-github')
+    assert.equal(demo.toolCount, 3)
+    assert.equal(demo.adjustableCount, 2)
+    assert.equal(demo.protectedCount, 1)
+    assert.match(demo.summary, /^查看城市天气/)
+    assert.equal(demo.canTranslate, false)
     assert.equal(result.body.plugins.find(p => p.module === 'demo-github').suggestedTools.length, 3)
     const weatherTool = (snapshot, name) => snapshot.body.groups.find(group => group.key === 'weather').tools.find(tool => tool.name === name)
     assert.equal(weatherTool(result, 'weather').owner.module, 'demo-github')
@@ -172,7 +215,12 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal((await request('POST', { tool: 'unknown', mode: 'eager' })).status, 400)
     assert.equal(result.body.groups.find(g => g.key === 'mcp').tools[0].owner.kind, 'ambiguous')
     result = await request('POST', { plugin: 'demo-github', mode: 'lazy' })
-    assert.equal(result.status, 400)
+    assert.equal(result.status, 200)
+    assert.equal(weatherTool(result, 'weather').mode, 'lazy')
+    assert.equal(weatherTool(result, 'weather_now').mode, 'lazy')
+    assert.equal(result.body.groups.find(g => g.key === 'render').mode, 'eager')
+    assert.equal(result.body.groups.find(g => g.key === 'mcp').mode, 'eager')
+    assert.ok(result.body.plugins.find(p => p.module === 'demo-github').tools.every(tool => tool.owner.evidence === 'source'))
     result = await request('POST', { acceptPlugin: 'demo-github' })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-github').toolCount, 3)
     assert.equal(result.body.groups.find(g => g.key === 'mcp').tools[0].owner.kind, 'ambiguous')
@@ -181,7 +229,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     result = await request('POST', { plugin: 'demo-github', mode: 'lazy' })
     assert.equal(result.body.groups.find(g => g.key === 'weather').mode, 'lazy')
     assert.equal(result.body.groups.find(g => g.key === 'render').mode, 'eager')
-    assert.equal(result.body.plugins.find(p => p.module === 'demo-github').mode, 'partial')
+    assert.equal(result.body.plugins.find(p => p.module === 'demo-github').mode, 'lazy')
     assert.equal(result.body.groups.find(g => g.key === 'mcp').mode, 'eager')
     result = await request('POST', { assignTool: 'mcp_github__create_issue', plugin: 'demo-npm' })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-npm').toolCount, 1)
@@ -191,6 +239,11 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(result.body.plugins.find(p => p.module === 'demo-local').toolCount, 2)
     result = await request('POST', { assignGroup: 'weather', plugin: null })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-local').toolCount, 0)
+    result = await request('POST', { assignTool: 'weather_now', plugin: 'demo-npm' })
+    result = await request('POST', { plugin: 'demo-npm', mode: 'eager' })
+    result = await request('POST', { plugin: 'demo-github', mode: 'lazy' })
+    assert.equal(weatherTool(result, 'weather').mode, 'lazy')
+    assert.equal(weatherTool(result, 'weather_now').mode, 'eager')
     result = await request('POST', { assignGroup: 'weather', plugin: 'demo-local' })
     result = await request('POST', { group: 'mcp', mode: 'lazy' })
     assert.equal(result.status, 200)
