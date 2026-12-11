@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import {
   applyGroupChoices, buildGroups, expandPatterns, groupKey, originOfSpec, packageFacts, pluginCatalog, pluginForGroup,
-  readSelection, repositoryUrl, rootsOf, tokensForGroup, writeSelection,
+  readSelection, readmeIntroduction, repositoryUrl, rootsOf, tokensForGroup, writeSelection,
 } from '../lib/panel.js'
 import { renderPanel } from '../lib/panel-page.js'
 
@@ -110,6 +110,12 @@ test('a group row carries the owning plugin when a catalog is supplied', () => {
   assert.equal(read.plugin, undefined, 'an unattributed group stays plain')
 })
 
+test('README introductions skip front matter and retain full descriptive paragraphs', () => {
+  const description = '详细介绍'.repeat(110)
+  const text = '---\ndescription: metadata\n---\n\n# Title\n\n**' + description + '**'
+  assert.equal(readmeIntroduction(text), description)
+})
+
 test('package facts fall back to the module name when nothing is readable', () => {
   const facts = packageFacts('dsh-definitely-not-installed-anywhere')
   assert.equal(facts.title, 'dsh-definitely-not-installed-anywhere')
@@ -160,36 +166,56 @@ test('group choices handle bare names and preserve protected tools', () => {
   assert.ok(specific.includes('weather_now'))
 })
 
-test('standalone panel sends plugin and source correction actions', async () => {
-  const fixture = { ok: true, plugins: [{ module: 'demo-plugin', title: 'Demo', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'] }], groups: [{ key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 10, tools: [{ name: 'weather', owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }] }] }
+test('standalone cards show descriptions and wire individual and bulk controls', async () => {
+  const tool = { name: 'weather', mode: 'lazy', description: 'Forecast & <conditions>', owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }
+  const fixture = {
+    ok: true,
+    plugins: [{ module: 'demo-plugin', title: 'Demo', intro: 'A detailed README introduction.', description: 'Package description.', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'], tools: [tool] }],
+    groups: [{ key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 10, tools: [tool] }],
+  }
   const ids = ['q', 'tab-groups', 'tab-sources', 'hint', 'all', 'reset', 'msg', 'list']
-  const elements = Object.fromEntries(ids.map(id => [id, { value: '', innerHTML: '', textContent: '', listeners: {}, addEventListener(event, handler) { this.listeners[event] = handler } }]))
+  const elements = Object.fromEntries(ids.map(id => [id, {
+    value: '', innerHTML: '', textContent: '', listeners: {},
+    addEventListener(event, handler) { this.listeners[event] = handler },
+    setAttribute(name, value) { this[name] = value },
+  }]))
   const document = { getElementById: id => elements[id] }
   const sent = []
-  const fetch = (_url, options) => { if (options && options.body) sent.push(JSON.parse(options.body)); return Promise.resolve({ json: async () => fixture }) }
+  const fetch = async (_url, options) => {
+    if (options?.body) sent.push(JSON.parse(options.body))
+    return { json: async () => fixture }
+  }
   const script = renderPanel('/lazy-tools/api').split('<script>')[1].split('</script>')[0]
   new Function('document', 'fetch', script)(document, fetch)
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.ok(elements.list.innerHTML.includes('Demo · 源码推测'))
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+  await settle()
+  assert.ok(elements.list.innerHTML.includes('A detailed README introduction.'))
+  assert.ok(elements.list.innerHTML.includes('Package description.'))
+  assert.ok(elements.list.innerHTML.includes('weather_extra'))
   const list = elements.list.listeners
   const action = (kind, value) => ({ target: { closest: selector => selector === 'button[' + kind + ']' ? { getAttribute: () => value } : null } })
-  list.click(action('data-expand', 'weather'))
-  assert.ok(elements.list.innerHTML.includes('data-edit="weather"'))
+  const clickMode = (kind, name) => {
+    const card = { hasAttribute: attribute => attribute === kind, getAttribute: () => name }
+    const button = { disabled: false, getAttribute: () => 'lazy', closest: () => card }
+    list.click({ target: { closest: selector => selector === 'button[data-v]' ? button : null } })
+  }
+  list.click(action('data-accept', 'demo-plugin'))
+  assert.deepEqual(sent.at(-1), { acceptPlugin: 'demo-plugin' })
+  await settle()
+  clickMode('data-plugin', 'demo-plugin')
+  assert.deepEqual(sent.at(-1), { plugin: 'demo-plugin', mode: 'lazy' })
+  await settle()
+  elements['tab-groups'].listeners.click()
+  assert.ok(elements.list.innerHTML.includes('Demo · 源码推测'))
+  assert.ok(elements.list.innerHTML.includes('Forecast &amp; &lt;conditions&gt;'))
+  assert.ok(elements.list.innerHTML.includes('data-tool="weather"'))
+  clickMode('data-tool', 'weather')
+  assert.deepEqual(sent.at(-1), { tool: 'weather', mode: 'lazy' })
+  await settle()
   list.click(action('data-edit', 'weather'))
   assert.ok(elements.list.innerHTML.includes('data-assign-tool="weather"'))
   list.change({ target: { value: 'demo-plugin', matches: selector => selector === 'select[data-assign-tool]', getAttribute: () => 'weather' } })
   assert.deepEqual(sent.at(-1), { assignTool: 'weather', plugin: 'demo-plugin' })
-  list.change({ target: { value: '__automatic__', matches: selector => selector === 'select[data-assign-group]', getAttribute: () => 'weather' } })
-  assert.deepEqual(sent.at(-1), { assignGroup: 'weather', plugin: null })
-  elements['tab-sources'].listeners.click()
-  assert.ok(elements.list.innerHTML.includes('data-plugin="demo-plugin"'))
-  assert.ok(elements.list.innerHTML.includes('weather_extra'))
-  list.click(action('data-accept', 'demo-plugin'))
-  assert.deepEqual(sent.at(-1), { acceptPlugin: 'demo-plugin' })
-  const card = { hasAttribute: name => name === 'data-plugin', getAttribute: () => 'demo-plugin' }
-  const button = { disabled: false, getAttribute: () => 'lazy', closest: () => card }
-  list.click({ target: { closest: selector => selector === 'button[data-v]' ? button : null } })
-  assert.deepEqual(sent.at(-1), { plugin: 'demo-plugin', mode: 'lazy' })
 })
 
 test('the standalone page contains executable panel JavaScript', () => {
@@ -202,7 +228,7 @@ test('the panel document scrolls its list instead of growing the page', () => {
   // 34 groups do not fit a pane; the list must own the scroll so the header and
   // the controls stay reachable.
   const html = renderPanel('/lazy-tools/api')
-  assert.ok(html.includes('#list{flex:1 1 auto;min-height:0;overflow-y:auto'))
+  assert.match(html, /\.lazy-grid\s*\{[^}]*min-height:\s*0;[^}]*overflow:\s*auto;/)
   assert.ok(html.includes('html,body{height:100%}'))
 })
 
