@@ -43,12 +43,12 @@ test('sidebar cards show descriptions and target the selected tool, plugin or gr
   const button = (tree, label) => tree.find(node => node?.type === 'button' && node.children.includes(label))
   const owner = { kind: 'plugin', title: 'Demo plugin', module: 'demo-plugin', evidence: 'manual' }
   const tools = [
-    { name: 'weather', mode: 'lazy', description: 'Detailed forecast for the next seven days.', owner },
+    { name: 'weather', mode: 'lazy', description: 'Detailed forecast for the next seven days.', canTranslate: true, owner },
     { name: 'weather_now', mode: 'eager', description: 'Current conditions from the native UI.', owner, protected: true },
   ]
-  const plugin = { module: 'demo-plugin', title: 'Demo plugin', version: '1.0.0', intro: 'A useful plugin', description: 'Detailed package description.', origin: { kind: 'local' }, toolCount: 2, mode: 'partial', suggestedTools: ['weather_extra'], tools }
+  const plugin = { module: 'demo-plugin', title: 'Demo plugin', version: '1.0.0', intro: 'A useful plugin', description: 'Detailed package description.', origin: { kind: 'local' }, toolCount: 2, adjustableCount: 1, protectedCount: 1, canTranslate: true, mode: 'partial', suggestedTools: ['weather_extra'], tools }
   const group = { key: 'weather', count: 2, mode: 'partial', eager: ['weather_now'], lazy: ['weather'], tokens: 12, tools }
-  const sourceTree = flatten(renderPanel([[group], [plugin], 'sources', '', '', '', { 'plugin:demo-plugin': true }, '']))
+  const sourceTree = flatten(renderPanel([[group], [plugin], 'sources', '', '', '', { 'plugin:demo-plugin': true, 'description:plugin:demo-plugin': true }, '']))
   assert.ok(sourceTree.includes('source · originLocal'))
   assert.ok(sourceTree.includes('A useful plugin'))
   assert.ok(sourceTree.includes('Detailed package description.'))
@@ -71,8 +71,12 @@ test('sidebar cards show descriptions and target the selected tool, plugin or gr
     assert.deepEqual(sent, { group: 'weather', mode: 'eager' })
     await button(weatherTree, 'lazy').props.onClick()
     assert.deepEqual(sent, { tool: 'weather', mode: 'lazy' })
-    await button(sourceTree, 'eager').props.onClick()
+    await button(sourceTree, 'allEager').props.onClick()
     assert.deepEqual(sent, { plugin: 'demo-plugin', mode: 'eager' })
+    await button(sourceTree, 'allLazy').props.onClick()
+    assert.deepEqual(sent, { plugin: 'demo-plugin', mode: 'lazy' })
+    await button(weatherTree, 'translateChinese').props.onClick()
+    assert.deepEqual(sent, { tool: 'weather' })
     await button(sourceTree, 'confirmSuggestions').props.onClick()
     assert.deepEqual(sent, { acceptPlugin: 'demo-plugin' })
   } finally { globalThis.fetch = originalFetch }

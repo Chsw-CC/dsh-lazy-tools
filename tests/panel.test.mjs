@@ -114,6 +114,9 @@ test('README introductions skip front matter and retain full descriptive paragra
   const description = '详细介绍'.repeat(110)
   const text = '---\ndescription: metadata\n---\n\n# Title\n\n**' + description + '**'
   assert.equal(readmeIntroduction(text), description)
+  const table = ['| | |', '|---|---|', '| Features<br/><img alt="example" src="./screenshot.png"> | Text |'].join('\n')
+  const lead = '<div><b>管理工作区文件和对话的侧栏面板，支持树形浏览和直接预览。</b><br/><img src="badge.svg"></div>'
+  assert.match(readmeIntroduction(table + '\n\n' + lead), /^管理工作区文件/)
 })
 
 test('package facts fall back to the module name when nothing is readable', () => {
@@ -167,10 +170,10 @@ test('group choices handle bare names and preserve protected tools', () => {
 })
 
 test('standalone cards show descriptions and wire individual and bulk controls', async () => {
-  const tool = { name: 'weather', mode: 'lazy', description: 'Forecast & <conditions>', owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }
+  const tool = { name: 'weather', mode: 'lazy', description: 'Forecast & <conditions>', canTranslate: true, owner: { kind: 'plugin', module: 'demo-plugin', title: 'Demo', evidence: 'source' } }
   const fixture = {
     ok: true,
-    plugins: [{ module: 'demo-plugin', title: 'Demo', intro: 'A detailed README introduction.', description: 'Package description.', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'], tools: [tool] }],
+    plugins: [{ module: 'demo-plugin', title: 'Demo', intro: 'A detailed README introduction.', description: 'Package description.', origin: { kind: 'npm' }, toolCount: 1, mode: 'lazy', suggestedTools: ['weather_extra'], canTranslate: true, tools: [tool] }],
     groups: [{ key: 'weather', count: 1, mode: 'lazy', eager: [], lazy: ['weather'], tokens: 10, tools: [tool] }],
   }
   const ids = ['q', 'tab-groups', 'tab-sources', 'hint', 'all', 'reset', 'msg', 'list']
@@ -181,18 +184,23 @@ test('standalone cards show descriptions and wire individual and bulk controls',
   }]))
   const document = { getElementById: id => elements[id] }
   const sent = []
-  const fetch = async (_url, options) => {
+  const fetch = async (url, options) => {
     if (options?.body) sent.push(JSON.parse(options.body))
-    return { json: async () => fixture }
+    return { json: async () => url.endsWith('/translate') ? { ok: true, text: '天气预报' } : fixture }
   }
   const script = renderPanel('/lazy-tools/api').split('<script>')[1].split('</script>')[0]
   new Function('document', 'fetch', script)(document, fetch)
   const settle = () => new Promise(resolve => setTimeout(resolve, 0))
   await settle()
-  assert.ok(elements.list.innerHTML.includes('A detailed README introduction.'))
   assert.ok(elements.list.innerHTML.includes('Package description.'))
-  assert.ok(elements.list.innerHTML.includes('weather_extra'))
+  assert.ok(elements.list.innerHTML.includes('全部收纳'))
+  assert.ok(!elements.list.innerHTML.includes('A detailed README introduction.'))
   const list = elements.list.listeners
+  const expand = key => list.click({ target: { closest: selector => selector === 'button[data-expand]' ? { getAttribute: name => name === 'data-expand' ? key : 'false' } : null } })
+  expand('description:plugin:demo-plugin')
+  assert.ok(elements.list.innerHTML.includes('A detailed README introduction.'))
+  expand('plugin:demo-plugin')
+  assert.ok(elements.list.innerHTML.includes('weather_extra'))
   const action = (kind, value) => ({ target: { closest: selector => selector === 'button[' + kind + ']' ? { getAttribute: () => value } : null } })
   const clickMode = (kind, name) => {
     const card = { hasAttribute: attribute => attribute === kind, getAttribute: () => name }
@@ -209,6 +217,10 @@ test('standalone cards show descriptions and wire individual and bulk controls',
   assert.ok(elements.list.innerHTML.includes('Demo · 源码推测'))
   assert.ok(elements.list.innerHTML.includes('Forecast &amp; &lt;conditions&gt;'))
   assert.ok(elements.list.innerHTML.includes('data-tool="weather"'))
+  list.click({ target: { closest: selector => selector === 'button[data-translate-kind]' ? { getAttribute: name => name === 'data-translate-kind' ? 'tool' : 'weather' } : null } })
+  await settle()
+  assert.ok(elements.list.innerHTML.includes('天气预报'))
+  assert.deepEqual(sent.at(-1), { tool: 'weather' })
   clickMode('data-tool', 'weather')
   assert.deepEqual(sent.at(-1), { tool: 'weather', mode: 'lazy' })
   await settle()

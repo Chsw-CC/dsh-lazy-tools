@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Prefer Chinese plugin introductions and add on-demand Chinese translations of plugin and tool descriptions using the DSH default model.
+- Keep cards compact by collapsing long descriptions, skipping README tables and media, and expanding tool details on demand.
+- Allow or defer a plugin’s tools in one click when ownership is manually set or uniquely matched by a declaration. Protected tools remain available.
+
 ## 1.2.4
 
 - Show tool-level plugin provenance within each group, including MCP server names.
