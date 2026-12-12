@@ -1,6 +1,6 @@
 # dsh-lazy-tools
 
-把常驻的工具 schema 目录换成**一个** `toolbox` 入口。
+用**一个** `toolbox` 入口按需加载工具，并在本地精简过长的命令输出。
 
 真实 profile 实测：**105 个工具、约 36,023 token 的 schema** 不再进入每一次请求。
 模型的可见面只留 9 个核心工具，加一个工具箱。
@@ -47,6 +47,29 @@ DSH 关闭可选运行上下文时不会注入候选。模糊请求可能没有�
 - 主会话直接用 `skill` 加载卡片对应的技能后，由 DSH 决定何时提供 `propose_action`。面板显示「DSH 按条件开放」。这项状态只表示允许宿主管理，实际能否提议卡片仍取决于本轮技能加载和宿主校验。
 - 工具箱不展示或转发这两项工具。原生技能加载器已注册时，技能目录和正文由 DSH 提供。面板提示「未发现全局 skill」时，需确认当前会话是否提供原生加载器。缺少原生加载器时，`toolbox` 仍可按配置读取允许模型调用的普通技能，但读取正文不会激活操作卡片。
 - `eager: false`、`autoEager: false` 和 `skills: false` 都不会关闭这两条原生路径。`skills: false` 只关闭工具箱的备用技能入口。
+## 输出压缩与回看
+
+在「工具放行 → 输出压缩」里可以调整开关、字符下限、包含和排除的工具名。保存后从下一次工具调用生效，已有会话也适用。此页独立恢复默认值，不改变工具放行范围。
+
+本插件借鉴 [RTK](https://github.com/rtk-ai/rtk) 的按命令过滤思路，在 DSH 内用 JavaScript 实现。无需安装额外的 CLI，也不会重写命令或请求另一个模型。默认仅考虑 1,200 到 262,144 个 UTF-16 代码单元的单段文本。只有连同回看提示一起估算仍节省至少 20% 时才替换展示文本。
+
+| 输出 | 保留内容 |
+| --- | --- |
+| Bun、npm、pytest、Cargo、Go 等测试 | 通过行数、失败用例、错误位置、断言和退出状态 |
+| 构建与依赖安装 | 汇总可识别的进度行，保留警告和诊断 |
+| Git 状态、日志和差异 | 文件状态、缩写提交哈希和标题、全部变更行及相邻上下文。精简的 diff 仅供阅读，应用补丁前先取原文 |
+| rg、grep 及部分静态检查 | 相邻的同路径结果合并文件名，保留位置和每条消息 |
+
+默认包含 `bash`、`ops_bash`、`shell`、`run_terminal_command`、`git_status`、`git_log`、`git_diff`、`run_tests`、`pytest` 和 `eslint`。填写包含列表会替换这组默认值。对于额外指定的纯文本工具，只处理已知的通过行和进度行。排除列表优先，可使用 `git_*` 这样的前缀规则。
+
+DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `value`、退出码和附加上下文都保持原样。直接调用、工具箱转发和程序化调用最多压缩一次。`run_code` 仅在最终文本与单个已确认的子调用输出一致时处理，也允许原样打印无错误的 OPS 标准输出。拼接结果、多媒体、原生技能与操作卡片、结构化数据、工具执行异常、已截断输出、复杂 Shell 管道和无法识别的格式会跳过。
+
+### 回看与统计
+
+压缩结果末尾给出回看调用。模型可通过 `toolbox({action:"recall",query:"结果末尾的编号"})` 取回原文，无需再次执行命令。原文限同一智能体和会话读取，并核对当前工具的可见性和注册身份。超过 15 分钟、关掉压缩、重载插件或容量不足时，记录会失效。
+
+回看缓存仅在内存中，每个智能体最多 8 条，插件实例最多 64 条，合计按 UTF-16 估算不超过 4 MiB。这里不改变宿主自身的日志与会话留存策略。面板统计仅记录本次插件运行期间的计数。估算净节省等于压缩前后 Token 差额减去回看原文的估算量，实际账单还取决于模型、缓存和其余上下文。
+
 ## 为什么不是全藏起来
 
 假设你把 105 个工具全收进工具箱。模型要读文件，得先 `{action:"list"}` 看到
@@ -126,6 +149,10 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
     toolHints: true               # 按当前用户请求提示至多 3 个已收纳工具
+    compressOutputs: true         # 设为 false 时禁用压缩与回看，面板无法覆盖
+    compressionMinChars: 1200     # 触发下限，允许 256 到 65536
+    compressionTools: []          # 空列表使用内置范围，也可指定精确名称
+    compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
@@ -152,6 +179,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 | `call` | `tool`, `arguments` | 通过宿主策略管线调用已收纳工具。仅零参数工具可以省略 `arguments` |
 | `skill` | `skill` | 缺少原生加载器时读取技能正文 |
 | `plugins` | 无 | 查询已安装的插件 |
+| `recall` | `query` | 按压缩结果附带的编号取回同一会话的原始文本 |
 
 ## 行为边界
 
@@ -160,7 +188,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 - **会话保留初始选择**。DSH 通知工具或限制变化时，插件会重新核对当前会话的可用范围。按条件激活的工具继续由 DSH 判断。
 - **仅模型可见面**：收窄作用于模型可见的工具集；工具本身仍注册在组合里。
 - **权限与重试**。`call` 通过 DSH 的 `ToolExecutionPipeline` 执行。参数校验失败会带回修正提示。遇到审批拒绝或取消时，不自动重试。执行期间注册项被替换时，原请求不能执行新实现。
-- **不裁剪真实结果**：`call` 返回原文；只有 `list`/`schema` 这类目录输出才有预算。
+- **原始值保留**。`call` 的程序返回值保留原文。符合压缩条件时，展示内容附带回看编号。
 - **递归护栏**：工具箱嵌套调用最多 6 层。
 
 ## 和同类插件的差别
@@ -193,6 +221,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 bun test tests/                      # 工具、面板、归属和技能回归测试
 bun run test:cards                  # 使用官方组件验证技能与操作卡片协作
 bun run test:discovery              # 验证真实提示词、已收纳工具、权限变化及分发
+bun run test:compression            # 验证执行管线、原值、回看与会话隔离
 node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 实测
 node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，不做门禁）
 ```
