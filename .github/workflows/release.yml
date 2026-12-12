@@ -56,6 +56,43 @@ jobs:
     with:
       ref: ${{ needs.verify.outputs.commit }}
 
+  market-asset:
+    needs: [verify, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Pack the prebuilt plugin for the market
+        run: |
+          filename=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+          test "$filename" = "chsw-dsh-lazy-tools-${RELEASE_TAG#v}.tgz"
+          mv "$RUNNER_TEMP/$filename" "$RUNNER_TEMP/dsh-lazy-tools.tgz"
+
+      - name: Keep the latest market download URL working
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="$RUNNER_TEMP/dsh-lazy-tools.tgz"
+          remote=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq '.assets[] | select(.name == "dsh-lazy-tools.tgz") | .digest')
+          if [[ -n "$remote" ]]; then
+            digest=$(sha256sum "$asset")
+            test "$remote" = "sha256:${digest%% *}"
+          else
+            gh release upload "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY"
+          fi
+
   publish:
     needs: [verify, test]
     runs-on: ubuntu-latest
