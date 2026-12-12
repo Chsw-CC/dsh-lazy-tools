@@ -7,7 +7,7 @@ export interface Config {
    * Tools that stay eager and native beside the toolbox. `*` is the only wildcard.
    * Defaults to the core set (read, write, edit, apply_patch, glob, grep, bash, todo_write),
    * plus run_code when the PTC composition provides it, filtered to what the registry actually provides.
-   * Pass false to defer everything.
+   * Pass false to clear the default set. DSH retains control of skill and propose_action.
    */
   eager?: string[] | false
   /** The earlier name for `eager`; both are read. */
@@ -16,7 +16,7 @@ export interface Config {
    * Also keep structural plugin tools eager by classifying them at runtime:
    * UI tools, context-compression tools, and tools whose result is an image
    * (the toolbox answers in text, so an image handed back through it is lost).
-   * Default true. Set false to keep only the explicit `eager` names.
+   * Default true. Disabling classification preserves the two native DSH call paths.
    */
   autoEager?: boolean
   /** Characters of each description kept in a catalog line (default 96). */
@@ -25,7 +25,9 @@ export interface Config {
   catalogTokenBudget?: number
   /** Narrow the visible tool surface per agent (default true). */
   hideOthers?: boolean
-  /** Include the skill catalog and the `skill` action (default true). */
+  /** Suggest up to three matching deferred tools in the current turn (default true). */
+  toolHints?: boolean
+  /** Allow fallback skill discovery and reading when the native loader is absent (default true). */
   skills?: boolean
   /**
    * Loader entry ids of plugins whose tools stay eager, written by the

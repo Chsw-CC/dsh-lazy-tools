@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+
+- Suggest up to three relevant deferred tools from the current user request. Matching runs locally and can be disabled with `toolHints: false`.
+- Rank Chinese and English searches by tool name and operation, group MCP tools by server, and retain callable names when a targeted listing exceeds its budget.
+- Keep native skill loading, action cards and other conditional tools under DSH control. Show the distinction between conditional access and a missing global skill loader in the panel.
+- Recheck scoped permissions when the registry changes, reject replacements during dispatch, and limit retry guidance to argument errors. Zero-parameter tools accept an omitted argument object.
+- Test discovery, permission changes, and the action card lifecycle with the official DSH components.
+
 ## 1.3.2
 
 - Refresh panel ownership from the live DSH registry and loaded components. Include the actual official tool providers, recognize literal names bound to constants, and require names to agree when matching execution callbacks.

@@ -30,7 +30,23 @@
 改动对新会话生效。当前会话的可见工具面是缓存的提示词前缀，中途重写会让每次请求
 重新计价，所以插件不会在会话进行中改变可见面。
 
-“重置”恢复部署配置；“全部收纳”收纳可选工具。为保证会话稳定，核心、界面和图像工具仍保持原生可用。
+“重置”恢复部署配置。“全部收纳”仅影响可选工具，受保护的工具继续由 DSH 管理。
+
+### 按当前请求发现工具
+
+插件可以从本轮用户输入中识别工具名、中英文关键词和部分中文短语，在 DSH 动态上下文里提供最多 3 个候选及简短参数签名。比如在安装了天气工具的环境中，用户说“帮我查明天的天气”，模型就能看到对应的工具名及参数。匹配在本机完成，不发送额外模型请求。提示只用于选工具，执行仍需模型发出明确调用并通过宿主检查。
+
+已显示完整参数的工具直接调用。已知收纳工具的名字时，可以直接走 `toolbox` 的 `call` 动作。需要查询时用 `{action:"list", query:"github 搜索 issue"}` 这样的短关键词。目录过长时按 MCP 服务分组，带关键词的查询优先保留具体工具名。拼写建议不会触发自动调用。
+
+DSH 关闭可选运行上下文时不会注入候选。模糊请求可能没有匹配项，模型仍可以主动查询目录。设置 `toolHints: false` 可以关闭自动提示，保留手动查询。
+
+### 与 DSH 操作卡片配合
+
+插件为已注册的 `skill` 和 `propose_action` 保留原生调用路径。单个工具、分组、整包和全局收纳都不会隐藏它们，旧的收纳记录也不会覆盖这条规则。
+
+- 主会话直接用 `skill` 加载卡片对应的技能后，由 DSH 决定何时提供 `propose_action`。面板显示「DSH 按条件开放」。这项状态只表示允许宿主管理，实际能否提议卡片仍取决于本轮技能加载和宿主校验。
+- 工具箱不展示或转发这两项工具。原生技能加载器已注册时，技能目录和正文由 DSH 提供。面板提示「未发现全局 skill」时，需确认当前会话是否提供原生加载器。缺少原生加载器时，`toolbox` 仍可按配置读取允许模型调用的普通技能，但读取正文不会激活操作卡片。
+- `eager: false`、`autoEager: false` 和 `skills: false` 都不会关闭这两条原生路径。`skills: false` 只关闭工具箱的备用技能入口。
 ## 为什么不是全藏起来
 
 假设你把 105 个工具全收进工具箱。模型要读文件，得先 `{action:"list"}` 看到
@@ -103,12 +119,13 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - bash
       - todo_write
       - run_code                  # 没有这个工具的部署会自动跳过
-    # eager: []                  # 显式列表为空；UI/压缩仍由 autoEager 放行；要全收请再设 autoEager:false
-    autoEager: true               # 按工具名/描述自动识别 UI 与上下文压缩工具；false = 只用显式 eager
+    # eager: []                  # 清空显式列表，原生技能和操作卡片仍由 DSH 管理
+    autoEager: true               # 按名称和描述识别界面、图像和上下文压缩工具
     includePlugins: []            # 设置页“插件收录”保存的 Loader entry id；新会话生效
     catalogDescriptionChars: 96  # 目录每行摘要长度
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
+    toolHints: true               # 按当前用户请求提示至多 3 个已收纳工具
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
@@ -123,7 +140,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **图片类工具同样默认放行。** `toolbox` 只回文本，内容块里的图片会被压成 JSON——调用成功但图不显示。所以 `generate_image`、`generate_images`、`edit_image`、`view_canvas` 以及名字以 `_screenshot` 结尾的工具也归为运行时识别，直接放行。
 
-**其余插件不默认收录。** `send_meme`、`session_dm_send`、`univer_api` 这类是“用到才调”的可选功能，默认留在工具箱：没调用时不占常驻 schema 的 token，要用时先 `list` 再 `call`。如果某个插件的提示词直接点名它的工具、而你又高频使用，再手动把那个名字加进 `eager`；不要因为“装了”就整包放行。要完全关掉自动识别，设 `autoEager: false`。
+**可选工具按需调用。** `send_meme`、`session_dm_send`、`univer_api` 等工具默认保留在工具箱中。高频工具可以通过 `eager` 放行。`autoEager: false` 关闭界面、图像和压缩工具的自动识别，宿主的条件工具仍保留原生路径。
 `keep` 是 `eager` 的旧拼写，仍然可读。
 
 ## 动作
@@ -132,16 +149,17 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 | --- | --- | --- |
 | `list` | `query?` | 工具名 + 参数签名 + 一行摘要 |
 | `schema` | `tools: string[]` | 这些工具的完整 JSON 参数 |
-| `call` | `tool`, `arguments` | 走完整策略管线执行；失败时附参数表 |
+| `call` | `tool`, `arguments` | 通过宿主策略管线调用已收纳工具。仅零参数工具可以省略 `arguments` |
+| `skill` | `skill` | 缺少原生加载器时读取技能正文 |
+| `plugins` | 无 | 查询已安装的插件 |
 
 ## 行为边界
 
 - **失败开放**：工具箱自身没注册成功时不收窄视图（否则 agent 会失去全部能力），下一步重试；
   连续失败 3 次后保持全开，不再打扰注册表。
-- **只装一次**：可见面在会话内安装一次后不再改写，提示前缀字节稳定。
+- **会话保留初始选择**。DSH 通知工具或限制变化时，插件会重新核对当前会话的可用范围。按条件激活的工具继续由 DSH 判断。
 - **仅模型可见面**：收窄作用于模型可见的工具集；工具本身仍注册在组合里。
-- **不绕过策略**：`call` 走插件自己的 `ToolExecutionPipeline`，审批、guard、超时、
-  post-execute 策略与直调完全一致。
+- **权限与重试**。`call` 通过 DSH 的 `ToolExecutionPipeline` 执行。参数校验失败会带回修正提示。遇到审批拒绝或取消时，不自动重试。执行期间注册项被替换时，原请求不能执行新实现。
 - **不裁剪真实结果**：`call` 返回原文；只有 `list`/`schema` 这类目录输出才有预算。
 - **递归护栏**：工具箱嵌套调用最多 6 层。
 
@@ -149,7 +167,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 同赛道里做得更早、也更完整的几个，都对过一遍：
 
-- [everclear077/dsh-progressive-tools](https://github.com/everclear077/dsh-progressive-tools) — `stable-proxy`：固定请求面、目录留在内存、派发走普通管线。核心论点是工具列表必须字节稳定，否则缓存前缀失效——本插件的"只装一次"直接沿用这条。
+- [everclear077/dsh-progressive-tools](https://github.com/everclear077/dsh-progressive-tools) — `stable-proxy`：固定请求面、目录留在内存、派发走普通管线。本插件同样保持用户选择稳定，工具匹配提示独立放在本轮上下文中。
 - [Letter2025/dsh-tool-search](https://github.com/Letter2025/dsh-tool-search) — Hermes 风格分层披露：0–3 四档，`tool_search`/`tool_describe`/`tool_call` 三件套，核心工具 eager。
 - [vibeinging/dsh-tool-search](https://github.com/vibeinging/dsh-tool-search) — 同样用 `ctx.tools.restrict()` 收窄，选中的工具持久化到会话事件，独立的父级过滤仍然优先。
 
@@ -165,15 +183,16 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 ## 已知限制
 
-- **点号工具名不计入签名恢复**。`mcp.server.tool` 这类名字在目录里按分隔符分组，
-  用 `query` 逐个前缀取回时可能漏掉；它们仍能在 `list` 里看到分组计数，但没有逐条签名。
+- **工具推荐有局限**。关键词和短语只能覆盖部分表达方式。匹配结果本身不授予权限，也不能保证模型一定会调用某项工具。
 - **收窄是模型可见面**。工具本身仍注册在组合里，其他插件照常装配；只是这个 agent 看不到它们。
 - **短会话未必回本**。工具箱自身约 400 token，1–2 轮的会话摊不回来，工具多的长期会话才是目标场景。
 
 ## 开发
 
 ```bash
-bun test tests/                      # 56 条：目录格式化、签名截断、装配/收窄/分发/自纠错
+bun test tests/                      # 工具、面板、归属和技能回归测试
+bun run test:cards                  # 使用官方组件验证技能与操作卡片协作
+bun run test:discovery              # 验证真实提示词、已收纳工具、权限变化及分发
 node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 实测
 node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，不做门禁）
 ```
