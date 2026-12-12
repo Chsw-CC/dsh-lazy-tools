@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict'
-import { mock, test } from 'bun:test'
+import { afterAll, beforeAll, mock, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+// The developer's saved tool visibility and compression preferences are not test fixtures.
+let previousHome
+beforeAll(() => {
+  previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(tmpdir(), 'lazy-tests-' + randomUUID())
+})
+afterAll(() => {
+  if (previousHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousHome
+})
 
 // --- fake Harness seams -----------------------------------------------------
 // A core set the plugin keeps eager by default, plus a deferred tail shaped like
@@ -184,6 +198,25 @@ test('panel group changes preserve core tools and reset deployment defaults', as
       await endpoint(req, res)
       return { status, body: JSON.parse(text) }
     }
+    const disabled = { enabled: false, minChars: 4096, include: ['bash'], exclude: ['ops_*'] }
+    assert.equal((await request('GET', null, handler, false)).body.compression, undefined)
+    assert.equal((await request('POST', { compression: disabled }, handler, false)).status, 403)
+    assert.equal((await request('GET')).body.compression.enabled, true)
+    assert.equal((await request('POST', { compression: { ...disabled, minChars: 0 } })).status, 400)
+    assert.equal((await request('POST', { compression: { ...disabled, include: ['*'] } })).status, 400)
+    const changed = await request('POST', { compression: disabled })
+    assert.equal(changed.body.compression.enabled, false)
+    assert.equal(changed.body.compression.minChars, 4096)
+    assert.deepEqual(changed.body.compression.rows, [])
+    assert.deepEqual(changed.body.compression.exclude, ['ops_*'])
+    assert.equal((await request('POST', { tool: 'weather', mode: 'lazy' })).status, 200)
+    assert.equal((await request('DELETE')).body.compression.enabled, false)
+    const { readSelection } = await import('../lib/panel.js')
+    assert.deepEqual(readSelection().compression, disabled)
+    const reset = await request('POST', { compression: null })
+    assert.equal(reset.body.compression.minChars, 1200)
+    assert.equal(reset.body.compression.enabled, true)
+    assert.equal(readSelection().compression, undefined)
     const translate = routes.get('/lazy-tools/api/translate')
     assert.equal(typeof translate, 'function')
     assert.equal((await request('POST', { tool: 'weather_now' }, translate, false)).status, 403)
@@ -332,12 +365,19 @@ test('registers exactly one toolbox tool and a stable guide section', () => {
   const toolbox = mount()
   assert.equal(registered.length, 1)
   assert.equal(toolbox.name, 'toolbox')
-  assert.deepEqual(toolbox.parameters.action.enum, ['list', 'schema', 'call', 'skill', 'plugins'])
+  assert.deepEqual(toolbox.parameters.action.enum, ['list', 'schema', 'call', 'skill', 'plugins', 'recall'])
   assert.ok(toolbox.parameters.action.required, 'action is the only required field')
   assert.equal(Object.keys(toolbox.parameters).filter(key => toolbox.parameters[key].required).length, 1)
   assert.equal(sections.length, 1)
   assert.equal(sections[0].order, 4800)
   assert.equal(sections[0].interpolate, false, 'the guide must not re-interpolate per step')
+})
+
+test('hard opt-out removes the recall action and both output listeners', () => {
+  const toolbox = mount({ compressOutputs: false })
+  assert.ok(!toolbox.parameters.action.enum.includes('recall'))
+  assert.ok(!handlers.has('tools/post-execute'))
+  assert.ok(!handlers.has('tools/result'))
 })
 
 test('the eager surface is the core tools, and unknown core names are dropped', () => {

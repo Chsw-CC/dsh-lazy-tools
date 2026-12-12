@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict'
+import { test } from 'bun:test'
+import { createCompression, compressionSettings } from '../lib/compression.js'
+import { outputKind, filterOutput } from '../lib/output-filters.js'
+import { estimateTokens } from '../lib/catalog.js'
+
+const many = (fn, count = 90) => Array.from({ length: count }, (_, i) => fn(i)).join('\n')
+const tests = many(i => '(pass) formats number ' + i + ' in the UI [1.23ms]') + '\n90 pass\n0 fail'
+const result = text => ({ isError: false, content: [{ type: 'text', text }], value: text })
+const accepted = { kind: 'accept', additionalContexts: [{ role: 'user', content: 'retained' }] }
+const ticket = text => text.match(/query:"([a-f\d]{24})"/)?.[1]
+function fixture(config, saved) {
+  const agent = { session: { id: 's1' } }
+  const scope = new Map(['bash', 'ops_bash', 'toolbox', 'run_tests', 'weather', 'read', 'ui_render', 'build_log'].map(name => [name, { name }]))
+  const policy = createCompression({ toolName: 'toolbox', config, saved,
+    resolve: name => scope.get(name), protectedTool: name => name === 'ui_render' })
+  const exec = (name = 'bash', extra) => ({ name, agent, token: Symbol('dispatch'), arguments: { command: 'bun test' }, ...extra })
+  async function emit(call, original, downstream = accepted) {
+    const decision = await policy.post(call, original, async () => downstream)
+    const final = decision.content ? { ...original, content: decision.content } : original
+    policy.observe(call, final)
+    return { decision, text: final.content?.[0]?.text, value: final.value }
+  }
+  return { agent, scope, policy, exec, emit }
+}
+
+test('simple command classification respects structured modes, compound shells and unknown flags', () => {
+  for (const [command, kind] of [
+    ['git -C "path with spaces" diff', 'diff'], ['git status', 'status'], ['git log -12', 'log'],
+    ['CI=true npm test', 'tests'], ['bun test tests/', 'tests'], ['npx vitest run', 'tests'],
+    ['python3 -m pytest', 'tests'], ['go test ./...', 'tests'], ['cargo test', 'tests'],
+    ['pnpm run lint', 'lint'], ['npx eslint src', 'lint'], ['pnpm install', 'build'], ['npm ci', 'build'],
+    ['rg hello src', 'matches'], ['git grep test', 'matches'],
+  ]) assert.equal(outputKind('ops_bash', { command }), kind, command)
+  for (const command of ['cat data.log', 'echo bun test', 'git log --format=%H', 'git status --porcelain=v2',
+    'rg --json foo', 'npm test -- --reporter=json', 'bun test && git status', 'git diff | head',
+    'npm test\ncat file', 'git diff $(echo arg)', 'npm test > out', 'git diff --numstat']) {
+    assert.equal(outputKind('bash', { command }), undefined, command)
+  }
+})
+
+test('test runners collapse passes only and retain failures, locations, warnings and exits', () => {
+  const important = ['FAIL src/a.test.ts:9', 'AssertionError: bad', '  Expected true, received false', '  at Runner (runner.ts:11)',
+    '[stderr]', 'npm ERR! missing file', 'Downloading warning: unavailable', '检查失败', '11 passed, 1 failed', '[exit code: 1]']
+  const samples = ['\x1b[32m(pass) first\x1b[0m', 'PASS tests/a.js', '✓ addition returns four', 'test works ... ok',
+    'ok 2 - arithmetic', '--- PASS: TestBind', 'tests/a.py::test_add PASSED [ 40%]']
+  const filtered = filterOutput('tests', [...samples, ...important].join('\r\n'))
+  assert.equal(filtered, '[7 passing test lines collapsed]\n' + important.join('\n'))
+})
+
+test('git contexts retain every changed line, headers, staged state and commit subjects', () => {
+  const diff = ['diff --git a/x b/x', '--- a/x', '+++ b/x', '@@ -1,7 +1,7 @@', ' first', ' a', ' b', ' last', '-old', '+new'].join('\n')
+  const summary = filterOutput('diff', diff)
+  assert.ok(summary.includes(' first\n[… 2 unchanged lines …]\n last\n-old\n+new'))
+  assert.ok(summary.startsWith('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@'))
+  const state = filterOutput('status', 'On branch main\nChanges to be committed:\n\tmodified:   file.js\n\tnew file:   x.txt\nChanges not staged:\n\tdeleted:    old.txt')
+  assert.equal(state, 'On branch main\nChanges to be committed:\nM file.js\nA x.txt\nChanges not staged:\nD old.txt')
+  const log = 'commit ' + 'a'.repeat(40) + '\nAuthor: Alice <demo@example.net>\nDate:   today\n\n    fix the parser\n\n    body'
+  assert.match(filterOutput('log', log), /aaaaaaaaaaaa fix the parser — Alice\n    body/)
+})
+
+test('path grouping retains match positions, drive letters and all diagnostic messages', () => {
+  const m = many(i => 'C:/project/lib/local/module.ts:' + i + ':12:text ' + i, 16)
+  const compact = filterOutput('matches', m)
+  assert.equal(compact.split('C:/project/lib/local/module.ts').length, 2)
+  assert.ok(compact.endsWith('  15:12:text 15'))
+  const lint = many(i => 'src/file.ts(' + i + ',4): error TS123: message ' + i, 10)
+  const diagnostics = filterOutput('lint', lint)
+  assert.equal(diagnostics.split('error TS123').length, 11)
+  assert.match(diagnostics, /\(9,4\): error TS123: message 9/)
+  const build = filterOutput('build', 'Compiling package\nFetching dependencies\nnpm http fetch GET\nWarning: missing option\nBuild complete')
+  assert.equal(build, '[3 progress lines collapsed]\nWarning: missing option\nBuild complete')
+})
+
+test('rendering and recall preserve original CRLF and structured shell data and count only actual results', async () => {
+  const { exec, policy, emit } = fixture()
+  const raw = tests.replaceAll('\n', '\r\n')
+  const value = { kind: 'foreground', status: 'completed', exitCode: 0, stdout: { text: raw, truncated: false }, stderr: { text: '' } }
+  const out = await emit(exec('ops_bash'), { ...result(raw), value })
+  assert.equal(out.value, value)
+  assert.equal(out.decision.additionalContexts, accepted.additionalContexts)
+  const id = ticket(out.text)
+  assert.ok(id)
+  assert.deepEqual(policy.snapshot().rows, [{ tool: 'ops_bash', count: 1, input: estimateTokens(raw), output: estimateTokens(out.text), recalls: 0, recovered: 0 }])
+  assert.ok(!JSON.stringify(policy.snapshot()).includes('formats number'))
+  const call = exec('toolbox', { arguments: { action: 'recall', query: id } })
+  const original = policy.recall(call, id)
+  assert.deepEqual(original, { ok: true, text: raw })
+  const recalled = await emit(call, { ...result(raw), value: original })
+  assert.equal(recalled.text, raw)
+  assert.equal(policy.snapshot().rows[0].recovered, estimateTokens(raw))
+  assert.equal(policy.snapshot().rows[0].recalls, 1)
+  policy.dispose()
+})
+
+test('never project failed, structured, truncated, protected, tiny, oversized or low-gain text', async () => {
+  const { policy, exec, emit, scope } = fixture({ compressionTools: ['bash', 'weather', 'read', 'ui_render'] })
+  const raw = result(tests)
+  for (const candidate of [
+    { ...raw, isError: true }, { ...raw, concludesTurn: true }, { ...raw, value: { status: 'cancelled', cancelled: true } },
+    { ...raw, content: [...raw.content, { type: 'image', attachment: 'image' }] },
+    { ...raw, value: { permission: {}, exitCode: 1, stdout: tests } },
+    { ...raw, value: { exitCode: 0, stdout: { text: tests, truncated: true } } },
+    result(JSON.stringify({ details: tests }, null, 2)), result('[\n' + JSON.stringify(tests) + '\n]'), result('<system-reminder>\n' + tests),
+    result(tests + '\n[lazy-tools: placeholder]'), result(tests + '\n[output truncated; full output: /temp/log]'),
+    result('PASS one\nPASS two\nPASS three\nPASS four'), result(tests.repeat(100)),
+    result('ordinary\ncontent\nwith\nno\nknown\nformat\n'.repeat(90)), result('PASS x\n' + 'long line\n'.repeat(160)),
+  ]) assert.equal((await emit(exec(), candidate)).decision, accepted)
+  for (const call of [exec('weather'), exec('ui_render'), exec('read'), exec('bash', { signal: { aborted: true } }),
+    exec('bash', { agent: undefined }), exec('run_code'), exec('toolbox', { arguments: { action: 'schema' } })]) {
+    const original = call.name === 'weather' ? { ...raw, value: { data: tests } } : raw
+    assert.equal((await emit(call, original)).decision, accepted)
+  }
+  scope.get('bash').finalizeContent = () => []
+  assert.equal((await emit(exec(), raw)).decision, accepted)
+  assert.deepEqual(policy.snapshot().rows, [])
+})
+
+test('PTC consumes exact child values and only a matching final print is compacted once', async () => {
+  const { policy, exec, emit } = fixture()
+  for (const altered of [true, false]) {
+    const outer = exec('run_code'), nested = exec('toolbox', { parent: { token: outer.token }, arguments: { action: 'call', tool: 'run_tests' } })
+    const child = await emit(exec('run_tests', { parent: nested.token }), result(tests))
+    assert.equal(child.decision, accepted)
+    const forwarded = await emit(nested, { ...result(tests), value: { ok: true, text: tests } })
+    assert.equal(forwarded.text, tests)
+    const print = altered ? 'custom output\n' + tests : tests + '\n'
+    const top = await emit(outer, { ...result(print), value: { logs: [print] } })
+    assert.deepEqual(top.value, { logs: [print] })
+    if (altered) assert.equal(top.decision, accepted)
+    else {
+      assert.equal(top.text.split('[lazy-tools:').length, 2)
+      assert.equal(policy.recall(exec(), ticket(top.text)).text, print)
+    }
+  }
+  assert.equal(policy.snapshot().rows[0].count, 1)
+  assert.equal(policy.snapshot().rows[0].tool, 'run_tests')
+  policy.dispose()
+})
+
+test('downstream policy changes win and an overridden proposal is never retrievable', async () => {
+  const { policy, exec, emit } = fixture()
+  for (const decision of [{ kind: 'block', feedback: [] }, { kind: 'accept', content: [] }, { kind: 'accept', value: 'private' }]) {
+    assert.equal((await emit(exec(), result(tests), decision)).decision, decision)
+  }
+  const call = exec()
+  const proposal = await policy.post(call, result(tests), async () => accepted)
+  const id = ticket(proposal.content[0].text)
+  policy.observe(call, result('redacted'))
+  assert.throws(() => policy.recall(call, id), /unavailable/)
+  assert.equal(policy.snapshot().rows.length, 0)
+  await assert.rejects(policy.post(exec(), result(tests), async () => { throw new Error('guard refused') }), /guard refused/)
+})
+
+test('an ID is scoped to the same live agent, session, definition, access and expiry', async () => {
+  const { policy, agent, exec, emit, scope } = fixture()
+  const id = ticket((await emit(exec(), result(tests))).text)
+  const denied = call => assert.throws(() => policy.recall(call, id), /unavailable/)
+  denied(exec('bash', { agent: { session: agent.session } }))
+  agent.session.id = 'changed'
+  denied(exec())
+  agent.session.id = 's1'
+  const original = scope.get('bash')
+  scope.set('bash', { name: 'bash' })
+  denied(exec())
+  scope.delete('bash')
+  denied(exec())
+  scope.set('bash', original)
+  assert.equal(policy.recall(exec(), id).text, tests)
+  const now = Date.now
+  try {
+    Date.now = () => now() + 16 * 60 * 1000
+    denied(exec())
+  } finally { Date.now = now; policy.dispose() }
+})
+
+test('OPS headers do not hide eligible output or turn structured JSON into log text', async () => {
+  const { policy, exec, emit } = fixture()
+  const header = '[cwd: resolvedFrom="main"; cwdSource="explicit"]\n'
+  const raw = header + '[stderr]\n' + tests + '\n[exit code: 1]'
+  const summary = filterOutput('tests', raw)
+  assert.ok(summary.startsWith(header + '[stderr]\n'))
+  assert.ok(summary.endsWith('[exit code: 1]'))
+  assert.equal(filterOutput('tests', header + JSON.stringify([tests])), undefined)
+  for (const fail of [true, false]) {
+    const outer = exec('run_code')
+    const value = { kind: 'foreground', status: fail ? 'failed' : 'completed', exitCode: fail ? 1 : 0,
+      stdout: { text: tests }, stderr: { text: fail ? 'extra error' : '' } }
+    await emit(exec('ops_bash', { parent: outer.token }), { ...result(header + tests + '\n[exit code: ' + value.exitCode + ']'), value })
+    const printed = await emit(outer, { ...result(tests), value: { logs: [tests] } })
+    if (fail) assert.equal(printed.decision, accepted)
+    else assert.ok(printed.text.includes('tools.toolbox({action:"recall"'))
+  }
+  assert.equal(policy.snapshot().rows[0].count, 1)
+  policy.dispose()
+})
+
+test('savings include the recall hint and the original must still be accessible', async () => {
+  const { policy, exec, emit, scope } = fixture()
+  const raw = '(pass) A small test case\n'.repeat(14) + 'z'.repeat(1050)
+  assert.ok(filterOutput('tests', raw).length < raw.length * 0.8)
+  assert.equal((await emit(exec(), result(raw))).decision, accepted)
+  scope.delete('toolbox')
+  assert.equal((await emit(exec(), result(tests))).decision, accepted)
+  assert.deepEqual(policy.snapshot().rows, [])
+})
+
+test('storage stays bounded across live sessions without leaking per-agent records', async () => {
+  const { policy, exec, emit } = fixture()
+  const ids = []
+  for (let i = 0; i < 65; i++) {
+    const call = exec('bash', { agent: { session: { id: 'agent-' + i } } })
+    ids.push([call, ticket((await emit(call, result(tests))).text)])
+  }
+  assert.throws(() => policy.recall(...ids[0]), /unavailable/)
+  assert.equal(policy.recall(...ids[1]).text, tests)
+  assert.throws(() => policy.recall(ids[1][0], ids[64][1]), /unavailable/)
+  policy.dispose()
+  assert.throws(() => policy.recall(...ids[64]), /unavailable/)
+})
+
+test('the ninth output evicts only the oldest item of this agent and disabling clears the cache', async () => {
+  const { policy, exec, emit } = fixture()
+  const keys = []
+  for (let i = 0; i < 9; i++) keys.push(ticket((await emit(exec(), result(tests))).text))
+  assert.equal(new Set(keys).size, 9)
+  assert.throws(() => policy.recall(exec(), keys[0]), /unavailable/)
+  assert.equal(policy.recall(exec(), keys[1]).text, tests)
+  policy.configure({ ...policy.snapshot(), enabled: false })
+  assert.equal((await emit(exec(), result(tests))).decision, accepted)
+  policy.configure(null)
+  assert.throws(() => policy.recall(exec(), keys.at(-1)), /unavailable/)
+})
+
+test('include lists are exact, exclusions win and invalid settings do not break the plugin', async () => {
+  const saved = { enabled: true, minChars: 256, include: ['build_log', 'ops_bash'], exclude: ['ops_*'] }
+  const { policy, exec, emit } = fixture({}, saved)
+  assert.equal((await emit(exec('ops_bash'), result(tests))).decision, accepted)
+  assert.equal((await emit(exec('bash'), result(tests))).decision, accepted)
+  assert.ok(ticket((await emit(exec('build_log'), result(tests))).text))
+  assert.throws(() => compressionSettings({ ...saved, include: ['*'] }))
+  assert.throws(() => compressionSettings({ ...saved, minChars: 255 }))
+  assert.equal(fixture({ compressOutputs: false }, saved).policy.snapshot().enabled, false)
+  assert.equal(fixture({ compressionMinChars: -1 }).policy.snapshot().locked, true)
+  policy.dispose()
+})

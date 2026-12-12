@@ -27,6 +27,14 @@ export interface Config {
   hideOthers?: boolean
   /** Suggest up to three matching deferred tools in the current turn (default true). */
   toolHints?: boolean
+  /** Permit local compression of long model-facing CLI output. Default true. */
+  compressOutputs?: boolean
+  /** Minimum text length, in UTF-16 code units. Default 1200, range 256–65536. */
+  compressionMinChars?: number
+  /** Exact tool names. An empty list selects the built-in CLI adapters. */
+  compressionTools?: string[]
+  /** Exclusions override inclusion. A trailing * matches names by prefix. */
+  compressionExclude?: string[]
   /** Allow fallback skill discovery and reading when the native loader is absent (default true). */
   skills?: boolean
   /**

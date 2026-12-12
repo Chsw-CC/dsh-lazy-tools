@@ -11,7 +11,7 @@ const loaderWindow = { __ModuleLoader__: { load: value => { spec = value } } }
 new Function('window', code)(loaderWindow)
 assert.equal(typeof spec.factory, 'function')
 
-async function boot(hostTools = []) {
+async function boot(hostTools = [], compression) {
   const html = renderPanel('/lazy-tools/api')
   const { document, window } = parseHTML(html)
   const owner = { kind: 'plugin', title: 'Demo', module: 'demo-plugin', evidence: 'source' }
@@ -24,7 +24,7 @@ async function boot(hostTools = []) {
   }
   const other = { module: 'other-plugin', title: 'Other', description: 'Another plugin.', firstParty: true, toolCount: 0, sessionToolCount: 2, mode: 'unknown', tools: [] }
   const fixture = {
-    ok: true,
+    ok: true, compression,
     plugins: [plugin, other],
     groups: [{ key: 'weather', count: 2, mode: 'partial', tokens: 6, tools: [weather, renderUi] }],
   }
@@ -37,6 +37,9 @@ async function boot(hostTools = []) {
     const payload = options.body ? JSON.parse(options.body) : undefined
     if (payload || url.includes('refresh=')) calls.push({ url, payload })
     if (payload?.plugin && payload.mode) plugin.mode = payload.mode
+    if (payload && Object.hasOwn(payload, 'compression')) {
+      fixture.compression = payload.compression ? { ...compression, ...payload.compression } : compression
+    }
     return { json: async () => url.endsWith('/translate') ? { ok: true, text: '天气预报' } : fixture }
   }
   new Function('window', 'document', 'fetch', document.querySelector('script').textContent)(window, document, fetch)
@@ -122,6 +125,43 @@ test('the panel distinguishes a missing global skill tool from normal activation
 
 test('the browser module id is the package name the host looks up', () => {
   assert.equal(spec.id, pkg.name)
+})
+
+test('output preferences have an independent reset, visible savings and safe rendering', async () => {
+  const settings = { enabled: true, minChars: 1200, include: [], exclude: [], builtins: ['bash', 'ops_bash'],
+    rows: [{ tool: '<img src=x>', count: 5, input: 900, output: 200, recovered: 100, recalls: 1 }] }
+  const { document, window, click, calls, flush } = await boot([], settings)
+  const node = key => document.querySelector('[data-control="' + key + '"]')
+  click('[data-action="output"]')
+  assert.equal(node('cards').hidden, true)
+  assert.equal(node('out-enabled').checked, true)
+  assert.equal(node('output-stats').querySelector('img'), null)
+  assert.match(node('output-stats').textContent, /600/)
+  node('out-min').value = '10'
+  node('out-min').dispatchEvent(new window.Event('input', { bubbles: true }))
+  click('[data-action="save-output"]')
+  assert.match(node('message').textContent, /65536/)
+  assert.equal(calls.length, 0)
+  node('out-min').value = '4096'
+  click('[data-action="refresh"]')
+  await flush()
+  assert.equal(node('out-min').value, '4096')
+  node('out-enabled').checked = false
+  node('out-include').value = 'bash，ops_bash, run_tests'
+  node('out-exclude').value = 'ops_*'
+  click('[data-action="save-output"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { compression: { enabled: false, minChars: 4096,
+    include: ['bash', 'ops_bash', 'run_tests'], exclude: ['ops_*'] } })
+  assert.match(node('message').textContent, /下次工具调用/)
+  click('[data-action="reset-output"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { compression: null })
+  assert.equal(node('out-enabled').checked, true)
+  assert.equal(node('out-min').value, '1200')
+  click('[data-action="plugins"]')
+  assert.equal(node('output').hidden, true)
+  assert.equal(node('cards').hidden, false)
 })
 
 test('the panel occupies the workspace rail and its main page', () => {

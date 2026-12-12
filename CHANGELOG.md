@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0
+
+- Condense recognized test, build, Git, search and lint output locally. Keep the original values for programmatic calls and preserve error details.
+- Retrieve original text with the existing toolbox using a short-lived ID restricted to the same agent, session and tool registration.
+- Add an Output tab with live settings, tool filters and per-tool savings estimates that account for recalls.
+- Exercise direct and deferred execution, structured shell results, policy overrides and recall against the DSH pipeline.
+
 ## 1.4.0
 
 - Suggest up to three relevant deferred tools from the current user request. Matching runs locally and can be disabled with `toolHints: false`.
