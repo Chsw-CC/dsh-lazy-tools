@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.3.1
 
 - Cache tool indexes, projected schemas, plugin inventory and ownership results across requests, with explicit invalidation on registry changes.
 - Split HTTP panel routes from the plugin entry point and share one browser panel between the workspace slot and standalone page.
 - Persist panel selections through an atomic replacement and expand CI syntax coverage for all runtime modules.
+- Replace whole-panel rerenders with incremental card updates that preserve expanded details, scroll position and focus.
 
 ## 1.3.0
 
