@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2
+
+- Refresh panel ownership from the live DSH registry and loaded components. Include the actual official tool providers, recognize literal names bound to constants, and require names to agree when matching execution callbacks.
+- Attribute MCP tools to their bundle when the server matches, and display session-scoped tool counts separately from global controls.
+- Add manual rescanning and refresh visible panels every 15 seconds. Keep unresolved or conflicting claims out of plugin-wide selection.
+
 ## 1.3.1
 
 - Cache tool indexes, projected schemas, plugin inventory and ownership results across requests, with explicit invalidation on registry changes.
