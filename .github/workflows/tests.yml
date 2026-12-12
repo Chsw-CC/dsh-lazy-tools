@@ -42,10 +42,16 @@ jobs:
         run: npm install --no-package-lock --ignore-scripts
 
       - name: Syntax check
-        run: node --check lib/index.js && node --check lib/catalog.js && node --check lib/panel.js && node --check lib/panel-routes.js && node --check lib/panel-page.js && node --check lib/ownership.js && node --check lib/translation.js && node --check lib/client.js
+        run: node --check lib/index.js && node --check lib/catalog.js && node --check lib/discovery.js && node --check lib/panel.js && node --check lib/panel-routes.js && node --check lib/panel-page.js && node --check lib/ownership.js && node --check lib/translation.js && node --check lib/client.js
 
       - name: Test suite
         run: bun test tests/
+
+      - name: DSH tool discovery and policy integration
+        run: bun run test:discovery
+
+      - name: DSH action card integration
+        run: bun run test:cards
 
       - name: First-call cost (informational)
         run: node scripts/measure-first-call.mjs

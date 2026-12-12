@@ -226,6 +226,14 @@ test('group labels keep their separator, so different families do not collapse',
   assert.ok(grouped.text.includes('- mcp.* (1)'), grouped.text)
 })
 
+test('MCP groups expose searchable server prefixes instead of a shared transport label', () => {
+  const entries = Array.from({ length: 80 }, (_, i) => ({ name: 'mcp__' + (i % 2 ? 'github' : 'work-docs') + '__task_' + i }))
+  const result = buildTieredCatalog(entries, { budgetTokens: 70 })
+  assert.equal(result.tier, 3)
+  assert.match(result.text, /mcp__github__\* \(40\)/)
+  assert.match(result.text, /mcp__work-docs__\* \(40\)/)
+})
+
 test('a signature is clipped before the listing collapses to prefix groups', () => {
   // Shapes taken from a real 105-tool profile: long signatures are what push a
   // full catalog past its budget, and prefix groups are what a model cannot call.

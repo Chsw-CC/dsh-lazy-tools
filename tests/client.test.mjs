@@ -11,7 +11,7 @@ const loaderWindow = { __ModuleLoader__: { load: value => { spec = value } } }
 new Function('window', code)(loaderWindow)
 assert.equal(typeof spec.factory, 'function')
 
-async function boot() {
+async function boot(hostTools = []) {
   const html = renderPanel('/lazy-tools/api')
   const { document, window } = parseHTML(html)
   const owner = { kind: 'plugin', title: 'Demo', module: 'demo-plugin', evidence: 'source' }
@@ -28,6 +28,10 @@ async function boot() {
     plugins: [plugin, other],
     groups: [{ key: 'weather', count: 2, mode: 'partial', tokens: 6, tools: [weather, renderUi] }],
   }
+  if (hostTools.length) fixture.plugins.push({
+    module: 'host-tools', title: 'Host', firstParty: true, mode: 'eager', tools: hostTools,
+    toolCount: hostTools.length, adjustableCount: 0, protectedCount: hostTools.length,
+  })
   const calls = []
   const fetch = async (url, options = {}) => {
     const payload = options.body ? JSON.parse(options.body) : undefined
@@ -92,6 +96,28 @@ test('the shared browser panel renders descriptions and sends exact operations',
   assert.deepEqual(calls.at(-1), { url: '/lazy-tools/api', payload: { tool: 'weather', mode: 'lazy' } })
   assert.ok(document.querySelector('[data-tool="weather"]'))
   assert.equal(plugin.mode, 'eager')
+})
+
+test('the panel identifies host-gated actions and keeps them outside bulk deferral', async () => {
+  const card = { name: 'propose_action', description: 'Offer a card', mode: 'eager', protected: true, nativeOnly: true }
+  const { document, click, flush } = await boot([card])
+  const row = document.querySelector('[data-plugin="host-tools"]')
+  assert.match(row.textContent, /DSH 按条件开放/)
+  assert.equal(row.querySelector('[data-mode="lazy"]').disabled, true)
+  click('[data-action="expand"][data-id="plugin:host-tools"]')
+  await flush()
+  const tool = row.querySelector('[data-tool="propose_action"]') ?? document.querySelector('[data-tool="propose_action"]')
+  assert.match(tool.textContent, /原生.*skill/)
+  assert.equal(tool.querySelector('[data-mode="lazy"]').disabled, true)
+})
+
+test('the panel distinguishes a missing global skill tool from normal activation', async () => {
+  const card = { name: 'propose_action', mode: 'eager', protected: true, nativeOnly: true, globalSkill: false }
+  const { document } = await boot([card])
+  const row = document.querySelector('[data-plugin="host-tools"]')
+  assert.match(row.textContent, /未发现全局 skill/)
+  assert.doesNotMatch(row.textContent, /已放行/)
+  assert.equal(row.querySelector('[data-mode="eager"]').disabled, true)
 })
 
 test('the browser module id is the package name the host looks up', () => {
