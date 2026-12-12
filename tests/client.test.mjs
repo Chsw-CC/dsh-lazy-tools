@@ -22,7 +22,7 @@ async function boot() {
     origin: { kind: 'npm' }, toolCount: 2, adjustableCount: 1, protectedCount: 1, mode: 'lazy', canTranslate: true,
     suggestedTools: ['weather'], tools: [weather, renderUi],
   }
-  const other = { module: 'other-plugin', title: 'Other', description: 'Another plugin.', toolCount: 0, mode: 'unknown', tools: [] }
+  const other = { module: 'other-plugin', title: 'Other', description: 'Another plugin.', firstParty: true, toolCount: 0, sessionToolCount: 2, mode: 'unknown', tools: [] }
   const fixture = {
     ok: true,
     plugins: [plugin, other],
@@ -31,7 +31,7 @@ async function boot() {
   const calls = []
   const fetch = async (url, options = {}) => {
     const payload = options.body ? JSON.parse(options.body) : undefined
-    if (payload) calls.push({ url, payload })
+    if (payload || url.includes('refresh=')) calls.push({ url, payload })
     if (payload?.plugin && payload.mode) plugin.mode = payload.mode
     return { json: async () => url.endsWith('/translate') ? { ok: true, text: '天气预报' } : fixture }
   }
@@ -54,6 +54,12 @@ test('the shared browser panel renders descriptions and sends exact operations',
   const { document, calls, plugin, flush, click } = panel
   const description = '[data-plugin="demo-plugin"] .lazy-description'
   const secondary = document.querySelector('[data-plugin="other-plugin"]')
+  assert.match(secondary.textContent, /2 个会话注册工具/)
+  assert.match(secondary.textContent, /DSH 官方组件/)
+  assert.equal(secondary.querySelector('[data-mode="lazy"]').disabled, true)
+  click('[data-action="refresh"]')
+  await flush()
+  assert.deepEqual(calls.at(-1), { url: '/lazy-tools/api?refresh=1', payload: undefined })
   assert.equal(document.querySelector(description).textContent, 'Package description.')
   assert.equal(document.querySelector('[data-plugin="demo-plugin"]').textContent.includes('A detailed README introduction.'), false)
 

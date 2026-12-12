@@ -125,6 +125,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
       { name: 'weather', description: 'Forecast', parameters: {} },
       { name: 'weather_now', description: 'Current weather', parameters: {} },
       { name: 'render_ui', description: 'Render a UI', parameters: {} },
+      { name: 'propose_action', description: 'Offer an action card', parameters: {} },
     ])
     const routes = new Map()
     const ctx = makeContext()
@@ -132,12 +133,18 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     mkdirSync(profile, { recursive: true })
     const fakePlugin = join(profile, 'node_modules', 'demo-github')
     mkdirSync(fakePlugin, { recursive: true })
-    writeFileSync(join(fakePlugin, 'index.js'), "defineTool({name:'weather'}); defineTool({name:'weather_now'}); defineTool({name:'render_ui'}); defineTool({name:'mcp_github__create_issue'})")
+    writeFileSync(join(fakePlugin, 'index.js'), "defineTool({name:'weather'}); defineTool({name:'weather_now'}); defineTool({name:'render_ui'}); defineTool({name:'mcp_github__create_issue'}); defineTool({name:'weather_session'}); const metadata = { weather_later: { description: 'Newly registered forecast tool', parameters: {} } }")
     writeFileSync(join(fakePlugin, 'package.json'), JSON.stringify({ name: 'demo-github', description: 'A localized forecast plugin.' }))
     writeFileSync(join(fakePlugin, 'README_ZH.md'), '# 天气插件\n\n查看城市天气、逐日预报和降水趋势，支持按地名及经纬度查询。')
     const otherPlugin = join(profile, 'node_modules', 'demo-npm')
     mkdirSync(otherPlugin, { recursive: true })
     writeFileSync(join(otherPlugin, 'index.js'), "defineTool({name:'mcp_github__create_issue'})")
+    const hostModule = '@deepseek-ai/dsh-action-cards'
+    const hostRoot = join(home, 'host-action-cards')
+    mkdirSync(hostRoot)
+    const hostManifest = { name: hostModule, main: 'index.js' }
+    writeFileSync(join(hostRoot, 'package.json'), JSON.stringify(hostManifest))
+    writeFileSync(join(hostRoot, 'index.js'), "const PROPOSE_ACTION = 'propose_action'; ctx.tools.register(defineTool({ name: PROPOSE_ACTION }))")
     writeFileSync(join(profile, 'package.json'), JSON.stringify({ dependencies: { 'demo-github': 'github:example/demo#main', 'demo-npm': '1.2.3', 'demo-local': 'file:../demo', 'extra-local': 'file:../extra' }, dsh: { profile: { bundles: ['demo-github', 'demo-npm', 'demo-local'] } } }))
     let requests = 0
     let modelInput
@@ -151,10 +158,15 @@ test('panel group changes preserve core tools and reset deployment defaults', as
       },
     }
     const admitted = { requestRejection: req => req.headers?.authorization === 'test' ? undefined : { status: 403 } }
+    const agent = makeAgent('scoped-panel-test')
+    let agents = [agent]
+    const scopedTool = { name: 'weather_session', description: 'Scoped forecast tool', parameters: {} }
+    ctx.tools.definitions = scope => scope === agent ? definitions.concat(scopedTool) : definitions
     ctx.get = key => ({
-      profileContext: { dir: profile }, connection: admitted, llm,
+      profileContext: { dir: profile }, connection: admitted, llm, agents: { list: () => agents },
       agentDefaultModel: { currentSelection: () => ({ provider: 'example', model: 'default' }) },
-      loader: { entries: () => ['internal-host-module'].map(name => ({ options: { name, id: name } })) },
+      loader: { entries: () => [hostModule, '@deepseek-ai/dsh-other-service', 'internal-host-module'].map(name => ({ options: { name, id: name } })) },
+      pluginPackages: { packageOf: name => name === hostModule ? { manifestPath: join(hostRoot, 'package.json'), manifest: hostManifest } : undefined },
     })[key]
     ctx.inject = (_services, callback) => callback({
       webServer: { register: route => { routes.set(route.path, route.handler); return () => {} } },
@@ -192,11 +204,21 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(requests, 1)
     let result = await request('GET')
     const origins = Object.fromEntries(result.body.plugins.map(plugin => [plugin.module, plugin.origin.kind]))
-    assert.deepEqual(origins, { 'demo-github': 'github', 'demo-npm': 'npm', 'demo-local': 'local', 'extra-local': 'local' })
+    assert.deepEqual(origins, { 'demo-github': 'github', 'demo-npm': 'npm', 'demo-local': 'local', 'extra-local': 'local', [hostModule]: 'unknown' })
+    const host = result.body.plugins.find(p => p.module === hostModule)
+    assert.equal(host.firstParty, true)
+    assert.equal(host.toolCount, 1)
+    assert.deepEqual(host.tools.map(t => [t.name, t.owner.module, t.owner.firstParty]), [['propose_action', hostModule, true]])
+    assert.equal((await request('POST', { plugin: hostModule, mode: 'eager' })).body.plugins.find(p => p.module === hostModule).mode, 'eager')
     const demo = result.body.plugins.find(p => p.module === 'demo-github')
     assert.equal(demo.toolCount, 3)
     assert.equal(demo.adjustableCount, 2)
     assert.equal(demo.protectedCount, 1)
+    assert.equal(demo.sessionToolCount, 1)
+    assert.ok(!result.body.groups.flatMap(group => group.tools).some(tool => tool.name === scopedTool.name))
+    const publicView = await request('GET', undefined, handler, false)
+    assert.equal(publicView.body.plugins.find(p => p.module === 'demo-github').sessionToolCount, 0)
+    assert.equal((await request('POST', { tool: scopedTool.name, mode: 'lazy' })).status, 400)
     assert.match(demo.summary, /^查看城市天气/)
     assert.equal(demo.canTranslate, false)
     assert.equal(result.body.plugins.find(p => p.module === 'demo-github').suggestedTools.length, 3)
@@ -221,6 +243,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(result.body.groups.find(g => g.key === 'render').mode, 'eager')
     assert.equal(result.body.groups.find(g => g.key === 'mcp').mode, 'eager')
     assert.ok(result.body.plugins.find(p => p.module === 'demo-github').tools.every(tool => tool.owner.evidence === 'source'))
+    assert.equal(result.body.plugins.find(p => p.module === hostModule).mode, 'eager')
     result = await request('POST', { acceptPlugin: 'demo-github' })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-github').toolCount, 3)
     assert.equal(result.body.groups.find(g => g.key === 'mcp').tools[0].owner.kind, 'ambiguous')
@@ -262,6 +285,16 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(result.body.groups.find(row => row.key === 'weather').tools[0].owner.module, 'demo-local')
     result = await request('POST', { group: 'absent', mode: 'eager' })
     assert.equal(result.status, 400)
+    agents = []
+    const later = { name: 'weather_later', description: 'Newly registered forecast tool', parameters: {} }
+    definitions = definitions.concat(later)
+    handlers.get('tools/change')?.()
+    const updated = await request('GET')
+    assert.equal(updated.body.plugins.find(p => p.module === 'demo-github').sessionToolCount, 0)
+    assert.equal(weatherTool(updated, 'weather_later').owner.module, 'demo-github')
+    later.description = 'Changed implementation with no matching package evidence'
+    handlers.get('tools/change')?.()
+    assert.equal(weatherTool(await request('GET'), 'weather_later').owner.kind, 'unknown')
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
