@@ -152,6 +152,23 @@ test('downstream policy changes win and an overridden proposal is never retrieva
   await assert.rejects(policy.post(exec(), result(tests), async () => { throw new Error('guard refused') }), /guard refused/)
 })
 
+test('compression and recall use the current admission object on each host line', async () => {
+  for (const key of ['toolSet', 'toolStep']) {
+    const agent = { session: { id: 'a' } }, step = {}, bash = { name: 'bash' }
+    const policy = createCompression({ toolName: 'toolbox', protectedTool: () => false,
+      resolve: (name, scope, admission) => scope === agent && admission === step ? bash : undefined })
+    const exec = { agent, name: 'bash', token: Symbol(), arguments: { command: 'bun test' }, [key]: step }
+    const incoming = result(tests)
+    const decision = await policy.post(exec, incoming, async () => accepted)
+    const id = ticket(decision.content?.[0]?.text ?? '')
+    assert.ok(id, key)
+    policy.observe(exec, { ...incoming, content: decision.content })
+    assert.equal(policy.recall(exec, id).text, tests)
+    assert.throws(() => policy.recall({ ...exec, [key]: {} }, id), /unavailable/)
+    policy.dispose()
+  }
+})
+
 test('an ID is scoped to the same live agent, session, definition, access and expiry', async () => {
   const { policy, agent, exec, emit, scope } = fixture()
   const id = ticket((await emit(exec(), result(tests))).text)
