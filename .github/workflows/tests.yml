@@ -20,7 +20,11 @@ concurrency:
 
 jobs:
   test:
-    name: bun test
+    name: DSH ${{ matrix.dsh }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1']
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -38,11 +42,30 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Pin the legacy host in the test checkout
+        if: matrix.dsh == '0.2.2-rc.5'
+        env:
+          DSH_VERSION: ${{ matrix.dsh }}
+        run: |
+          npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native
+          npm pkg set devDependencies.@deepseek-ai/cordis=4.1.0 \
+            "devDependencies.@deepseek-ai/dsh-action-cards=$DSH_VERSION" \
+            "devDependencies.@deepseek-ai/dsh-scope=$DSH_VERSION" \
+            "devDependencies.@deepseek-ai/dsh-system-prompt=$DSH_VERSION" \
+            "devDependencies.@deepseek-ai/dsh-tool-skill=$DSH_VERSION" \
+            "devDependencies.@deepseek-ai/dsh-tools=$DSH_VERSION"
+
       - name: Install test dependencies
         run: npm install --no-package-lock --ignore-scripts
 
+      - name: Confirm installed host version
+        run: npm ls --depth=0 "@deepseek-ai/dsh-tools@${{ matrix.dsh }}"
+
       - name: Syntax check
-        run: node --check lib/index.js && node --check lib/output-filters.js && node --check lib/compression.js && node --check lib/catalog.js && node --check lib/discovery.js && node --check lib/panel.js && node --check lib/panel-routes.js && node --check lib/panel-page.js && node --check lib/ownership.js && node --check lib/compat.js && node --check lib/translation.js && node --check lib/client.js
+        run: |
+          for file in lib/*.js scripts/*.mjs; do
+            node --check "$file"
+          done
 
       - name: Test suite
         run: bun test tests/

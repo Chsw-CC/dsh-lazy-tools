@@ -262,6 +262,8 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(demo.sessionToolCount, 1)
     assert.ok(!result.body.groups.flatMap(group => group.tools).some(tool => tool.name === scopedTool.name))
     const publicView = await request('GET', undefined, handler, false)
+    assert.equal(publicView.body.storage, undefined)
+    assert.ok(result.body.storage)
     assert.equal(publicView.body.plugins.find(p => p.module === 'demo-github').sessionToolCount, 0)
     assert.equal((await request('POST', { tool: scopedTool.name, mode: 'lazy' })).status, 400)
     assert.match(demo.summary, /^查看城市天气/)
@@ -276,6 +278,12 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(result.status, 200)
     assert.equal(weatherTool(result, 'weather').mode, 'eager')
     assert.equal(weatherTool(result, 'weather_now').mode, 'lazy')
+    assert.equal(weatherTool(await request('GET'), 'weather').mode, 'eager')
+    const rejected = await Promise.all([
+      request('POST', { tool: 'weather', mode: 'lazy' }, handler, false),
+      request('DELETE', undefined, handler, false),
+    ])
+    assert.deepEqual(rejected.map(response => response.status), [403, 403])
     assert.equal(weatherTool(await request('GET'), 'weather').mode, 'eager')
     const protectedResult = await request('POST', { tool: 'render_ui', mode: 'lazy' })
     assert.equal(protectedResult.status, 400)
@@ -1212,7 +1220,22 @@ function makeAgent03(allowances, id = 'agent-03') {
   }
 }
 
-test('0.3 registry: narrowing reads getAll/get and keeps the toolbox eager', () => {
+test('0.3 registry: narrowing uses the captured list without global lookups per tool', () => {
+  const allowances = new Map(), ctx = makeContext03(allowances)
+  const extra = Array.from({ length: 200 }, (_, i) => ({ name: 'fixture_' + i, parameters: {} }))
+  definitions = liveDefinitions().concat(extra)
+  let lookups = 0
+  const get = ctx.tools.get
+  ctx.tools.get = (name, scope) => {
+    if (scope === undefined && name.startsWith('fixture_')) lookups++
+    return get(name, scope)
+  }
+  apply(ctx, { eager: ['read'] })
+  step(makeAgent03(allowances))
+  assert.equal(lookups, 0)
+})
+
+test('0.3 registry: narrowing reads getAll and keeps the toolbox eager', () => {
   const allowances = new Map()
   const ctx = makeContext03(allowances)
   const agent = makeAgent03(allowances)

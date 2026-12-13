@@ -6,9 +6,8 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
-import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createCaller, modern, mountTools, withStep } from './test-host.mjs'
 import ActionCards from '@deepseek-ai/dsh-action-cards'
 import * as skill from '@deepseek-ai/dsh-tool-skill'
 import * as lazy from '../lib/index.js'
@@ -23,7 +22,7 @@ const fixture = {
 }
 const state = { queued: 0, pendingStatus: {}, view: { proposals: {}, decisions: {} } }
 let turn = 1
-let sequence = 0
+let completed = false
 
 // Keep storage, skill content and agent boundaries local. The registry, pipeline,
 // skill tool, activation predicate and card handlers are the shipped implementations.
@@ -49,12 +48,7 @@ async function verify(ctx) {
     output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
     execute: async () => 'deferred ok',
   }))
-  const pipeline = new ToolExecutionPipeline(ctx, {
-    get: (name, scope, toolStep) => {
-      const entry = ctx.tools.get(name, scope)
-      return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
-    },
-  })
+  const call = createCaller(ctx, signal)
   function makeAgent(id, origin = 'root') {
     const agent = { id, session: { header: { origin } } }
     agents.set(id, agent)
@@ -62,15 +56,11 @@ async function verify(ctx) {
     root.emit('agent/created', { agent })
     return agent
   }
-  async function names(agent) {
-    return ctx.tools.getAll(agent).map(tool => tool.name).sort()
-  }
-  async function call(agent, name, args) {
-    const toolStep = ToolStep.capture(ctx.tools, agent)
-    const prep = await pipeline.prepare({ callId: 'case-' + ++sequence, agent, name, arguments: args, signal, toolStep })
-    const outcome = prep.kind === 'dispatch' ? await pipeline.dispatch(prep.exec) : prep
-    const result = await pipeline.complete(prep.exec, outcome)
-    return { failed: !!result.isError, text: result.content?.map(c => c.text).join('') || result.error?.message || '' }
+  function names(agent) {
+    return withStep(ctx, agent, signal, ({ toolSet, toolStep }) => {
+      const entries = modern ? toolStep.declarations : ctx.tools.definitions(agent, toolSet)
+      return entries.map(tool => tool.name).sort()
+    })
   }
   const main = makeAgent('main')
   const other = makeAgent('other')
@@ -92,6 +82,7 @@ async function verify(ctx) {
   // 0.3 moved card proposals out of dsh-action-cards; the card tool exists only
   // while the host still ships it. The skill boundary is what this plugin owns.
   const cardTool = (await names(main)).includes('propose_action')
+  if (!modern) assert.ok(cardTool, 'DSH 0.2 must activate the action card tool')
   if (cardTool) assert.deepEqual(await names(main), ['propose_action', ...before])
   else assert.deepEqual(await names(main), before)
   assert.deepEqual(await names(other), before)
@@ -122,17 +113,17 @@ async function verify(ctx) {
   assert.deepEqual(await names(fallback), ['toolbox'], 'a fallback read cannot activate a card')
   await unregister()
   assert.deepEqual(await names(main), ['toolbox'])
+  completed = true
   console.log('DSH skill boundary passed activation, isolation, fallback and unload' + (cardTool ? ', plus card activation and turn checks.' : '; this host ships no card tool.'))
 }
 
 try {
-  await root.plugin(ToolsService).await()
-  await root.plugin(nativeRegistry).await()
+  await mountTools(root)
   await root.plugin(ActionCards).await()
   loader = await root.plugin(skill).await()
   await root.plugin(lazy, { eager: false, autoEager: false }).await()
   await root.inject(['tools', 'actionCards'], verify).await()
-  assert.ok(sequence > 0, 'the host never ran the integration checks')
+  assert.ok(completed, 'the host never ran the integration checks')
 } finally {
   await root.fiber.dispose()
 }

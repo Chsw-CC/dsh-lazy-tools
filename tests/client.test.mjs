@@ -11,6 +11,17 @@ const loaderWindow = { __ModuleLoader__: { load: value => { spec = value } } }
 new Function('window', code)(loaderWindow)
 assert.equal(typeof spec.factory, 'function')
 
+test('the manifest admits both tested DSH hosts and keeps the next minor out', () => {
+  const range = pkg.engines.dsh
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], range)
+  for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.3.0-rc.1', '0.3.0', pkg.devDependencies['@deepseek-ai/dsh-tools']]) {
+    assert.ok(Bun.semver.satisfies(version, range), version)
+  }
+  for (const version of ['0.2.2-rc.2', '0.3.0-beta.1', '0.4.0-rc.1', '0.4.0']) {
+    assert.equal(Bun.semver.satisfies(version, range), false, version)
+  }
+})
+
 async function boot(hostTools = [], compression) {
   const html = renderPanel('/lazy-tools/api')
   const { document, window } = parseHTML(html)

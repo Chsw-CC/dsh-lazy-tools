@@ -2,13 +2,11 @@
 
 ## 1.6.0
 
-- Support DeepSeek Harness 0.3 alongside 0.2 (`engines.dsh: >=0.2.2-rc.3 <0.4.0-0`). Verified on `0.3.0-rc.1`: the toolbox narrows a 24-tool step to 12 declarations.
-- Read the tool registry through one compatibility module: `definitions()` → `getAll()`, `executable()` → `get()`, `ResolvedToolSet` → `ToolStep` (`declarations`/`declares()`), and the 0.3 `{ token, host }` parent record for nested calls.
-- Replace the `toolErrorMessage` re-export that `dsh-tools/pipeline` dropped in 0.3 with a local helper, so the plugin needs no new peer.
-- Narrow `restrict({ allow })` to names the agent's own scope sees; 0.3 throws on unknown names instead of ignoring them.
-- Tests cover both registry surfaces: the existing suite drives the 0.2 shape, three new cases mount a 0.3-style registry and step object.
-- Move the three integration scripts and CI to the 0.3 harness (`ToolStep.capture`, a selected native root, `ctx.tools.execute`); CI runs them on Node 24 because 0.3's `defineTool` rejects its own schemas under Bun.
-- Skip the `propose_action` assertions when the host does not ship that tool: 0.3 moved card proposals out of `dsh-action-cards`. The skill activation, isolation, fallback and unload checks still run.
+- Support DSH 0.2 from `0.2.2-rc.3` and 0.3 from `0.3.0-rc.1`. Both the host engine and the tools peer explicitly include the tested release candidates.
+- Keep the host's per-step tool permissions and parent context across nested calls and output recall. A replacement registration cannot reuse an earlier admission.
+- Exclude the reserved `run_code` entry from DSH 0.3 restrictions and reuse the registry listing when classifying tools on 0.3.
+- Require host admission for every panel change, including tool visibility, ownership and reset. Only admitted requests can force a rescan or see the settings path.
+- Run the discovery, compression and skill integration suites on DSH `0.2.2-rc.5` and `0.3.0-rc.1` with Node.js 24. The older host also checks conditional registration and action card turns. The newer action card package no longer provides `propose_action`.
 
 ## 1.5.0
 

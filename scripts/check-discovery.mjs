@@ -6,9 +6,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
 import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
-import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createCaller, describeTools, modern, mountTools, withStep } from './test-host.mjs'
 import * as lazy from '../lib/index.js'
 
 process.env.DSH_HOME = join(tmpdir(), 'lazy-tools-discovery-' + randomUUID())
@@ -17,8 +16,10 @@ const signal = new AbortController().signal
 let completed = false
 
 async function verify(ctx) {
+  describeTools(ctx)
+  const invoke = createCaller(ctx, signal, { batch: true })
   const seen = []
-  let active = false, sequence = 0
+  let active = false
   function register(name, options) {
     return ctx.tools.register(defineTool({
       name, description: 'For the local fixture only.', parameters: { city: { type: 'string', required: true } },
@@ -30,8 +31,8 @@ async function verify(ctx) {
     }), options)
   }
   const drop = register('weather')
-  // 0.3 has no conditional registration: a capability appears by being registered.
-  let dropGate
+  // DSH 0.2 resolves conditional tools at each step. On 0.3 registration is dynamic.
+  let dropGate = modern ? undefined : register('gate_check', { when: () => active })
   register('guarded_tool')
   register('pre_denied')
   let dropOld = register('replace_in_guard')
@@ -55,18 +56,14 @@ async function verify(ctx) {
     const messages = text ? [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }] : []
     await ctx.waterfall(scopeTarget(ctx, agent), 'agent/pre-step', { agent, turn, step: 1, messages, signal },
       () => Promise.resolve({ kind: 'continue', messages }))
-    const toolStep = ToolStep.capture(ctx.tools, agent)
-    const prompt = await ctx.systemPrompt.assemble({ scope: agent, signal, toolStep })
-    return { hint: renderContextSnapshot(prompt), prefix: renderPrompt(prompt), tools: prompt.tools.map(t => t.name).sort() }
+    return withStep(ctx, agent, signal, async snapshot => {
+      const prompt = await ctx.systemPrompt.assemble({ scope: agent, signal, ...snapshot })
+      return { hint: renderContextSnapshot(prompt), prefix: renderPrompt(prompt), tools: prompt.tools.map(t => t.name).sort() }
+    })
   }
   async function call(agent, args) {
-    const toolStep = ToolStep.capture(ctx.tools, agent)
-    const batch = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: 'test-' + ++sequence, name: 'toolbox', arguments: JSON.stringify(args) }],
-      agent, toolStep, signal,
-    })
-    const result = batch.results[0].result
-    return { failed: !!result.isError, text: result.content?.map(c => c.text).join('') || result.error?.message || '' }
+    const { failed, text } = await invoke(agent, 'toolbox', args)
+    return { failed, text }
   }
   const first = agentFor('first'), second = agentFor('second')
   const request = await step(first, '请帮我查北京天气')
@@ -98,14 +95,17 @@ async function verify(ctx) {
   assert.deepEqual(seen, [{ agent: 'first', name: 'weather', nested: true }])
   assert.equal((await step(first)).hint, '', 'a successful action needs no repeated suggestion')
   active = true
-  dropGate = register('gate_check')
+  if (modern) dropGate = register('gate_check')
   const updated = await step(first, '你好', 2)
   assert.equal(updated.hint, '')
   assert.equal(updated.prefix, request.prefix)
-  // 0.3 has no conditional registration: a capability registered mid-session
-  // joins the catalog rather than becoming a direct entry.
-  assert.deepEqual(updated.tools, ['toolbox'])
-  assert.match((await call(first, { action: 'list' })).text, /gate_check/)
+  if (modern) {
+    assert.deepEqual(updated.tools, ['toolbox'])
+    assert.match((await call(first, { action: 'list' })).text, /gate_check/)
+  } else {
+    assert.deepEqual(updated.tools, ['gate_check', 'toolbox'])
+    assert.ok((await call(first, args('gate_check'))).failed, 'an active direct tool must be used directly')
+  }
   assert.ok((await call(first, args('toolbox'))).failed, 'a direct tool must be used directly')
   const undo = first.ctx.tools.restrict({ deny: ['weather'] })
   assert.ok((await call(first, args('weather'))).failed, 'a late host restriction must take precedence')
@@ -120,7 +120,7 @@ async function verify(ctx) {
   await dropLate()
   assert.ok((await call(first, args('late_forecast'))).failed)
   await drop()
-  dropGate()
+  await dropGate()
   assert.ok((await call(first, args('weather'))).failed)
   assert.equal(seen.length, 2, 'only two explicitly authorized calls reach the body')
   completed = true
@@ -131,8 +131,7 @@ try {
   // The assembly path only needs the projection registry's registration handle.
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
   await root.plugin(SystemPrompt).await()
-  await root.plugin(ToolsService).await()
-  await root.plugin(nativeRegistry).await()
+  await mountTools(root)
   await root.plugin(lazy, { eager: false, autoEager: false, skills: false }).await()
   await root.inject(['tools', 'systemPrompt'], verify).await()
   assert.equal(completed, true)

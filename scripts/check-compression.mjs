@@ -6,9 +6,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
-import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createCaller, describeTools, mountTools } from './test-host.mjs'
 import * as lazy from '../lib/index.js'
 
 process.env.DSH_HOME = join(tmpdir(), 'lazy-compression-' + randomUUID())
@@ -19,13 +18,9 @@ const raw = Array.from({ length: 150 }, (_, i) => '(pass) formats the fixture ' 
 let done = false
 
 async function verify(ctx) {
-  const pipeline = new ToolExecutionPipeline(ctx, {
-    get: (name, scope, toolStep) => {
-      const entry = ctx.tools.get(name, scope)
-      return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
-    },
-  })
-  let sequence = 0, count = 0
+  describeTools(ctx)
+  const call = createCaller(ctx, signal)
+  let count = 0
   const register = name => ctx.tools.register(defineTool({
     name, description: 'Print test output', parameters: { command: { type: 'string', required: true } },
     output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
@@ -50,13 +45,6 @@ async function verify(ctx) {
     return agent
   }
   const first = scoped('first'), second = scoped('second')
-  async function call(agent, name, args, parent) {
-    const toolStep = ToolStep.capture(ctx.tools, agent)
-    const step = await pipeline.prepare({ callId: 'compression-' + ++sequence, agent, name, arguments: args, signal, toolStep, parent })
-    const outcome = step.kind === 'dispatch' ? await pipeline.dispatch(step.exec) : step
-    const result = await pipeline.complete(step.exec, outcome)
-    return { failed: result.isError, text: result.content.map(c => c.text).join(''), value: result.value }
-  }
   const shellArgs = { command: 'bun test' }
   const recall = (agent, query) => call(agent, 'toolbox', { action: 'recall', query })
   function checkSummary(result) {
@@ -83,10 +71,10 @@ async function verify(ctx) {
   const other = checkSummary(lazyResult)
   assert.equal(lazyResult.value.text, raw)
   assert.equal((await recall(first, other)).text, raw)
-  const program = await call(first, 'toolbox', delegated, { token: 'program', host: undefined })
+  const program = await call(first, 'toolbox', delegated, 'program')
   assert.equal(program.text, raw)
   assert.equal(program.value.text, raw)
-  const nested = await call(first, 'bash', shellArgs, { token: 'parent', host: undefined })
+  const nested = await call(first, 'bash', shellArgs, 'parent')
   assert.equal(nested.text, raw)
   assert.equal((await call(first, 'bash', { command: 'bun test --reporter=json' })).text, raw)
   const unhook = ctx.on('tools/post-execute', (exec, _result, next) => exec.name === 'bash'
@@ -105,8 +93,7 @@ async function verify(ctx) {
 try {
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
   await root.plugin(SystemPrompt).await()
-  await root.plugin(ToolsService).await()
-  await root.plugin(nativeRegistry).await()
+  await mountTools(root)
   await root.plugin(lazy, { eager: ['bash', 'ops_bash'], skills: false }).await()
   await root.inject(['tools', 'systemPrompt'], verify).await()
   assert.equal(done, true)
