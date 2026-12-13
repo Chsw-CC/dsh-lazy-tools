@@ -1,6 +1,6 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "保留核心工具，用 toolbox 按需加载其余工具，并在本地精简冗长的命令输出，支持回看原文。",
   "license": "MIT",
   "type": "module",
@@ -61,18 +61,18 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-action-cards": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-scope": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tool-skill": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-action-cards": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tool-skill": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "linkedom": "0.18.12",
     "zod": "4.6.6"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.0 <5.0.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.3 <0.3.0-0"
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.3 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -81,7 +81,7 @@
   },
   "engines": {
     "node": ">=22.19.0",
-    "dsh": ">=0.2.2-rc.3 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.3 <0.4.0-0"
   },
   "repository": {
     "type": "git",
