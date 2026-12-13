@@ -7,7 +7,8 @@ import { z } from 'zod'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ActionCards from '@deepseek-ai/dsh-action-cards'
 import * as skill from '@deepseek-ai/dsh-tool-skill'
 import * as lazy from '../lib/index.js'
@@ -29,7 +30,7 @@ let sequence = 0
 root.provide('systemPrompt', { tools() {}, section() {} })
 root.provide('remoteAccess', {})
 root.provide('agents', { get: id => agents.get(id), turnBoundaryOf: () => ({ lastTurn: turn }) })
-root.provide('workingDirectory', { ensure: async () => process.cwd() })
+root.provide('workingDirectory', { host: () => undefined, ensure: async () => process.cwd() })
 root.provide('sessionProjections', { register: async () => ({ stateOf: () => state }) })
 root.provide('skills', {
   list: async () => [fixture],
@@ -48,7 +49,12 @@ async function verify(ctx) {
     output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
     execute: async () => 'deferred ok',
   }))
-  const pipeline = new ToolExecutionPipeline(ctx)
+  const pipeline = new ToolExecutionPipeline(ctx, {
+    get: (name, scope, toolStep) => {
+      const entry = ctx.tools.get(name, scope)
+      return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
+    },
+  })
   function makeAgent(id, origin = 'root') {
     const agent = { id, session: { header: { origin } } }
     agents.set(id, agent)
@@ -57,19 +63,14 @@ async function verify(ctx) {
     return agent
   }
   async function names(agent) {
-    const toolSet = await ctx.tools.resolve({ agent, signal })
-    try {
-      return ctx.tools.definitions(agent, toolSet).map(tool => tool.name).sort()
-    } finally { toolSet.dispose() }
+    return ctx.tools.getAll(agent).map(tool => tool.name).sort()
   }
   async function call(agent, name, args) {
-    const toolSet = await ctx.tools.resolve({ agent, signal })
-    try {
-      const prep = await pipeline.prepare({ callId: 'case-' + ++sequence, agent, name, arguments: args, signal, toolSet })
-      const outcome = prep.kind === 'dispatch' ? await pipeline.dispatch(prep.exec) : prep
-      const result = await pipeline.complete(prep.exec, outcome)
-      return { failed: !!result.isError, text: result.content?.map(c => c.text).join('') || result.error?.message || '' }
-    } finally { toolSet.dispose() }
+    const toolStep = ToolStep.capture(ctx.tools, agent)
+    const prep = await pipeline.prepare({ callId: 'case-' + ++sequence, agent, name, arguments: args, signal, toolStep })
+    const outcome = prep.kind === 'dispatch' ? await pipeline.dispatch(prep.exec) : prep
+    const result = await pipeline.complete(prep.exec, outcome)
+    return { failed: !!result.isError, text: result.content?.map(c => c.text).join('') || result.error?.message || '' }
   }
   const main = makeAgent('main')
   const other = makeAgent('other')
@@ -88,24 +89,30 @@ async function verify(ctx) {
 
   const loaded = await call(main, 'skill', { name: fixture.name })
   assert.equal(loaded.failed, false, loaded.text)
-  assert.deepEqual(await names(main), ['propose_action', ...before])
+  // 0.3 moved card proposals out of dsh-action-cards; the card tool exists only
+  // while the host still ships it. The skill boundary is what this plugin owns.
+  const cardTool = (await names(main)).includes('propose_action')
+  if (cardTool) assert.deepEqual(await names(main), ['propose_action', ...before])
+  else assert.deepEqual(await names(main), before)
   assert.deepEqual(await names(other), before)
   const childLoad = await call(child, 'skill', { name: fixture.name })
   assert.equal(childLoad.failed, false, childLoad.text)
   assert.deepEqual(await names(child), before)
 
-  const args = { action: 'demo', title: 'Demo', brief: 'Isolated test', details: { source: 'fixture' } }
-  const wrapped = await call(main, 'toolbox', { action: 'call', tool: 'propose_action', arguments: args })
-  assert.ok(wrapped.failed && /direct/i.test(wrapped.text), wrapped.text)
-  const invalid = await call(main, 'propose_action', { ...args, details: {} })
-  assert.equal(invalid.failed, true, 'DSH should reject invalid card details')
-  const accepted = await call(main, 'propose_action', args)
-  assert.equal(accepted.failed, false, accepted.text)
-  const duplicate = await call(main, 'propose_action', args)
-  assert.ok(duplicate.failed && /one card per turn/i.test(duplicate.text), duplicate.text)
-  turn++
-  const stale = await call(main, 'propose_action', args)
-  assert.ok(stale.failed && /load skill/i.test(stale.text), stale.text)
+  if (cardTool) {
+    const args = { action: 'demo', title: 'Demo', brief: 'Isolated test', details: { source: 'fixture' } }
+    const wrapped = await call(main, 'toolbox', { action: 'call', tool: 'propose_action', arguments: args })
+    assert.ok(wrapped.failed && /direct/i.test(wrapped.text), wrapped.text)
+    const invalid = await call(main, 'propose_action', { ...args, details: {} })
+    assert.equal(invalid.failed, true, 'DSH should reject invalid card details')
+    const accepted = await call(main, 'propose_action', args)
+    assert.equal(accepted.failed, false, accepted.text)
+    const duplicate = await call(main, 'propose_action', args)
+    assert.ok(duplicate.failed && /one card per turn/i.test(duplicate.text), duplicate.text)
+    turn++
+    const stale = await call(main, 'propose_action', args)
+    assert.ok(stale.failed && /load skill/i.test(stale.text), stale.text)
+  }
   await loader.dispose()
   const fallback = makeAgent('fallback')
   assert.deepEqual(await names(fallback), ['toolbox'])
@@ -115,11 +122,12 @@ async function verify(ctx) {
   assert.deepEqual(await names(fallback), ['toolbox'], 'a fallback read cannot activate a card')
   await unregister()
   assert.deepEqual(await names(main), ['toolbox'])
-  console.log('DSH action cards passed activation, isolation, turn checks, fallback and unload.')
+  console.log('DSH skill boundary passed activation, isolation, fallback and unload' + (cardTool ? ', plus card activation and turn checks.' : '; this host ships no card tool.'))
 }
 
 try {
   await root.plugin(ToolsService).await()
+  await root.plugin(nativeRegistry).await()
   await root.plugin(ActionCards).await()
   loader = await root.plugin(skill).await()
   await root.plugin(lazy, { eager: false, autoEager: false }).await()
