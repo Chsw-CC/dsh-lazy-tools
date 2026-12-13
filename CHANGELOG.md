@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- Support DeepSeek Harness 0.3 alongside 0.2 (`engines.dsh: >=0.2.2-rc.3 <0.4.0-0`). Verified on `0.3.0-rc.1`: the toolbox narrows a 24-tool step to 12 declarations.
+- Read the tool registry through one compatibility module: `definitions()` → `getAll()`, `executable()` → `get()`, `ResolvedToolSet` → `ToolStep` (`declarations`/`declares()`), and the 0.3 `{ token, host }` parent record for nested calls.
+- Replace the `toolErrorMessage` re-export that `dsh-tools/pipeline` dropped in 0.3 with a local helper, so the plugin needs no new peer.
+- Narrow `restrict({ allow })` to names the agent's own scope sees; 0.3 throws on unknown names instead of ignoring them.
+- Tests cover both registry surfaces: the existing suite drives the 0.2 shape, three new cases mount a 0.3-style registry and step object.
+
 ## 1.5.0
 
 - Condense recognized test, build, Git, search and lint output locally. Keep the original values for programmatic calls and preserve error details.

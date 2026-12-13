@@ -1137,3 +1137,96 @@ test('plugins skips a non-array service shape and tries the next method', async 
   assert.ok(result.text.includes('from pluginInventory.list'), result.text)
   assert.ok(result.text.includes('- real-plugin [on]'), result.text)
 })
+
+// --- DSH 0.3 registry surface ------------------------------------------------
+// 0.3 renames `definitions()` to `getAll()`, `executable()` to `get()`, and the
+// per-step admission object to `ToolStep` with `declarations`/`declares()`. The
+// plugin detects the surface at runtime, so these tests mount the same plugin
+// against that shape and assert the narrowing and nested dispatch still hold.
+
+function makeContext03(allowances) {
+  const ctx = makeContext()
+  ctx.tools = {
+    getAll: scope => (scope === undefined ? definitions : definitions),
+    get: (name, scope) => {
+      const allowed = scope === undefined ? undefined : allowances.get(scope.id)
+      if (allowed !== undefined && !allowed.has(name)) return undefined
+      return definitions.find(definition => definition.name === name)
+    },
+    register: definition => { registered.push(definition); return () => {} },
+    guard: () => () => {},
+  }
+  return ctx
+}
+
+function makeAgent03(allowances, id = 'agent-03') {
+  return {
+    id,
+    ctx: {
+      tools: {
+        restrict: filter => {
+          allowances.set(id, new Set(filter.allow ?? []))
+          restricted.push(filter)
+          return () => allowances.delete(id)
+        },
+      },
+    },
+  }
+}
+
+test('0.3 registry: narrowing reads getAll/get and keeps the toolbox eager', () => {
+  const allowances = new Map()
+  const ctx = makeContext03(allowances)
+  const agent = makeAgent03(allowances)
+  registered.length = 0
+  restricted.length = 0
+  handlers.clear()
+  definitions = liveDefinitions().concat([{ name: 'weather', description: 'Forecast', parameters: {} }])
+  apply(ctx, { eager: ['read'] })
+  step(agent)
+  const allow = restricted.at(-1)?.allow ?? []
+  assert.ok(allow.includes('toolbox'), 'the toolbox stays direct: ' + allow.join(','))
+  assert.ok(allow.includes('read'), 'the configured core tool stays direct: ' + allow.join(','))
+  assert.ok(!allow.includes('weather'), 'an unselected tail tool is deferred: ' + allow.join(','))
+})
+
+test('0.3 registry: a nested call carries toolStep and the {token, host} parent', async () => {
+  const allowances = new Map()
+  const ctx = makeContext03(allowances)
+  const agent = makeAgent03(allowances, 'agent-03-dispatch')
+  registered.length = 0
+  restricted.length = 0
+  prepared.length = 0
+  handlers.clear()
+  definitions = liveDefinitions().concat([{ name: 'weather', description: 'Forecast', parameters: { city: { type: 'string' } } }])
+  apply(ctx, { eager: ['read'] })
+  const toolbox = registered.at(-1)
+  step(agent)
+  const toolStep = { declarations: [toolbox], declares: definition => definition === toolbox }
+  const exec = { ...makeExec(agent), token: 'outer-token', host: { id: 'vm-1', cwd: '/work' }, toolStep }
+  const result = await toolbox.execute({ action: 'call', tool: 'weather', arguments: { city: 'Yantai' } }, exec)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  const input = prepared.at(-1)
+  assert.equal(input.name, 'weather')
+  assert.equal(input.toolStep, toolStep, 'the step admission travels with the nested call')
+  assert.deepEqual(input.parent, { token: 'outer-token', host: { id: 'vm-1', cwd: '/work' } },
+    '0.3 carries the parent target so the child runs on the same host')
+})
+
+test('0.3 registry: a name the step did not declare is refused, not dispatched', async () => {
+  const allowances = new Map()
+  const ctx = makeContext03(allowances)
+  const agent = makeAgent03(allowances, 'agent-03-step')
+  registered.length = 0
+  restricted.length = 0
+  prepared.length = 0
+  handlers.clear()
+  definitions = liveDefinitions().concat([{ name: 'weather', description: 'Forecast', parameters: {} }])
+  apply(ctx, { eager: ['weather'] })
+  const toolbox = registered.at(-1)
+  step(agent)
+  const toolStep = { declarations: [toolbox], declares: definition => definition === toolbox }
+  const exec = { ...makeExec(agent), toolStep }
+  await assert.rejects(() => toolbox.execute({ action: 'call', tool: 'weather', arguments: {} }, exec), /unknown tool/)
+  assert.equal(prepared.length, 0, 'an undeclared name never reaches the pipeline')
+})
