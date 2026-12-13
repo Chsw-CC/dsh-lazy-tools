@@ -1144,16 +1144,54 @@ test('plugins skips a non-array service shape and tries the next method', async 
 // plugin detects the surface at runtime, so these tests mount the same plugin
 // against that shape and assert the narrowing and nested dispatch still hold.
 
+test('0.2 registry: nested calls keep the live toolSet and refuse a withdrawn toolbox', async () => {
+  const ctx = makeContext(), agent = makeAgent('agent-02')
+  const weather = { name: 'weather', description: 'Forecast', parameters: {} }
+  definitions = liveDefinitions().concat(weather)
+  const get = (name, scope) => scope && name === 'weather' ? undefined : definitions.find(t => t.name === name)
+  ctx.tools.get = get
+  ctx.tools.executable = (name, scope, set) => set ? set.view(scope).get(name) : get(name, scope)
+  apply(ctx, { eager: ['read'] })
+  const toolbox = registered.at(-1)
+  definitions = definitions.map(t => t.name === 'toolbox' ? toolbox : t)
+  step(agent)
+  const admitted = new Map([['toolbox', toolbox]])
+  const toolSet = { view: scope => scope === agent ? admitted : new Map() }
+  const exec = { ...makeExec(agent), toolSet }
+  const args = { action: 'call', tool: 'weather', arguments: {} }
+  assert.equal((await toolbox.execute(args, exec)).ok, true)
+  const input = prepared.at(-1)
+  assert.equal(input.toolSet, toolSet)
+  assert.equal(input.parent, exec.token)
+  assert.ok(!Object.hasOwn(input, 'toolStep'))
+  admitted.clear()
+  await assert.rejects(() => toolbox.execute(args, exec), /unknown tool/)
+  assert.equal((await toolbox.execute({ action: 'schema', tools: ['weather'] }, exec)).ok, false)
+  assert.equal(prepared.at(-1), input)
+})
+
+test('0.3 registry: the reserved program entry must never enter restrict()', () => {
+  const allowances = new Map(), ctx = makeContext03(allowances)
+  definitions = liveDefinitions().concat({ name: 'run_code', parameters: {} })
+  apply(ctx, { eager: ['read', 'run_code'] })
+  step(makeAgent03(allowances))
+  assert.deepEqual(restricted.at(-1)?.allow, ['toolbox', 'read'])
+})
+
 function makeContext03(allowances) {
   const ctx = makeContext()
   ctx.tools = {
-    getAll: scope => (scope === undefined ? definitions : definitions),
+    getAll: () => definitions,
     get: (name, scope) => {
       const allowed = scope === undefined ? undefined : allowances.get(scope.id)
       if (allowed !== undefined && !allowed.has(name)) return undefined
       return definitions.find(definition => definition.name === name)
     },
-    register: definition => { registered.push(definition); return () => {} },
+    register: definition => {
+      registered.push(definition)
+      definitions = definitions.map(t => t.name === definition.name ? definition : t)
+      return () => {}
+    },
     guard: () => () => {},
   }
   return ctx
