@@ -33,9 +33,9 @@
   ],
   "scripts": {
     "test": "bun test tests/",
-    "test:cards": "bun scripts/check-action-cards.mjs",
-    "test:discovery": "bun scripts/check-discovery.mjs",
-    "test:compression": "bun scripts/check-compression.mjs",
+    "test:cards": "node scripts/check-action-cards.mjs",
+    "test:discovery": "node scripts/check-discovery.mjs",
+    "test:compression": "node scripts/check-compression.mjs",
     "check": "node --check lib/index.js && bun test tests/",
     "measure": "node scripts/measure-first-call.mjs",
     "bench": "node scripts/bench-catalog.mjs"
@@ -65,6 +65,7 @@
     "@deepseek-ai/dsh-action-cards": "0.3.0-rc.1",
     "@deepseek-ai/dsh-scope": "0.3.0-rc.1",
     "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tool-registry-native": "0.3.0-rc.1",
     "@deepseek-ai/dsh-tool-skill": "0.3.0-rc.1",
     "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "linkedom": "0.18.12",

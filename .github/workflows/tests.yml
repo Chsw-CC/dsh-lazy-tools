@@ -31,7 +31,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -42,7 +42,7 @@ jobs:
         run: npm install --no-package-lock --ignore-scripts
 
       - name: Syntax check
-        run: node --check lib/index.js && node --check lib/output-filters.js && node --check lib/compression.js && node --check lib/catalog.js && node --check lib/discovery.js && node --check lib/panel.js && node --check lib/panel-routes.js && node --check lib/panel-page.js && node --check lib/ownership.js && node --check lib/translation.js && node --check lib/client.js
+        run: node --check lib/index.js && node --check lib/output-filters.js && node --check lib/compression.js && node --check lib/catalog.js && node --check lib/discovery.js && node --check lib/panel.js && node --check lib/panel-routes.js && node --check lib/panel-page.js && node --check lib/ownership.js && node --check lib/compat.js && node --check lib/translation.js && node --check lib/client.js
 
       - name: Test suite
         run: bun test tests/

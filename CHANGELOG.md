@@ -7,6 +7,8 @@
 - Replace the `toolErrorMessage` re-export that `dsh-tools/pipeline` dropped in 0.3 with a local helper, so the plugin needs no new peer.
 - Narrow `restrict({ allow })` to names the agent's own scope sees; 0.3 throws on unknown names instead of ignoring them.
 - Tests cover both registry surfaces: the existing suite drives the 0.2 shape, three new cases mount a 0.3-style registry and step object.
+- Move the three integration scripts and CI to the 0.3 harness (`ToolStep.capture`, a selected native root, `ctx.tools.execute`); CI runs them on Node 24 because 0.3's `defineTool` rejects its own schemas under Bun.
+- Skip the `propose_action` assertions when the host does not ship that tool: 0.3 moved card proposals out of `dsh-action-cards`. The skill activation, isolation, fallback and unload checks still run.
 
 ## 1.5.0
 
