@@ -24,7 +24,7 @@ function fixture(config, saved) {
   return { agent, scope, policy, exec, emit }
 }
 
-test('simple command classification respects structured modes, compound shells and unknown flags', () => {
+test('command classification respects structured modes, chained output and unknown flags', () => {
   for (const [command, kind] of [
     ['git -C "path with spaces" diff', 'diff'], ['git status', 'status'], ['git log -12', 'log'],
     ['CI=true npm test', 'tests'], ['bun test tests/', 'tests'], ['npx vitest run', 'tests'],
@@ -32,11 +32,21 @@ test('simple command classification respects structured modes, compound shells a
     ['PATH=/c/Program/node/bin:$PATH; bun test tests/', 'tests'], ['export PATH=/usr/local/bin:$PATH; git diff', 'diff'],
     ['pnpm run lint', 'lint'], ['npx eslint src', 'lint'], ['pnpm install', 'build'], ['npm ci', 'build'],
     ['rg hello src', 'matches'], ['git grep test', 'matches'],
+    // A directory change or an exported variable prints nothing, so the chain
+    // still renders the plain output of the one command that does.
+    ['cd lib && git log -5', 'log'], ['cd /tmp && git status', 'status'], ['export CI=1 && bun test', 'tests'],
+    // A pipe into a pass-through reader forwards the same text.
+    ['git log | head -n 40', 'log'], ['git diff | tail -50', 'diff'], ['rg foo src | head', 'matches'],
+    ['cd lib && git log | head -20', 'log'], ['bun test | cat', 'tests'],
   ]) assert.equal(outputKind('ops_bash', { command }), kind, command)
   for (const command of ['cat data.log', 'echo bun test', 'git log --format=%H', 'git status --porcelain=v2',
-    'rg --json foo', 'npm test -- --reporter=json', 'bun test && git status', 'git diff | head',
-    'PATH=/bin:$PATH; bun test; echo result', 'PATH=$(whoami); bun test', 'PATH=/bin:$PATH; git diff | head',
-    'npm test\ncat file', 'git diff $(echo arg)', 'npm test > out', 'git diff --numstat']) {
+    'rg --json foo', 'npm test -- --reporter=json', 'git diff --numstat',
+    // Two commands that print different shapes cannot share one filter.
+    'bun test && git status', 'cd lib && git log && bun test',
+    // Anything that rewrites the text, backgrounds a job or spans lines is refused.
+    'PATH=/bin:$PATH; bun test; echo result', 'PATH=$(whoami); bun test', 'npm test\ncat file',
+    'git diff $(echo arg)', 'npm test > out', 'git diff | head > out', 'npm test &', 'git log | grep fix',
+    'git log | head | wc -l', 'git log --format=%H | head']) {
     assert.equal(outputKind('bash', { command }), undefined, command)
   }
 })

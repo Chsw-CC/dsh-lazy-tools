@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9.1
+
+- Condense output from chained commands. A `cd`/`export` prefix joined with `&&`, or a pipe into `head`, `tail` or `cat`, now classifies to the same filter as the command it wraps, so `cd repo && git log` and `git log | head -40` report their saving instead of being skipped.
+- Keep refusing anything that rewrites the rendered text: redirection, command substitution, background jobs, pipes into other filters and chains that mix different output kinds still pass through untouched.
+
 ## 1.9.0
 
 - Report real output compression. The toolbox matches the exact spans a rendered command result contains, so a condensed result shows its measured saving instead of zero.
