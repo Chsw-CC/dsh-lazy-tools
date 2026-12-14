@@ -10,8 +10,16 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as lazy from '../lib/index.js'
+import { createUsage } from '../lib/usage.js'
+import { agentPreset } from '../lib/presets.js'
+import { writeSelection } from '../lib/panel.js'
+import { rmSync } from 'node:fs'
 
-process.env.DSH_HOME = join(tmpdir(), 'lazy-registry-' + randomUUID())
+const testHome = join(tmpdir(), 'lazy-registry-' + randomUUID())
+process.env.DSH_HOME = testHome
+writeSelection([], {}, {}, {}, undefined, {}, {
+  analyst: { categories: { research: 'eager' } },
+})
 const signal = new AbortController().signal
 let sequence = 0
 function fixture(name, extra = {}) {
@@ -78,9 +86,16 @@ async function verify(mode) {
       ctx.tools.register(fixture('local_clock', { host: 'independent' }))
       ctx.tools.register(fixture('blocked'))
       ctx.tools.guard(exec => exec.name === 'blocked' ? 'fixture denied' : undefined)
+      const usage = createUsage('toolbox', current => agentPreset(ctx, current))
+      ctx.on('agent/pre-step', async (event, next) => {
+        const decision = await next()
+        if (decision?.kind !== 'reject') usage.beginTurn(event.agent, event.turn)
+        return decision
+      })
+      ctx.on('tools/execute', usage.track)
       const plugin = root.plugin(lazy, { eager: false })
       await plugin.await()
-      const agent = { id: mode, session: { id: mode, firstLiveSeq: 0, append() {} } }
+      const agent = { id: mode, session: { id: mode, header: { agentPreset: 'writer' }, firstLiveSeq: 0, append() {} } }
       agent.ctx = createScope(ctx, agent).ctx
       active.set(agent, ['conditional_fixture'])
       root.emit('agent/created', { agent })
@@ -101,6 +116,10 @@ async function verify(mode) {
         const { result } = results[0]
         return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
       }
+      agent.session.header.agentPreset = 'analyst'
+      const grouped = await step()
+      assert.ok(grouped.names.includes('weather'), 'research category is eager in analyst preset')
+      agent.session.header.agentPreset = 'writer'
       const initial = await step()
       if (ptc) assert.deepEqual(initial.prompt.tools.map(t => t.name), ['run_code'])
       assert.ok(!initial.names.includes('weather'), 'hidden tools must be absent from direct schemas and the SDK')
@@ -117,6 +136,11 @@ async function verify(mode) {
       assert.deepEqual(await invoke(initial, call('weather')), { failed: false, text: 'forecast' })
       const denied = await invoke(initial, call('blocked'))
       assert.ok(denied.failed && /fixture denied/.test(denied.text), denied.text)
+      const observed = usage.snapshot()
+      assert.deepEqual(observed.find(row => row.preset === 'analyst').turns, [[1, []]])
+      assert.deepEqual(observed.find(row => row.preset === 'writer').turns, [[1, [['weather', 1]]]])
+      assert.deepEqual(observed.filter(row => row.preset === 'writer').map(row => [row.id, row.calls]), [[mode, [['weather', 1]]]],
+        'only the dispatched tool counts, excluding denied targets and nested SDK wrappers')
       active.set(agent, [])
       assert.equal((await invoke(initial, call('conditional_fixture'))).failed, true)
       const disabled = await step()
@@ -189,6 +213,7 @@ async function verify(mode) {
 }
 
 const checks = await Promise.allSettled(['native', 'ptc'].map(verify))
+rmSync(testHome, { force: true, recursive: true })
 for (const result of checks) if (result.status === 'rejected') console.error(result.reason)
 assert.ok(checks.every(result => result.status === 'fulfilled'))
 console.log('Verified native and PTC admission, tool guidance, dynamic activation, guards, revocation and unload.')

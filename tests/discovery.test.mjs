@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
-import { rankTools, renderHint, toolCatalog, userIntent } from '../lib/discovery.js'
+import { maxHintTokens, rankTools, renderHint, toolCatalog, userIntent } from '../lib/discovery.js'
 import { estimateTokens } from '../lib/catalog.js'
+
+test('the panel estimates one shared hint, including the longest solo example and at most three safe rows', () => {
+  const rows = [
+    { name: 'a' }, { name: 'b', signature: 'city:str' }, { name: 'c', signature: 'p'.repeat(161) },
+    { name: 'export_places', signature: 'method:"create|update", path:str' }, { name: 'x'.repeat(100) },
+    { name: 'ignored\nname', signature: 'x'.repeat(160) },
+  ]
+  const size = entries => estimateTokens(renderHint('lookup', entries))
+  assert.equal(maxHintTokens('lookup', rows.slice(0, 1)), size(rows.slice(0, 1)))
+  assert.equal(maxHintTokens('lookup', rows.slice(0, 4)), size([rows[1], rows[2], rows[3]]))
+  assert.equal(maxHintTokens('lookup', rows), size([rows[4]]))
+  assert.equal(maxHintTokens('lookup', [rows[5]]), 0)
+  assert.equal(maxHintTokens('bad name', rows), 0)
+})
 
 const examples = [
   ['mcp__github__search_issues', 'Look through GitHub issues'],

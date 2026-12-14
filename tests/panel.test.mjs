@@ -1,14 +1,56 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import {
-  applyGroupChoices, buildGroups, expandPatterns, groupKey, originOfSpec, packageFacts, pluginCatalog, pluginForGroup,
+  applyGroupChoices, buildGroups, createPanelMeasure, expandPatterns, groupKey, originOfSpec, packageFacts, pluginCatalog, pluginForGroup,
   readSelection, readmeIntroduction, repositoryUrl, rootsOf, tokensForGroup, writeSelection,
 } from '../lib/panel.js'
+import { estimateTokens } from '../lib/catalog.js'
+import { renderHint } from '../lib/discovery.js'
 import { renderPanel } from '../lib/panel-page.js'
 
 function fakeIndex(names) {
   return new Map(names.map(name => [name, { description: name + ' does a thing' }]))
 }
+
+test('the panel explains direct-call risks even when automatic protection is off', () => {
+  const index = fakeIndex(['ui_render', 'render_code', 'read_image', 'ego_screenshot', 'compact', 'timeline_tasks', 'read', 'forecast'])
+  index.get('render_code').description = 'Show an interactive UI card.'
+  const tools = buildGroups(index, [], 'toolbox', [], new Map(), new Set(['read'])).flatMap(row => row.tools)
+  const byName = new Map(tools.map(tool => [tool.name, tool]))
+  assert.equal(byName.get('read').protected, true)
+  assert.equal(byName.get('read').risk, undefined)
+  for (const [name, reason] of Object.entries({ ui_render: 'ui', render_code: 'ui', read_image: 'image',
+    ego_screenshot: 'image', compact: 'context', timeline_tasks: 'session', forecast: undefined })) {
+    assert.equal(byName.get(name).risk, reason, name)
+    assert.equal(byName.get(name).protected, false, name)
+  }
+})
+
+test('costs skip locked entries, respect the hint switch and fail closed on incomplete schemas', () => {
+  const index = new Map([
+    ['a', { name: 'a', description: '读取完整说明', parameters: { city: { type: 'string' } } }],
+    ['b', { name: 'b', description: '详细说明'.repeat(240), parameters: {} }],
+    ['broken', null],
+  ])
+  const project = definition => {
+    if (!definition) throw new Error('Invalid schema')
+    return definition
+  }
+  const measure = createPanelMeasure(index, 'lookup', project, true)
+  const a = { name: 'a' }, b = { name: 'b', protected: true }
+  const cost = measure([a, b]).deferCost
+  assert.equal(measure([a, b]).tokens, measure([a]).tokens + measure([b]).tokens)
+  assert.equal(measure([a, { name: 'broken', protected: true }]).tokens, undefined)
+  assert.equal(createPanelMeasure(index, 'lookup', project, false)([a]).tokens, measure([a]).tokens)
+  assert.equal(cost.schemaTokens, estimateTokens(JSON.stringify(index.get('a'))))
+  assert.equal(cost.hintTokens, estimateTokens(renderHint('lookup', [{ name: 'a', signature: 'city?:str' }])))
+  assert.deepEqual(measure([a]).deferCost, cost)
+  assert.equal(measure([b]).deferCost, undefined)
+  assert.equal(measure([a, { name: 'broken' }]).deferCost, undefined)
+  assert.deepEqual(measure([a, { name: 'broken', protected: true }]).deferCost, cost)
+  assert.equal(measure([]).deferCost, undefined)
+  assert.equal(createPanelMeasure(index, 'lookup', project, false)([a]).deferCost, undefined)
+})
 
 test('a tool name is grouped by its first segment, and a bare name is its own group', () => {
   assert.equal(groupKey('ui_render'), 'ui')

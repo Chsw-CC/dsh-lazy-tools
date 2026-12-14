@@ -175,11 +175,18 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     }
     const admitted = { requestRejection: req => req.headers?.authorization === 'test' ? undefined : { status: 403 } }
     const agent = makeAgent('scoped-panel-test')
+    agent.ctx.preset = 'writer'
+    agent.session = { id: agent.id }
+    let liveTitle = '天气查询'
+    let presets = [{ id: 'coding', name: '编程' }, { id: 'writer', name: '写作' }]
     let agents = [agent]
     const scopedTool = { name: 'weather_session', description: 'Scoped forecast tool', parameters: {} }
     ctx.tools.definitions = scope => scope === agent ? definitions.concat(scopedTool) : definitions
     ctx.get = key => ({
       profileContext: { dir: profile }, connection: admitted, llm, agents: { list: () => agents },
+      agentPresets: { composedPreset: context => context.preset,
+        list: async () => presets },
+      sessionTitle: { get: s => s === agent.session ? { title: liveTitle } : undefined },
       agentDefaultModel: { currentSelection: () => ({ provider: 'example', model: 'default' }) },
       loader: { entries: () => [hostModule, '@deepseek-ai/dsh-other-service', 'internal-host-module'].map(name => ({ options: { name, id: name } })) },
       pluginPackages: { packageOf: name => name === hostModule ? { manifestPath: join(hostRoot, 'package.json'), manifest: hostManifest } : undefined },
@@ -188,17 +195,33 @@ test('panel group changes preserve core tools and reset deployment defaults', as
       webServer: { register: route => { routes.set(route.path, route.handler); return () => {} } },
       effect: factory => factory(),
     })
+    ctx.systemPrompt.context = () => () => {}
     apply(ctx, { eager: ['read', 'bash', 'mcp_github__create_issue'] })
     const handler = routes.get('/lazy-tools/api')
     assert.equal(typeof handler, 'function')
-    async function request(method, body, endpoint = handler, authorized = true) {
+    async function request(method, body, endpoint = handler, authorized = true, url = '/lazy-tools/api') {
       let status, text
       const headers = { 'content-type': 'application/json', authorization: authorized ? 'test' : undefined }
-      const req = { method, headers, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)) } }
+      const req = { method, url, headers, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)) } }
       const res = { writeHead(code) { status = code }, end(value) { text = value } }
       await endpoint(req, res)
       return { status, body: JSON.parse(text) }
     }
+    const dispatch = handlers.get('tools/execute')
+    const run = async () => ({ ok: true })
+    await dispatch({ name: 'weather', agent }, run)
+    await dispatch({ name: 'weather', agent }, run)
+    await dispatch({ name: 'weather_now', agent: { id: 'other' } }, run)
+    const initialPanel = await request('GET')
+    assert.equal(initialPanel.status, 200, initialPanel.body.message)
+    assert.equal(initialPanel.body.usage.find(row => row.id === agent.id).title, '天气查询')
+    liveTitle = '出行计划'
+    const usage = (await request('GET')).body.usage
+    assert.equal(usage.find(row => row.id === agent.id).title, liveTitle)
+    assert.deepEqual(usage.map(({ id, calls }) => [id, calls]), [
+      ['other', [['weather_now', 1]]], ['scoped-panel-test', [['weather', 2]]],
+    ])
+    assert.equal((await request('GET', null, handler, false)).body.usage, undefined)
     const disabled = { enabled: false, minChars: 4096, include: ['bash'], exclude: ['ops_*'] }
     assert.equal((await request('GET', null, handler, false)).body.compression, undefined)
     assert.equal((await request('POST', { compression: disabled }, handler, false)).status, 403)
@@ -207,6 +230,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal((await request('POST', { compression: { ...disabled, include: ['*'] } })).status, 400)
     const changed = await request('POST', { compression: disabled })
     assert.equal(changed.body.compression.enabled, false)
+    assert.deepEqual(changed.body.usage, usage)
     assert.equal(changed.body.compression.minChars, 4096)
     assert.deepEqual(changed.body.compression.rows, [])
     assert.deepEqual(changed.body.compression.exclude, ['ops_*'])
@@ -261,6 +285,21 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(demo.adjustableCount, 2)
     assert.equal(demo.protectedCount, 1)
     assert.equal(demo.sessionToolCount, 1)
+    const weatherGroup = result.body.groups.find(group => group.key === 'weather')
+    const render = demo.tools.find(tool => tool.name === 'render_ui')
+    assert.equal(render.risk, 'ui')
+    assert.equal(render.deferCost, undefined)
+    assert.equal(host.deferCost, undefined)
+    assert.equal(host.tools[0].risk, 'host')
+    const individual = weatherGroup.tools.map(tool => tool.deferCost)
+    assert.ok(individual.every(cost => cost.hintTokens > 0 && cost.schemaTokens > 0))
+    assert.deepEqual(demo.deferCost, weatherGroup.deferCost)
+    assert.equal(demo.deferCost.schemaTokens, individual[0].schemaTokens + individual[1].schemaTokens)
+    assert.equal(weatherGroup.tokens, demo.deferCost.schemaTokens)
+    assert.equal(demo.tokens, weatherGroup.tokens + render.tokens)
+    assert.ok(render.tokens > 0)
+    assert.ok(demo.deferCost.hintTokens < individual[0].hintTokens + individual[1].hintTokens)
+    assert.ok(!JSON.stringify(demo).includes('parameters'))
     assert.ok(!result.body.groups.flatMap(group => group.tools).some(tool => tool.name === scopedTool.name))
     const publicView = await request('GET', undefined, handler, false)
     assert.equal(publicView.body.storage, undefined)
@@ -314,6 +353,8 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(result.body.groups.find(g => g.key === 'mcp').mode, 'lazy')
     result = await request('POST', { assignGroup: 'weather', plugin: 'demo-local' })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-local').toolCount, 2)
+    assert.deepEqual(result.body.plugins.find(p => p.module === 'demo-local').deferCost, demo.deferCost)
+    assert.equal(result.body.plugins.find(p => p.module === 'demo-github').deferCost, undefined)
     result = await request('POST', { assignGroup: 'weather', plugin: null })
     assert.equal(result.body.plugins.find(p => p.module === 'demo-local').toolCount, 0)
     result = await request('POST', { assignTool: 'weather_now', plugin: 'demo-npm' })
@@ -354,7 +395,97 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(weatherTool(updated, 'weather_later').owner.module, 'demo-github')
     later.description = 'Changed implementation with no matching package evidence'
     handlers.get('tools/change')?.()
-    assert.equal(weatherTool(await request('GET'), 'weather_later').owner.kind, 'unknown')
+    const replaced = weatherTool(await request('GET'), 'weather_later')
+    assert.equal(replaced.owner.kind, 'unknown')
+    assert.ok(replaced.deferCost.schemaTokens > weatherTool(updated, 'weather_later').deferCost.schemaTokens)
+    // The same name follows the live preset. Editing one layer must not snapshot
+    // the remaining global choices, even when presets have no live agents yet.
+    const presetRequest = (id, action) => request(action === null ? 'DELETE' : action ? 'POST' : 'GET', action,
+      handler, true, '/lazy-tools/api?preset=' + encodeURIComponent(id))
+    assert.equal((await request('GET', null, handler, false, '/lazy-tools/api?preset=coding')).status, 403)
+    assert.equal((await presetRequest('unknown')).status, 400)
+    assert.equal((await presetRequest('')).status, 400)
+    assert.equal((await presetRequest('coding', { eager: ['weather'] })).status, 400)
+    assert.equal((await presetRequest('coding', { category: 'invalid', mode: 'lazy' })).status, 400)
+    const picker = (admit = true) => request('GET', null, handler, admit, '/lazy-tools/api?presets=available')
+    const create = id => presetRequest(id, { createPreset: true })
+    assert.equal((await picker(false)).status, 403)
+    assert.equal((await request('POST', { createPreset: true })).status, 400)
+    assert.equal((await create('missing')).status, 409)
+    assert.equal((await presetRequest('coding', { createPreset: true, all: 'lazy' })).status, 400)
+    assert.deepEqual((await picker()).body.choices, presets)
+    const active = presets
+    presets = [{ id: 'coding', broken: { message: 'private' } }, { id: 'new', name: '新预设' }]
+    assert.deepEqual((await picker()).body, { ok: true, choices: [{ id: 'new', name: '新预设' }] })
+    assert.equal((await create('coding')).status, 409)
+    assert.equal((await create('writer')).status, 409, 'history cannot make a removed preset eligible')
+    presets = undefined
+    assert.equal((await picker()).status, 503)
+    assert.equal((await create('new')).status, 503)
+    presets = active
+    const blank = await create('coding')
+    assert.equal(blank.status, 200)
+    assert.equal(weatherTool(blank, 'weather').mode, weatherTool(await request('GET'), 'weather').mode)
+    assert.deepEqual((await picker()).body.choices, [active[1]])
+    assert.equal((await create('coding')).status, 409)
+    const code = await presetRequest('coding', { category: 'research', mode: 'eager' })
+    assert.equal(code.status, 200)
+    assert.equal(code.body.preset, 'coding')
+    assert.ok(code.body.plugins.every(p => !p.sessionToolCount), 'unrelated session tools stay out of this preset')
+    assert.equal((await presetRequest('not-a-preset')).body.code, 'unknownPreset')
+    assert.equal((await request('GET', null, handler, false, '/lazy-tools/api?preset=coding')).body.code, 'accessDenied')
+    assert.ok(code.body.presets.some(p => p.id === 'coding' && p.name === '编程' && p.custom))
+    assert.ok(code.body.categories.some(c => c.key === 'research' && c.tokens > 0))
+    assert.equal(weatherTool(code, 'weather').mode, 'eager')
+    assert.equal(weatherTool(await presetRequest('writer'), 'weather').mode, 'lazy')
+    assert.equal(weatherTool(await request('GET'), 'weather').mode, 'lazy')
+    await request('POST', { tool: 'weather', mode: 'eager' })
+    assert.equal(weatherTool(await presetRequest('writer'), 'weather').mode, 'eager')
+    assert.equal((await create('writer')).status, 200)
+    assert.deepEqual((await picker()).body.choices, [])
+    assert.equal(weatherTool(await presetRequest('writer'), 'weather').mode, 'eager')
+    await presetRequest('writer', { tool: 'weather', mode: 'lazy' })
+    assert.equal(weatherTool(await presetRequest('writer'), 'weather').mode, 'lazy')
+    assert.equal(weatherTool(await presetRequest('coding'), 'weather').mode, 'eager')
+    assert.equal((await presetRequest('coding', { tool: 'read', mode: 'lazy' })).status, 400)
+    assert.equal((await presetRequest('writer', { group: 'weather', mode: 'lazy' })).status, 200)
+    const composed = makeAgent('multi-preset')
+    composed.ctx.preset = 'coding'
+    const admit = (turn, kind = 'enter') => handlers.get('agent/pre-step')({ agent: composed, turn, messages: [] }, () => ({ kind }))
+    await admit(1)
+    assert.ok(restricted.at(-1).allow.includes('weather'))
+    await dispatch({ name: 'weather', agent: composed }, run)
+    await admit(1)
+    await admit(2, 'reject')
+    assert.deepEqual((await presetRequest('coding')).body.usage.map(row => row.turns), [[[1, [['weather', 1]]]]])
+    composed.ctx.preset = 'writer'
+    await admit(3)
+    assert.ok(!restricted.at(-1).allow.includes('weather'))
+    const writingRows = (await presetRequest('writer')).body.usage
+    assert.deepEqual(writingRows.map(({ id, turns, calls }) => [id, turns, calls]), [
+      ['multi-preset', [[3, []]], []],
+      ['scoped-panel-test', [], [['weather', 2]]],
+    ])
+    presets = [active[0]]
+    const cleared = await presetRequest('writer', null)
+    assert.equal(cleared.status, 200)
+    assert.equal(cleared.body.preset, '')
+    assert.equal(cleared.body.presets.find(p => p.id === 'writer').custom, false)
+    assert.equal(cleared.body.presets.find(p => p.id === 'coding').custom, true)
+    assert.equal(weatherTool(cleared, 'weather').mode, 'eager')
+    assert.equal((await presetRequest('writer')).body.usage.length, 2)
+    assert.equal((await presetRequest('writer', { tool: 'weather', mode: 'lazy' })).status, 400)
+    assert.equal((await presetRequest('writer', null)).status, 400)
+    assert.deepEqual((await picker()).body.choices, [])
+    presets = active
+    assert.deepEqual((await picker()).body.choices, [active[1]])
+    assert.equal(weatherTool(await presetRequest('writer'), 'weather').mode, 'eager')
+    assert.equal(weatherTool(await request('DELETE'), 'weather').mode, 'lazy')
+    assert.equal(weatherTool(await presetRequest('coding'), 'weather').mode, 'eager')
+    assert.equal(weatherTool(await presetRequest('coding', null), 'weather').mode, 'lazy')
+    assert.deepEqual((await picker()).body.choices, active)
+    assert.ok((await request('GET')).body.presets.every(p => !p.custom))
+    assert.equal((await request('GET', undefined, handler, false)).body.presets, undefined)
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous

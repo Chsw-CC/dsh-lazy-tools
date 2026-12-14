@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.8.0
+
+- Configure tool access for each Agent preset. The panel fetches active presets
+  when adding a scheme. Unspecified rules inherit the defaults. Removing a
+  scheme keeps the preset and its usage history.
+- Manage tools by function and apply access rules to an entire category.
+- Show DSH session names in usage selectors. Refresh titles without losing the
+  selected session. Search tool calls and compare counts and shares by turn
+  and session. Keep up to 100 recent sessions and 100 turns per session in
+  memory, including turns with no tool calls.
+- Suggest which tools to keep available based on call frequency, coverage,
+  prompt cost and direct-call risks. Suggestions leave access rules unchanged.
+- Flag protected tools and risks of deferring a tool. Compare the maximum hint
+  size with the eligible tool definitions and show the percentage even below
+  the first advice threshold.
+
 ## 1.7.0
 
 - Support DSH 0.3 native and programmatic tool calling (PTC) registries. Keep `run_code` as the PTC entry and expose the toolbox in its SDK.

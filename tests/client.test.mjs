@@ -46,7 +46,7 @@ async function boot(hostTools = [], compression) {
   const calls = []
   const fetch = async (url, options = {}) => {
     const payload = options.body ? JSON.parse(options.body) : undefined
-    if (payload || url.includes('refresh=')) calls.push({ url, payload })
+    if (payload || options.method === 'DELETE' || url.includes('refresh=') || url.includes('presets=available')) calls.push({ url, payload })
     if (payload?.plugin && payload.mode) plugin.mode = payload.mode
     if (payload && Object.hasOwn(payload, 'compression')) {
       fixture.compression = payload.compression ? { ...compression, ...payload.compression } : compression
@@ -60,7 +60,7 @@ async function boot(hostTools = [], compression) {
     await Promise.resolve()
   }
   await flush()
-  return { document, window, calls, plugin, flush, click(selector) {
+  return { document, window, calls, plugin, fixture, flush, click(selector) {
     const element = document.querySelector(selector)
     assert.ok(element, selector)
     element.dispatchEvent(new window.Event('click', { bubbles: true }))
@@ -134,6 +134,69 @@ test('the panel distinguishes a missing global skill tool from normal activation
   assert.equal(row.querySelector('[data-mode="eager"]').disabled, true)
 })
 
+test('protected core tools keep their badge without a red risk alert', async () => {
+  const { document, click } = await boot([{ name: 'read', protected: true, mode: 'eager' }])
+  const selector = '[data-plugin="host-tools"]'
+  click('[data-action="expand"][data-id="plugin:host-tools"]')
+  assert.match(document.querySelector(selector).textContent, /受保护/)
+  assert.equal(document.querySelector(selector + ' .lazy-advice'), null)
+})
+
+test('hint advice uses exact ratios before rounding and stays independent of direct-call warnings', async () => {
+  const cases = [
+    [3499, 10000, null], [35, 100, 'green', '35%'], [4999, 10000, 'green', '49.9%'],
+    [50, 100, 'orange', '50%'], [7499, 10000, 'orange', '74.9%'], [75, 100, 'purple', '75%'],
+    [100, 100, 'purple', '100%'], [10001, 10000, 'red', '>100%'], [125, 100, 'red', '125%'],
+    [50, 0, null], [50, undefined, null], ['<img src=x>', 100, null],
+  ]
+  const tools = cases.map(([hintTokens, schemaTokens], index) => ({
+    name: 'sample_' + index, mode: 'eager', deferCost: { hintTokens, schemaTokens },
+  }))
+  const { document, click } = await boot(tools)
+  click('[data-action="expand"][data-id="plugin:host-tools"]')
+  for (const [index, [, , tone, label]] of cases.entries()) {
+    const row = document.querySelector('[data-tool="sample_' + index + '"]')
+    const advice = row.querySelector('.lazy-advice')
+    assert.equal(advice?.dataset.tone ?? null, tone, 'case ' + index)
+    if (tone) assert.ok(advice.textContent.includes(label), advice.textContent)
+    assert.equal(row.querySelector('img'), null)
+  }
+})
+
+test('plugin, group and tool notices follow rescans and preserve the complete action scope while searching', async () => {
+  const { document, window, plugin, fixture, calls, flush, click } = await boot()
+  const [weather, ui] = plugin.tools
+  weather.risk = 'image'
+  ui.risk = 'ui'
+  plugin.deferCost = fixture.groups[0].deferCost = weather.deferCost = { hintTokens: 50, schemaTokens: 100 }
+  click('[data-action="refresh"]')
+  await flush()
+  const tones = selector => [...document.querySelector(selector).children]
+    .filter(node => node.matches('.lazy-advice')).map(node => node.dataset.tone)
+  const selector = '[data-plugin="demo-plugin"]'
+  assert.deepEqual(tones(selector), ['red', 'orange'])
+  assert.match(document.querySelector(selector).textContent, /建议放行 1 个工具.*跳过 1 个受保护工具.*多种功能可能受影响/)
+  assert.match(document.querySelector(selector).textContent, /命中上限约 50 tok，工具定义 100 tok/)
+  assert.deepEqual(tones('[data-plugin="other-plugin"]'), [])
+  const search = document.querySelector('[data-control="query"]')
+  search.value = 'forecast'
+  search.dispatchEvent(new window.Event('input', { bubbles: true }))
+  assert.equal(document.querySelector('[data-tool="render_ui"]'), null)
+  assert.deepEqual(tones(selector), ['red', 'orange'])
+  assert.deepEqual(tones('[data-tool="weather"]'), ['red', 'orange'])
+  assert.match(document.querySelector('[data-tool="weather"]').textContent, /图片可能无法显示/)
+  click('[data-action="groups"]')
+  assert.deepEqual(tones('[data-group="weather"]'), ['red', 'orange'])
+  assert.match(document.querySelector('[data-group="weather"]').textContent, /跳过 1 个受保护工具/)
+  delete weather.risk
+  weather.deferCost = { hintTokens: 34, schemaTokens: 100 }
+  click('[data-kind="tool"][data-mode="eager"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { tool: 'weather', mode: 'eager' })
+  assert.deepEqual(tones('[data-tool="weather"]'), [])
+  assert.match(document.querySelector('[data-group="weather"]').textContent, /界面或交互可能无法触发/)
+})
+
 test('the browser module id is the package name the host looks up', () => {
   assert.equal(spec.id, pkg.name)
 })
@@ -173,6 +236,321 @@ test('output preferences have an independent reset, visible savings and safe ren
   click('[data-action="plugins"]')
   assert.equal(node('output').hidden, true)
   assert.equal(node('cards').hidden, false)
+})
+
+test('shares stay visible below 35% and separate full plugin size from deferrable size', async () => {
+  const { document, click, fixture, plugin, flush } = await boot()
+  const cost = { hintTokens: 40, schemaTokens: 100 }
+  plugin.deferCost = fixture.groups[0].deferCost = cost
+  plugin.tokens = fixture.groups[0].tokens = 400
+  plugin.tools[0].deferCost = { hintTokens: 1, schemaTokens: 10000 }
+  click('[data-action="refresh"]')
+  await flush()
+  const card = '[data-plugin="demo-plugin"]'
+  assert.match(document.querySelector(card + ' .lazy-ratio').textContent, /占全部工具定义 10%.*40 \/ 400 tok/)
+  assert.match(document.querySelector(card + ' .lazy-advice').textContent, /占可收纳部分 40%/)
+  click('[data-action="expand"][data-id="plugin:demo-plugin"]')
+  const reading = name => document.querySelector('[data-tool="' + name + '"] .lazy-ratio').textContent
+  assert.match(reading('weather'), /<0.1%/)
+  assert.match(reading('render_ui'), /不适用/)
+  delete plugin.tokens
+  click('[data-action="refresh"]')
+  await flush()
+  assert.match(document.querySelector(card + ' .lazy-ratio').textContent, /无法估算/)
+  assert.match(document.querySelector(card + ' .lazy-advice').textContent, /占可收纳部分 40%/)
+  fixture.hintsEnabled = false
+  click('[data-action="refresh"]')
+  await flush()
+  assert.match(reading('weather'), /0%.*已关闭/)
+  assert.equal(document.querySelector(card + ' .lazy-advice'), null)
+})
+
+test('filter calls by session across cards and searchable usage details without changing access', async () => {
+  const { document, window, click, fixture, plugin, flush, calls } = await boot()
+  const ctrl = name => document.querySelector('[data-control="' + name + '"]')
+  assert.equal(ctrl('tab-usage').hidden, true)
+  fixture.usage = [
+    { id: 's2', lastAt: 2000, calls: [['weather', 4], ['other_tool', 1]] },
+    { id: 's1', title: '天气<计划> & 费用', lastAt: 1000, calls: [['weather', 2], ['render_ui', 3], ['<img src=x>', 1]] },
+  ]
+  plugin.tools[0].deferCost = { hintTokens: 12, schemaTokens: 100 }
+  const refresh = async () => { click('[data-action="refresh"]'); await flush() }
+  await refresh()
+  const select = id => {
+    const input = ctrl('session')
+    const option = [...input.options].find(item => item.value === id)
+    option.selected = true
+    input.dispatchEvent(new window.Event('change', { bubbles: true }))
+  }
+  const count = selector => document.querySelector(selector + ' .lazy-count').textContent
+  assert.equal(ctrl('tab-usage').hidden, false)
+  assert.match(ctrl('usage-summary').textContent, /4 个工具.*11 次/)
+  assert.match(count('[data-plugin="demo-plugin"]'), /9 次/)
+  select('s1')
+  assert.match(ctrl('session').textContent, /未命名会话/)
+  assert.match(ctrl('session').textContent, /天气<计划> & 费用/)
+  assert.doesNotMatch(ctrl('session').textContent, /s1|s2/)
+  assert.equal(ctrl('session').title, '天气<计划> & 费用')
+  assert.match(ctrl('usage-summary').textContent, /3 个工具.*6 次/)
+  click('[data-action="expand"][data-id="plugin:demo-plugin"]')
+  assert.match(count('[data-plugin="demo-plugin"]'), /5 次/)
+  assert.match(count('[data-tool="weather"]'), /2 次/)
+  click('[data-action="groups"]')
+  assert.match(count('[data-group="weather"]'), /5 次/)
+  click('[data-action="usage"]')
+  assert.equal(ctrl('cards').hidden, true)
+  assert.equal(ctrl('reset').hidden, true)
+  const rows = () => [...ctrl('usage').querySelectorAll('tbody tr')].map(row => row.textContent)
+  assert.match(rows()[0], /^render_ui.*3$/)
+  assert.match(rows()[1], /^weather.*12%2$/)
+  assert.equal(ctrl('usage').querySelector('img'), null)
+  fixture.usage.reverse()[0].calls[0][1] = 7
+  fixture.usage[0].title = '更新后的出行安排'
+  plugin.tools[0].deferCost = { hintTokens: 75, schemaTokens: 100 }
+  await refresh()
+  assert.equal(ctrl('session').value, 's1')
+  assert.equal(ctrl('session').title, '更新后的出行安排')
+  assert.match(rows()[0], /^weather.*7$/)
+  assert.equal(ctrl('usage').querySelector('.lazy-share').dataset.tone, 'purple')
+  const search = text => {
+    ctrl('query').value = text
+    ctrl('query').dispatchEvent(new window.Event('input', { bubbles: true }))
+  }
+  search('Weather')
+  assert.equal(rows().length, 1)
+  search('unknown name')
+  assert.match(ctrl('usage').textContent, /没有匹配/)
+  search('')
+  select('')
+  assert.equal(rows().length, 4)
+  assert.ok(calls.every(row => !row.payload))
+  fixture.usage = []
+  await refresh()
+  assert.match(ctrl('usage').textContent, /尚无工具调用/)
+  assert.equal(ctrl('session').disabled, true)
+  fixture.usage = [{ id: 'private', lastAt: 3000, calls: [['privateTool', 1]] }]
+  await refresh()
+  select('private')
+  delete fixture.usage
+  await refresh()
+  assert.equal(ctrl('session').options.length, 0)
+  assert.equal(ctrl('session').title, '')
+  assert.equal(ctrl('usage').textContent, '')
+  assert.equal(ctrl('usage-summary').textContent, '')
+  assert.equal(ctrl('sessions').hidden, true)
+  assert.equal(ctrl('usage').hidden, true)
+  assert.equal(ctrl('cards').hidden, false)
+})
+
+test('separate turn and session shares, distinct coverage and protected or risk-aware recommendations', async () => {
+  const { document, window, click, fixture, plugin, flush } = await boot()
+  const ctrl = name => document.querySelector('[data-control="' + name + '"]')
+  const choose = (key, value) => {
+    const input = ctrl(key)
+    ;[...input.options].find(entry => entry.value === value).selected = true
+    input.dispatchEvent(new window.Event('change', { bubbles: true }))
+  }
+  const refresh = async () => { click('[data-action="refresh"]'); await flush() }
+  const weather = plugin.tools[0]
+  weather.category = 'research'
+  weather.deferCost = { hintTokens: 10, schemaTokens: 100 }
+  const row = (selector, part = '.lazy-usage-line') => document.querySelector(selector + ' ' + part).textContent
+  const tool = '[data-tool="weather"]', card = '[data-plugin="demo-plugin"]'
+  const s1 = { id: 's1', lastAt: 3000, calls: [['weather', 3], ['render_ui', 7]],
+    turns: [[1, [['weather', 1], ['render_ui', 7]]], [2, [['weather', 2]]], [3, []]] }
+  fixture.usage = [s1, { id: 's2', lastAt: 2000, calls: [['render_ui', 5]], turns: [[1, [['render_ui', 5]]], [2, []]] }]
+  await refresh()
+  click('[data-action="expand"][data-id="plugin:demo-plugin"]')
+  assert.match(row(card), /轮次覆盖 60%会话覆盖 100%/)
+  assert.match(row(tool), /轮次覆盖 40%会话覆盖 50%建议放行/)
+  assert.match(row('[data-tool="render_ui"]'), /受保护/)
+  choose('session', 's1')
+  assert.match(row(tool), /本轮占比 —会话占比 30%/)
+  choose('turn', '1')
+  assert.match(row(tool), /本轮占比 12.5%会话占比 30%/)
+  assert.match(row(card), /本轮占比 100%会话占比 100%/)
+  await refresh()
+  assert.equal(ctrl('turn').value, '1')
+  choose('turn', '2')
+  assert.match(row(tool), /本轮占比 100%会话占比 30%/)
+  click('[data-action="usage"]')
+  assert.match(ctrl('usage').textContent, /本轮占比会话占比/)
+  assert.match(ctrl('usage').textContent, /100%30%建议放行/)
+  click('[data-action="plugins"]')
+  s1.calls = [['weather', 1], ['render_ui', 39]]
+  s1.turns = [[1, [['weather', 1]]], [2, [['render_ui', 39]]]]
+  await refresh()
+  assert.match(row(tool), /本轮占比 0%会话占比 2.5%建议收纳/)
+  weather.risk = 'image'
+  await refresh()
+  assert.match(row(tool), /建议放行.*直接调用/)
+  delete weather.risk
+  weather.deferCost.hintTokens = 75
+  await refresh()
+  assert.match(row(tool), /建议放行.*提示成本/)
+  weather.deferCost.hintTokens = 20
+  s1.calls = [['weather', 1], ['render_ui', 7]]
+  s1.turns = [[1, [['weather', 1], ['render_ui', 7]]]]
+  await refresh()
+  assert.match(row(tool), /继续观察/)
+  weather.category = 'code'
+  await refresh()
+  assert.match(row(tool), /建议放行.*基础工具/)
+  choose('session', '')
+  fixture.usage = Array.from({ length: 5 }, (_, i) => ({
+    id: 'session-' + i, lastAt: 8000 - i, calls: i ? [] : [['weather', 1]],
+    turns: [[1, i ? [] : [['weather', 1]]], [2, []], [3, []]],
+  }))
+  await refresh()
+  assert.match(row(tool), /轮次覆盖 6.6%会话覆盖 20%建议收纳/)
+  assert.match(row(card), /轮次覆盖 6.6%会话覆盖 20%建议收纳/)
+  fixture.usage = []
+  await refresh()
+  assert.match(row(tool), /轮次覆盖 —会话覆盖 —继续观察.*样本较少/)
+})
+
+test('session titles disambiguate duplicates, never use opaque ids, and do not create implicit preset schemes', async () => {
+  const { document, window, click, fixture, flush, calls } = await boot()
+  const ctrl = key => document.querySelector('[data-control="' + key + '"]')
+  const choose = async (key, index) => {
+    const el = ctrl(key)
+    el.options[index].selected = true
+    el.dispatchEvent(new window.Event('change', { bubbles: true }))
+    await flush()
+  }
+  fixture.presets = [{ id: 'writer', name: '写作', custom: false }]
+  fixture.usage = ['同名项目', '同名项目', 'opaque-2', '  '].map((title, i) => ({
+    title, preset: 'writer', id: 'opaque-' + i, lastAt: 5200, calls: [['tool-' + i, 1]],
+  }))
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="usage"]')
+  fixture.preset = 'writer'
+  await choose('preset', 1)
+  const labels = [...ctrl('session').options].map(o => o.textContent)
+  assert.equal(new Set(labels).size, labels.length)
+  assert.doesNotMatch(labels.join(' '), /opaque/)
+  assert.match(labels[2], /^同名项目.*[(]2[)]/)
+  assert.match(labels[3], /^未命名会话/)
+  await choose('session', 2)
+  assert.match(ctrl('usage').textContent, /tool-1/)
+  assert.doesNotMatch(ctrl('usage').textContent, /tool-0/)
+  fixture.preset = ''
+  click('[data-action="groups"]')
+  await flush()
+  assert.equal(ctrl('preset').value, '')
+  assert.equal(ctrl('scheme-remove').hidden, true)
+  assert.equal(ctrl('preset').options.length, 1)
+  assert.equal(ctrl('tab-groups').getAttribute('aria-pressed'), 'true')
+  assert.ok(calls.every(r => !r.payload))
+})
+
+test('only saved schemes are editable, recheck live choices and scope deletion to the confirmed preset', async () => {
+  const { document, window, click, fixture, plugin, flush, calls } = await boot()
+  const ctrl = key => document.querySelector('[data-control="' + key + '"]')
+  const selectPreset = async id => {
+    const input = ctrl('preset')
+    ;[...input.options].find(option => option.value === id).selected = true
+    input.dispatchEvent(new window.Event('change', { bubbles: true }))
+    await flush()
+  }
+  const id = 'research & notes'
+  fixture.presets = [{ id, name: '研究<ok>', custom: false }, { id: 'coding', custom: true }]
+  fixture.usage = []
+  fixture.categories = [{ key: 'research', tokens: 100, deferCost: { hintTokens: 6, schemaTokens: 100 } }]
+  plugin.tools[0].category = 'research'
+  click('[data-action="refresh"]')
+  await flush()
+  assert.equal(ctrl('preset-wrap').hidden, false)
+  assert.equal(ctrl('preset').querySelector('ok'), null)
+  await selectPreset('coding')
+  assert.equal(ctrl('preset').value, '')
+  assert.match(ctrl('message').textContent, /确认所选预设.*重新扫描/)
+  assert.deepEqual([...ctrl('preset').options].map(o => o.value), ['', 'coding'])
+  assert.equal(ctrl('scheme-remove').hidden, true)
+  assert.match(ctrl('hint').textContent, /默认方案/)
+  const act = async name => { click('[data-action="scheme-' + name + '"]'); await flush() }
+  fixture.choices = []
+  await act('add')
+  assert.equal(calls.at(-1).url, '/lazy-tools/api?presets=available')
+  assert.match(ctrl('scheme-detail').textContent, /暂无可添加/)
+  assert.equal(ctrl('scheme-save').disabled, true)
+  fixture.choices = [{ id, name: '研究<ok>' }]
+  await act('reload')
+  assert.equal(ctrl('scheme-pick').querySelector('ok'), null)
+  assert.match(ctrl('scheme-pick').textContent, /研究<ok>/)
+  const pick = ctrl('scheme-pick')
+  const choose = () => {
+    ;[...pick.options].find(o => o.value === id).selected = true
+    pick.dispatchEvent(new window.Event('change', { bubbles: true }))
+  }
+  choose()
+  assert.equal(ctrl('scheme-save').disabled, false)
+  fixture.ok = false
+  fixture.code = 'presetChanged'
+  await act('save')
+  assert.equal(ctrl('preset').value, '')
+  assert.match(ctrl('scheme-detail').textContent, /重新读取/)
+  fixture.ok = true
+  delete fixture.code
+  await act('reload')
+  choose()
+  fixture.presets[0].custom = true
+  fixture.preset = id
+  await act('save')
+  assert.deepEqual(calls.at(-1).payload, { createPreset: true })
+  assert.match(calls.at(-1).url, /[?]preset=research%20%26%20notes$/)
+  assert.equal(ctrl('preset').value, id)
+  assert.equal(ctrl('scheme-edit').hidden, true)
+  assert.equal(ctrl('scheme-remove').hidden, false)
+  assert.equal(ctrl('reset').hidden, true)
+  click('[data-action="categories"]')
+  assert.match(ctrl('cards').textContent, /检索与查询/)
+  click('[data-action="mode"][data-kind="category"][data-mode="eager"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { category: 'research', mode: 'eager' })
+  assert.match(calls.at(-1).url, /[?]preset=research%20%26%20notes$/)
+  click('[data-action="refresh"]')
+  await flush()
+  assert.match(calls.at(-1).url, /refresh=1&preset=research%20%26%20notes$/)
+  const beforeDelete = calls.length
+  await act('remove')
+  assert.equal(ctrl('preset').disabled, true)
+  assert.match(ctrl('scheme-detail').textContent, /研究<ok>.*DSH 预设.*保留/)
+  await act('cancel')
+  assert.equal(ctrl('preset').value, id)
+  assert.equal(calls.length, beforeDelete)
+  await act('remove')
+  fixture.preset = ''
+  fixture.presets[0].custom = false
+  await act('confirm')
+  assert.equal(calls.length, beforeDelete + 1)
+  assert.match(calls.at(-1).url, /[?]preset=research%20%26%20notes$/)
+  assert.equal(ctrl('preset').value, '')
+  assert.equal(ctrl('scheme-remove').hidden, true)
+  assert.equal(ctrl('reset').hidden, false)
+  assert.equal(ctrl('scheme-edit').hidden, true)
+  assert.deepEqual([...ctrl('preset').options].map(o => o.value), ['', 'coding'])
+  assert.match(ctrl('message').textContent, /已删除方案/)
+  click('[data-action="usage"]')
+  assert.equal(ctrl('scheme-add').hidden, true)
+  assert.equal(ctrl('scheme-remove').hidden, true)
+  assert.match(ctrl('preset').textContent, /跟随默认/)
+  fixture.preset = id
+  fixture.usage = [{ id: 'private-session', preset: id, lastAt: 9000, calls: [['private', 1]], turns: [[1, [['private', 1]]]] }]
+  await selectPreset(id)
+  click('[data-action="usage"]')
+  assert.match(ctrl('usage').textContent, /private/)
+  fixture.ok = false
+  fixture.code = 'accessDenied'
+  click('[data-action="refresh"]')
+  await flush()
+  assert.equal(ctrl('usage').textContent, '')
+  assert.equal(ctrl('session').options.length, 0)
+  assert.equal(ctrl('turn').options.length, 0)
+  assert.equal(ctrl('preset-wrap').hidden, true)
+  assert.equal(ctrl('reset').disabled, true)
+  assert.match(ctrl('message').textContent, /权限已失效/)
 })
 
 test('the panel occupies the workspace rail and its main page', () => {
