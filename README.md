@@ -198,6 +198,10 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 仓库自带 `dsh.bundle` 声明与 `cordis.patch.yml`，所以不需要手工改 profile 的 patch 列表；
 卸载用 `dsh plugin --profile desktop remove dsh-lazy-tools`。
 
+已收录在 [awesome-dsh-plugin](https://awesome-dsh-plugin.com/p/Chsw-CC/dsh-lazy-tools/) 插件目录，
+装了市场类插件（如 dshmarket）时可以直接在「发现」页搜「工具放行」安装；
+每次发版会上传 `dsh-lazy-tools.tgz`，市场固定从 `releases/latest/download/dsh-lazy-tools.tgz` 取预构建包。
+
 ## 配置
 
 ```yaml
