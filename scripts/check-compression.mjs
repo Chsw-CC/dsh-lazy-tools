@@ -94,7 +94,7 @@ try {
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
   await root.plugin(SystemPrompt).await()
   await mountTools(root)
-  await root.plugin(lazy, { eager: ['bash', 'ops_bash'], skills: false }).await()
+  await root.plugin(lazy, { skills: false }).await()
   await root.inject(['tools', 'systemPrompt'], verify).await()
   assert.equal(done, true)
 } finally { await root.fiber.dispose() }

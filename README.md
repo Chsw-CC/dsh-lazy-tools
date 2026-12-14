@@ -2,16 +2,18 @@
 
 用**一个** `toolbox` 入口按需加载工具，并在本地精简过长的命令输出。
 
-真实 profile 实测：**105 个工具、约 36,023 token 的 schema** 不再进入每一次请求。
-模型的可见面只留 9 个核心工具，加一个工具箱。
+在早期一次真实 profile 测试中，插件将 105 个工具的 schema（约 36,023 token）移出了常驻提示。
+实际节省量取决于宿主模式、已启用的插件、会话权限和放行设置。
 
 > 省 token 的插件很多，但不少省出一个新毛病：模型开始绕路。
 > 它不再调用工具，而是起个 shell、写个脚本、或者凭记忆猜一个参数名。
 > 一次绕路是好几轮请求，而它躲开的那行 schema 只有几十个 token。
 > 本插件的第一目标不是"少放 schema 进提示"，是**不改变会话行为**。
 
-从 1.6.0 起支持 DSH 0.2 和 0.3。最低版本分别为 `0.2.2-rc.3` 和 `0.3.0-rc.1`，
-CI 使用 `0.2.2-rc.5` 和 `0.3.0-rc.1` 验证。DSH 0.3 的 `run_code` 由宿主管理。
+支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 使用 `0.2.2-rc.5` 和 `0.3.0-rc.1` 验证。
+
+- **原生模式**下，模型直接调用常驻工具和 `toolbox`。
+- **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
 
 ## 工具放行面板
 
@@ -31,8 +33,7 @@ CI 使用 `0.2.2-rc.5` 和 `0.3.0-rc.1` 验证。DSH 0.3 的 `run_code` 由宿�
 选择保存在 `~/.dsh/plugins-data/dsh-lazy-tools/eager.json`，不与 profile 的
 `cordis.patch.yml` 混写；删掉该文件即恢复部署配置的 `eager` 列表。
 
-改动对新会话生效。当前会话的可见工具面是缓存的提示词前缀，中途重写会让每次请求
-重新计价，所以插件不会在会话进行中改变可见面。
+面板保存的放行选择从新会话生效。当前会话仍会跟随宿主注册、权限和条件开关的变化。工具在某一步被替换后，旧步骤不能借同名工具调用新定义。
 
 “重置”恢复部署配置。“全部收纳”仅影响可选工具，受保护的工具继续由 DSH 管理。
 
@@ -44,6 +45,12 @@ CI 使用 `0.2.2-rc.5` 和 `0.3.0-rc.1` 验证。DSH 0.3 的 `run_code` 由宿�
 
 DSH 关闭可选运行上下文时不会注入候选。模糊请求可能没有匹配项，模型仍可以主动查询目录。设置 `toolHints: false` 可以关闭自动提示，保留手动查询。
 
+### 与官方插件配合
+
+默认放行 Timeline、目标管理、退出计划模式、交互提问、团队任务、子代理协作、`ops_load_sdk`、主机切换和电脑操作等入口。这样，宿主提示里写明的工具名可以直接使用。放行只保留宿主已允许的工具，无法打开被禁用的功能。
+
+DSH 0.3 的会话条件工具和动态加载的 MCP 工具由宿主决定何时可用。插件保留 `mcp__*__load_tools`、附带 `guidance` 的工具以及宿主路由工具和对应的原始定义。普通静态 MCP 工具仍可收进工具箱。
+
 ### 与 DSH 操作卡片配合
 
 DSH 0.3 的 `dsh-action-cards` 不再自带 `propose_action`。插件为已注册的 `skill` 和 `propose_action` 保留原生调用路径。单个工具、分组、整包和全局收纳都不会隐藏它们，旧的收纳记录也不会覆盖这条规则。
@@ -51,6 +58,7 @@ DSH 0.3 的 `dsh-action-cards` 不再自带 `propose_action`。插件为已注�
 - 主会话直接用 `skill` 加载卡片对应的技能后，由 DSH 决定何时提供 `propose_action`。面板显示「DSH 按条件开放」。这项状态只表示允许宿主管理，实际能否提议卡片仍取决于本轮技能加载和宿主校验。
 - 工具箱不展示或转发这两项工具。原生技能加载器已注册时，技能目录和正文由 DSH 提供。面板提示「未发现全局 skill」时，需确认当前会话是否提供原生加载器。缺少原生加载器时，`toolbox` 仍可按配置读取允许模型调用的普通技能，但读取正文不会激活操作卡片。
 - `eager: false`、`autoEager: false` 和 `skills: false` 都不会关闭这两条原生路径。`skills: false` 只关闭工具箱的备用技能入口。
+
 ## 输出压缩与回看
 
 在「工具放行 → 输出压缩」里可以调整开关、字符下限、包含和排除的工具名。保存后从下一次工具调用生效，已有会话也适用。此页独立恢复默认值，不改变工具放行范围。
@@ -86,18 +94,18 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 所以本插件的取舍是：**核心集常驻，只藏长尾。**
 
 ```
-原生可见，直接调：read  write  edit  apply_patch  glob  grep  bash  todo_write  run_code
-收进 toolbox    ：mcp 集成、媒体、网络、一次性工具 ……
+默认常驻示例    read  write  edit  apply_patch  glob  grep  bash  todo_write  run_code
+可收纳的工具    普通静态 MCP 工具、网络查询、低频工具等
 ```
 
-左边这些覆盖了绝大多数任务的第一个动作，所以通常**不存在「首次工具调用」的额外成本**：
+常驻工具覆盖了绝大多数任务的第一个动作，所以通常**不存在「首次工具调用」的额外成本**：
 第一次要调的就是 `read`，而 `read` 就在提示里。注册表里没有的名字自动跳过，
 同一份配置可以跨部署使用。
 
 ## 省多少
 
-`scripts/measure-first-call.mjs` 用一个 40 工具、中英混合的模拟 profile 实测，
-数字来自脚本输出而不是估算：
+`scripts/measure-first-call.mjs` 使用含 40 个工具的中英混合模拟 profile。
+表中的 token 数由插件的估算函数计算，实际计费取决于所用模型。
 
 | 场景 | tokens |
 | --- | ---: |
@@ -109,7 +117,7 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 目录本身一次 672，窄查询 213。**只有遇到不认识的工具才付这笔钱**，
 付完拿到的是可以直接调用的签名，不是一段散文。
 
-真实 profile 里有 105 个工具，其中 101 个可解析出签名。把这一批真实数据输入渲染器：
+前述历史样例中的 105 个工具有 101 个可解析出签名。以下是当时的渲染结果。
 **默认 1200 预算下落在 tier 2，1061 token，101 行全带签名**——要求最长的那个工具
 （8 个参数，含 7 个可选）被截成 `ego_click(selector?:str, x?:num, …)`，仍然够直接调用。
 预算放宽到 2400 才升到 tier 1（摘要 + 签名），说明签名档确实在吃满中等预算，而不是摆设。
@@ -136,7 +144,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 - id: dsh-lazy-tools
   config:
     toolName: toolbox             # 模型看到的工具名
-    eager:                        # 常驻原生、不进工具箱；支持 * 通配
+    eager:                        # 直接调用的工具，支持 * 通配
       - read
       - write
       - edit
@@ -144,10 +152,12 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - glob
       - grep
       - bash
+      - ops_bash
+      - ops_inspect_local_file
       - todo_write
       - run_code                  # 没有这个工具的部署会自动跳过
-    # eager: []                  # 清空显式列表，原生技能和操作卡片仍由 DSH 管理
-    autoEager: true               # 按名称和描述识别界面、图像和上下文压缩工具
+    # eager: []                  # 清空显式列表，保留宿主管理的路径
+    autoEager: true               # 自动放行官方入口、界面、图像和上下文压缩工具
     includePlugins: []            # 设置页“插件收录”保存的 Loader entry id；新会话生效
     catalogDescriptionChars: 96  # 目录每行摘要长度
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
@@ -171,8 +181,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **图片类工具同样默认放行。** `toolbox` 只回文本，内容块里的图片会被压成 JSON——调用成功但图不显示。所以 `generate_image`、`generate_images`、`edit_image`、`view_canvas` 以及名字以 `_screenshot` 结尾的工具也归为运行时识别，直接放行。
 
-**可选工具按需调用。** `send_meme`、`session_dm_send`、`univer_api` 等工具默认保留在工具箱中。高频工具可以通过 `eager` 放行。`autoEager: false` 关闭界面、图像和压缩工具的自动识别，宿主的条件工具仍保留原生路径。
-`keep` 是 `eager` 的旧拼写，仍然可读。
+**`autoEager: false`** 关闭上述自动识别和按名称放行的官方入口。宿主的条件工具、`run_code`、`skill`、`propose_action`、MCP 加载器、带 `guidance` 的工具及主机路由仍受保护。
+
+**其他工具按需调用。** 可用 `eager` 指定高频工具，旧拼写 `keep` 仍然有效。
 
 ## 动作
 
@@ -222,21 +233,20 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 ## 开发
 
 使用 Node.js 24 和 Bun。`npm install --no-package-lock --ignore-scripts` 默认安装 DSH 0.3 的测试依赖。
-以下三个集成脚本由 Node.js 执行，会根据已安装的 DSH 版本选择对应接口。
+集成脚本由 Node.js 执行。两代宿主都运行技能、工具发现和压缩测试，注册表测试专用于 DSH 0.3。
 
 ```bash
 bun test tests/                      # 工具、面板、归属和技能回归测试
 bun run test:cards                  # 使用官方组件验证技能与操作卡片协作
 bun run test:discovery              # 验证真实提示词、已收纳工具、权限变化及分发
+bun run test:registry               # DSH 0.3 原生和 PTC 注册表、会话开关与同名替换
 bun run test:compression            # 验证执行管线、原值、回看与会话隔离
-node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 实测
+node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 估算
 node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，不做门禁）
 ```
 
-`lib/catalog.js` 是零依赖纯函数（格式化与预算规则），`lib/index.js` 只负责服务接线。
-目录渲染在 105 工具、默认 1200 预算下约 0.17 ms/次（0.4.0 约 0.73 ms），
-40 工具约 0.05 ms/次；这是墙钟耗时，输出与 0.4.0 逐字节一致，token 数不变。
-5000 个不同前缀组的极端目录约 14–23 ms/次（0.4.1 的逐候选重建路径约 1.0 s）。
-CI 在主分支、PR 和正式发布时分别验证两代宿主。
+注册表测试使用官方工具服务、提示词服务和两种注册表。它通过测试运行时调用实际 SDK 绑定，用测试工具模拟主机路由和动态加载，不连接远程主机或启动桌面客户端。
+
+`lib/registry.js` 读取不同宿主的工具视图并核对步骤权限。`lib/tool-policy.js` 定义默认工具、自动放行规则和受保护的调用路径。`lib/catalog.js` 负责目录格式和预算。运行上面的基准脚本可以分别测量目录渲染耗时与示例提示开销。
 
 MIT

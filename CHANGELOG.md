@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.0
+
+- Support DSH 0.3 native and programmatic tool calling (PTC) registries. Keep `run_code` as the PTC entry and expose the toolbox in its SDK.
+- Preserve conditional tools, MCP loaders, tool guidance and host routing. Keep Timeline, goals, team tasks, subagents, user prompts, plan exit, OPS loading and computer use directly available by default.
+- Include `ops_bash` and `ops_inspect_local_file` in the default core. Test OPS output compression with the default configuration.
+- Check tool identities against the current scope and step so a replacement cannot inherit access. Release session restrictions when the agent or plugin is disposed.
+- Read DSH inventory snapshots in `plugins` and count scoped SDK tools in the panel. Add integration tests for both DSH 0.3 registries while retaining the DSH 0.2 suite.
+
 ## 1.6.0
 
 - Support DSH 0.2 from `0.2.2-rc.3` and 0.3 from `0.3.0-rc.1`. Both the host engine and the tools peer explicitly include the tested release candidates.

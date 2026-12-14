@@ -4,19 +4,19 @@ export interface Config {
   /** Model-facing tool name (default "toolbox"). */
   toolName?: string
   /**
-   * Tools that stay eager and native beside the toolbox. `*` is the only wildcard.
-   * Defaults to the core set (read, write, edit, apply_patch, glob, grep, bash, todo_write),
-   * plus run_code when the PTC composition provides it, filtered to what the registry actually provides.
-   * Pass false to clear the default set. DSH retains control of skill and propose_action.
+   * Tools kept directly callable in the native registry or PTC SDK. `*` is the only wildcard.
+   * Defaults to read, write, edit, apply_patch, glob, grep, bash, ops_bash, ops_inspect_local_file,
+   * todo_write and run_code when available. Pass false to clear the explicit list.
+   * Host-managed paths stay protected.
    */
   eager?: string[] | false
   /** The earlier name for `eager`; both are read. */
   keep?: string[] | false
   /**
-   * Also keep structural plugin tools eager by classifying them at runtime:
-   * UI tools, context-compression tools, and tools whose result is an image
-   * (the toolbox answers in text, so an image handed back through it is lost).
-   * Default true. Disabling classification preserves the two native DSH call paths.
+   * Keep session entry points (Timeline, goals, team tasks, subagents, user prompts, plan exit, OPS loader, host
+   * selection and computer use), UI, image and context-compression tools direct by default.
+   * Disabling this still preserves conditional tools, run_code, skill, propose_action,
+   * MCP loaders, guidance and host routing.
    */
   autoEager?: boolean
   /** Characters of each description kept in a catalog line (default 96). */

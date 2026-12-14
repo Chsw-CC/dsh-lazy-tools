@@ -47,7 +47,7 @@ jobs:
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
-          npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native
+          npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native devDependencies.@deepseek-ai/dsh-tool-registry-ptc
           npm pkg set devDependencies.@deepseek-ai/cordis=4.1.0 \
             "devDependencies.@deepseek-ai/dsh-action-cards=$DSH_VERSION" \
             "devDependencies.@deepseek-ai/dsh-scope=$DSH_VERSION" \
@@ -72,6 +72,10 @@ jobs:
 
       - name: DSH tool discovery and policy integration
         run: bun run test:discovery
+
+      - name: DSH Native and PTC registry integration
+        if: matrix.dsh == '0.3.0-rc.1'
+        run: bun run test:registry
 
       - name: DSH output compression and recall
         run: bun run test:compression

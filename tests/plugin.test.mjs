@@ -141,6 +141,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
       { name: 'render_ui', description: 'Render a UI', parameters: {} },
       { name: 'propose_action', description: 'Offer an action card', parameters: {} },
       { name: 'skill', description: 'Load a skill', parameters: {} },
+      { name: 'timeline_tasks', description: 'Update tasks', parameters: {} },
     ])
     const routes = new Map()
     const ctx = makeContext()
@@ -329,7 +330,7 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     result = await request('POST', { group: 'read', mode: 'lazy' })
     assert.equal(result.body.groups.find(row => row.key === 'read').mode, 'eager')
     result = await request('POST', { all: 'lazy' })
-    for (const tool of ['skill', 'propose_action']) {
+    for (const tool of ['skill', 'propose_action', 'timeline_tasks']) {
       const row = result.body.groups.flatMap(group => group.tools).find(t => t.name === tool)
       assert.equal(row.protected, true)
       assert.equal(row.mode, 'eager')
@@ -590,6 +591,41 @@ test('a plugin selected in Settings keeps its tools eager by name roots', () => 
   assert.ok(!allow.includes('session_create'), 'an unselected plugin must not be promoted')
   assert.ok(!allow.includes('unrelated_tool'), 'unmatched tools stay in the toolbox')
   loaderEntries = []
+})
+
+test('the default OPS shell and file reader stay direct unless the core list is replaced', () => {
+  for (const options of [{}, { eager: false }]) {
+    mount(options)
+    definitions.push({ name: 'ops_bash' }, { name: 'ops_inspect_local_file' }, { name: 'ops_batch' })
+    handlers.get('tools/change')()
+    step(makeAgent())
+    const { allow } = restricted.at(-1)
+    for (const name of ['ops_bash', 'ops_inspect_local_file']) assert.equal(allow.includes(name), options.eager !== false, name)
+    assert.ok(!allow.includes('ops_batch'))
+  }
+})
+
+test('official session entry points stay visible without promoting every tool of a provider', () => {
+  const defaults = ['timeline_tree', 'timeline_tasks', 'timeline_read', 'timeline_pull', 'timeline_reply',
+    'create_goal', 'get_goal', 'update_goal', 'exit_plan_mode', 'ops_load_sdk', 'team_task_list',
+    'subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'ask_user_question',
+    'list_host', 'change_host', 'read_image', 'cua_run_code']
+  const source = { name: 'remote_query' }
+  for (const autoEager of [true, false]) {
+    mount({ autoEager, eager: false })
+    definitions.push(...defaults.map(name => ({ name })), source,
+      { name: 'host_remote_query', origin: source }, { name: 'choose_target', resolveHost() {} },
+      { name: 'mcp__docs__load_tools' }, { name: 'hashed_loader', guidance: { section: 'tools' } },
+      { name: 'mcp__docs__stats' }, { name: 'team_statistics' })
+    handlers.get('tools/change')()
+    step(makeAgent())
+    const { allow } = restricted.at(-1)
+    for (const name of defaults) assert.equal(allow.includes(name), autoEager, name)
+    for (const name of ['remote_query', 'host_remote_query', 'choose_target', 'mcp__docs__load_tools', 'hashed_loader']) {
+      assert.ok(allow.includes(name), name)
+    }
+    for (const name of ['mcp__docs__stats', 'team_statistics']) assert.ok(!allow.includes(name), name)
+  }
 })
 
 test('autoEager: false leaves classification to the explicit eager list', () => {
@@ -1131,6 +1167,20 @@ test('plugins stops probing once its total inventory budget is spent', async () 
   assert.ok(result.text.includes('Installed plugins (0)'), result.text)
   assert.ok(elapsed >= 1400, 'the single deadline was actually exercised')
   assert.ok(elapsed < 3000, 'four hanging methods cannot multiply the deadline: ' + elapsed + 'ms')
+})
+
+test('plugins reads the DSH inventory snapshot without mixing in other presets', async () => {
+  const ctx = makeContext()
+  ctx.get = key => key === 'pluginInventory' ? { list: () => ({
+    entries: [{ entryId: 'x', moduleName: '@deepseek-ai/dsh-timeline', enabled: true },
+      { entryId: 'y', moduleName: 'plugin-off', enabled: false }],
+    presets: [{ entries: [{ moduleName: 'another-preset' }] }],
+  }) } : undefined
+  apply(ctx, {})
+  const result = await registered.at(-1).execute({ action: 'plugins' }, makeExec(undefined))
+  assert.ok(result.text.includes('- @deepseek-ai/dsh-timeline [on]'), result.text)
+  assert.ok(result.text.includes('- plugin-off [off]'), result.text)
+  assert.doesNotMatch(result.text, /another-preset/)
 })
 
 test('plugins skips a non-array service shape and tries the next method', async () => {
