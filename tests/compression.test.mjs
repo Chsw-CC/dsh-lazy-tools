@@ -29,11 +29,13 @@ test('simple command classification respects structured modes, compound shells a
     ['git -C "path with spaces" diff', 'diff'], ['git status', 'status'], ['git log -12', 'log'],
     ['CI=true npm test', 'tests'], ['bun test tests/', 'tests'], ['npx vitest run', 'tests'],
     ['python3 -m pytest', 'tests'], ['go test ./...', 'tests'], ['cargo test', 'tests'],
+    ['PATH=/c/Program/node/bin:$PATH; bun test tests/', 'tests'], ['export PATH=/usr/local/bin:$PATH; git diff', 'diff'],
     ['pnpm run lint', 'lint'], ['npx eslint src', 'lint'], ['pnpm install', 'build'], ['npm ci', 'build'],
     ['rg hello src', 'matches'], ['git grep test', 'matches'],
   ]) assert.equal(outputKind('ops_bash', { command }), kind, command)
   for (const command of ['cat data.log', 'echo bun test', 'git log --format=%H', 'git status --porcelain=v2',
     'rg --json foo', 'npm test -- --reporter=json', 'bun test && git status', 'git diff | head',
+    'PATH=/bin:$PATH; bun test; echo result', 'PATH=$(whoami); bun test', 'PATH=/bin:$PATH; git diff | head',
     'npm test\ncat file', 'git diff $(echo arg)', 'npm test > out', 'git diff --numstat']) {
     assert.equal(outputKind('bash', { command }), undefined, command)
   }
@@ -135,6 +137,55 @@ test('PTC consumes exact child values and only a matching final print is compact
   }
   assert.equal(policy.snapshot().rows[0].count, 1)
   assert.equal(policy.snapshot().rows[0].tool, 'run_tests')
+  policy.dispose()
+})
+
+test('PTC matches independently printed OPS streams, preserving other logs and per-print recall', async () => {
+  const { policy, exec, emit } = fixture()
+  const outer = exec('run_code')
+  const stdout = 'bun test v1.4.4\n', stderr = '\ntests/catalog.test.mjs:\n' + tests + '\n'
+  const value = { kind: 'foreground', status: 'completed', exitCode: 0, stdout: { text: stdout }, stderr: { text: stderr } }
+  const full = '[cwd: resolvedFrom="main"; cwdSource="explicit"]\n' + stdout + '[stderr]\n' + stderr + '\n[exit code: 0]'
+  const child = exec('ops_bash', { parent: { token: outer.token } })
+  assert.equal((await emit(child, { ...result(full), value })).decision, accepted)
+  const second = tests.replaceAll('formats', 'checks') + '\n'
+  await emit(exec('run_tests', { parent: { token: outer.token } }), result(second))
+  const logs = ['start\n', stderr + '\n', 'untouched\n', second, 'done\n']
+  const printed = await emit(outer, { ...result(logs.join('')), value: { logs } })
+  assert.deepEqual(printed.value.logs, logs)
+  assert.ok(printed.text.startsWith('start\n\ntests/catalog.test.mjs:\n['))
+  assert.ok(printed.text.includes(']\nuntouched\n['))
+  assert.ok(printed.text.endsWith(']\ndone\n'))
+  const ids = Array.from(printed.text.matchAll(/query:"([a-f\d]{24})"/g), match => match[1])
+  assert.deepEqual(ids.map(id => policy.recall(exec(), id).text), [logs[1], logs[3]])
+  assert.deepEqual(policy.snapshot().rows.map(row => [row.tool, row.count, row.input]),
+    [['ops_bash', 1, estimateTokens(logs[1])], ['run_tests', 1, estimateTokens(logs[3])]])
+  policy.dispose()
+})
+
+test('PTC skips transformed, truncated, redacted and superseded output, including individual streams', async () => {
+  const { policy, exec, emit } = fixture()
+  for (const mode of ['transformed', 'redacted', 'truncated', 'overridden', 'failed', 'modified logs']) {
+    const outer = exec('run_code')
+    const child = exec('ops_bash', { parent: { token: outer.token } })
+    const value = { kind: 'foreground', status: 'completed', exitCode: mode === 'failed' ? 1 : 0,
+      stdout: { text: 'running' }, stderr: { text: tests } }
+    const rendered = mode === 'redacted' ? 'withheld'.repeat(500) : 'running\n[stderr]\n' + tests + '\n[exit code: ' + value.exitCode + ']'
+    await emit(child, { ...result(rendered), value })
+    const logs = ['start\n', (mode === 'transformed' ? 'extra ' : '') + tests + '\n']
+    const printed = { ...result(mode === 'modified logs' ? 'hidden' + logs.join('') : logs.join('')),
+      value: { logs, outputTruncated: mode === 'truncated' } }
+    const decision = await policy.post(outer, printed, async () => accepted)
+    if (mode === 'overridden') {
+      const id = ticket(decision.content[0].text)
+      policy.observe(outer, result('changed by host'))
+      assert.throws(() => policy.recall(outer, id), /unavailable/)
+    } else {
+      assert.equal(decision, accepted, mode)
+      policy.observe(outer, printed)
+    }
+  }
+  assert.deepEqual(policy.snapshot().rows, [])
   policy.dispose()
 })
 

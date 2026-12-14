@@ -49,6 +49,17 @@ function switchHost() {
 
 async function verify(mode) {
   const root = new Context()
+  const routes = new Map(), agents = []
+  root.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
+  root.provide('agents', { list: () => agents })
+  root.provide('connection', { requestRejection() {} })
+  async function panel() {
+    let body
+    await routes.get('/lazy-tools/api')({ method: 'GET', url: '/lazy-tools/api' }, {
+      writeHead: code => assert.equal(code, 200), end: text => { body = JSON.parse(text) },
+    })
+    return { tools: body.groups.flatMap(group => group.tools), stats: body.compression.rows }
+  }
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
   root.provide('workingDirectory', { ensure: async () => process.cwd() })
   await root.plugin(SystemPrompt).await()
@@ -61,7 +72,13 @@ async function verify(mode) {
       const runtime = {
         language: 'typescript', resolve: input => ({ ...input, timeoutMs: null }),
         async run(spec) {
-          const value = await spec.bindings[0].functions.toolbox(JSON.parse(spec.program))
+          const sdk = spec.bindings[0].functions, args = JSON.parse(spec.program)
+          if (args.printTests) {
+            const { value } = await sdk.ops_bash({ command: 'PATH=/opt/node/bin:$PATH; bun test' })
+            assert.equal(value.stderr.text, report)
+            return { output: ['start\n', report + '\n', 'end\n'].map(text => ({ type: 'text', text })) }
+          }
+          const value = await sdk.toolbox(args)
           return { output: [{ type: 'text', text: value.value.text }] }
         },
       }
@@ -84,6 +101,14 @@ async function verify(mode) {
         return 'forecast'
       } }))
       ctx.tools.register(fixture('local_clock', { host: 'independent' }))
+      const report = '(pass) formats currency in each locale [0.38ms]\n'.repeat(80) + '80 pass\n0 fail\n'
+      if (ptc) ctx.tools.register(fixture('ops_bash', {
+        parameters: { command: { type: 'string', required: true } },
+        output: { schema: { type: 'object', properties: {}, additionalProperties: true },
+          render: (_, value) => [{ type: 'text', text: value.stdout.text + '[stderr]\n' + value.stderr.text + '\n[exit code: 0]' }] },
+        execute: async () => ({ kind: 'foreground', status: 'completed', stdout: { text: 'bun test\n' },
+          stderr: { text: report }, exitCode: 0 }),
+      }))
       ctx.tools.register(fixture('blocked'))
       ctx.tools.guard(exec => exec.name === 'blocked' ? 'fixture denied' : undefined)
       const usage = createUsage('toolbox', current => agentPreset(ctx, current))
@@ -93,10 +118,11 @@ async function verify(mode) {
         return decision
       })
       ctx.on('tools/execute', usage.track)
-      const plugin = root.plugin(lazy, { eager: false })
+      const plugin = root.plugin(lazy, { eager: ['ops_bash'] })
       await plugin.await()
       const agent = { id: mode, session: { id: mode, header: { agentPreset: 'writer' }, firstLiveSeq: 0, append() {} } }
       agent.ctx = createScope(ctx, agent).ctx
+      agents.push(agent)
       active.set(agent, ['conditional_fixture'])
       root.emit('agent/created', { agent })
       async function step() {
@@ -141,17 +167,45 @@ async function verify(mode) {
       assert.deepEqual(observed.find(row => row.preset === 'writer').turns, [[1, [['weather', 1]]]])
       assert.deepEqual(observed.filter(row => row.preset === 'writer').map(row => [row.id, row.calls]), [[mode, [['weather', 1]]]],
         'only the dispatched tool counts, excluding denied targets and nested SDK wrappers')
+      if (ptc) {
+        const output = await invoke(initial, { printTests: true })
+        assert.equal(output.failed, false, output.text)
+        assert.match(output.text, /^start\n\[80 passing test lines collapsed\]\n80 pass\n0 fail/)
+        assert.ok(output.text.endsWith(']\nend\n'))
+        const [row] = (await panel()).stats
+        assert.equal(row.tool, 'ops_bash')
+        assert.equal(row.count, 1)
+        assert.ok(row.input > row.output && row.output > 0)
+        const query = output.text.match(/query:"([a-f0-9]{24})"/)[1]
+        assert.equal((await invoke(initial, { action: 'recall', query })).text, report + '\n')
+        assert.equal((await panel()).stats[0].recalls, 1)
+      }
+      const listed = async name => (await panel()).tools.find(row => row.name === name)
+      assert.equal((await listed('weather')).mode, 'lazy', 'our mask must not remove a deferred entry from the panel')
+      assert.equal((await listed('conditional_fixture')).protected, true)
+      assert.equal((await listed('conditional_fixture')).mode, 'eager')
       active.set(agent, [])
+      const inactive = await listed('conditional_fixture')
+      assert.equal(inactive.mode, 'unavailable')
+      assert.equal(inactive.tokens, 0)
+      assert.equal(inactive.deferCost, undefined)
       assert.equal((await invoke(initial, call('conditional_fixture'))).failed, true)
       const disabled = await step()
       assert.ok(!disabled.names.includes('conditional_fixture'))
       assert.doesNotMatch((await invoke(disabled, { action: 'list' })).text, /conditional_fixture/)
       active.set(agent, ['conditional_fixture'])
       assert.ok((await step()).names.includes('conditional_fixture'))
+      assert.equal((await listed('conditional_fixture')).protected, true)
+      assert.equal((await listed('conditional_fixture')).mode, 'eager')
       const unmask = agent.ctx.tools.restrict({ deny: ['weather'] })
+      assert.equal((await listed('weather')).mode, 'unavailable', 'revocation must mark a formerly deferred tool')
       assert.equal((await invoke(initial, call('weather'))).failed, true)
-      assert.doesNotMatch((await invoke(await step(), { action: 'list' })).text, /weather/)
+      const revokedStep = await step()
+      assert.ok(!revokedStep.names.includes('weather'))
+      assert.doesNotMatch(renderContextSnapshot(revokedStep.prompt), /weather/)
+      assert.doesNotMatch((await invoke(revokedStep, { action: 'list' })).text, /weather/)
       await unmask()
+      assert.equal((await listed('weather')).mode, 'lazy', 'restored permissions must refresh the panel')
       assert.equal(ran, 1)
 
       const removeLocal = agent.ctx.tools.register(fixture('mcp__docs__read'))

@@ -314,6 +314,67 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(weatherTool(result, 'weather').description, 'Forecast')
     assert.equal(result.body.plugins.find(p => p.module === 'demo-github').tools.find(tool => tool.name === 'weather_now').description, 'Current weather')
     assert.equal(result.body.groups.find(group => group.key === 'render').tools[0].protected, true)
+    // An existing global choice must survive a batch edit while its tool is
+    // unavailable. Tool usage, including past usage of a now hidden name, is irrelevant.
+    await request('POST', { tool: 'weather_now', mode: 'eager' })
+    const originalScope = ctx.tools.definitions
+    const limited = definitions.filter(tool => tool.name !== 'weather_now')
+    ctx.tools.definitions = scope => scope === agent ? limited.concat(scopedTool) : definitions
+    const filtered = await request('GET')
+    const absent = weatherTool(filtered, 'weather_now')
+    assert.equal(absent.mode, 'unavailable')
+    assert.equal(absent.protected, true)
+    assert.equal(absent.tokens, 0)
+    assert.equal(absent.deferCost, undefined)
+    const filteredGroup = filtered.body.groups.find(g => g.key === 'weather')
+    assert.ok(!filteredGroup.lazy.includes(absent.name) && !filteredGroup.eager.includes(absent.name))
+    const partialPlugin = filtered.body.plugins.find(p => p.module === 'demo-github')
+    assert.equal(partialPlugin.adjustableCount, 1)
+    assert.equal(partialPlugin.unavailableCount, 1)
+    assert.equal(partialPlugin.protectedCount, 1)
+    assert.equal(partialPlugin.tokens, demo.tokens - weatherTool(result, 'weather_now').tokens)
+    assert.deepEqual(partialPlugin.deferCost, weatherTool(filtered, 'weather').deferCost)
+    assert.ok(!partialPlugin.suggestedTools.includes(absent.name))
+    assert.equal((await request('POST', { tool: 'weather_now', mode: 'lazy' })).status, 400)
+    assert.equal((await request('POST', { eager: [] })).status, 400)
+    for (const change of [{ plugin: 'demo-github' }, { group: 'weather' }, { category: 'research' }, { all: 'lazy' }]) {
+      const enabled = await request('POST', { tool: 'weather', mode: 'eager' })
+      assert.equal(weatherTool(enabled, 'weather').mode, 'eager')
+      const response = await request('POST', { ...change, mode: 'lazy' })
+      assert.equal(response.status, 200)
+      assert.equal(weatherTool(response, 'weather').mode, 'lazy')
+      assert.equal(readSelection().tools.weather_now, 'eager')
+      assert.notEqual(readSelection().groups.weather, 'lazy')
+      assert.notEqual(readSelection().categories.research, 'lazy')
+    }
+    const shadow = { ...definitions.find(tool => tool.name === 'weather_now') }
+    ctx.tools.definitions = scope => scope === agent ? limited.concat(shadow) : definitions
+    assert.equal(weatherTool(await request('GET'), 'weather_now').mode, 'unavailable', 'a namesake cannot expose the global tool')
+    const otherAgent = makeAgent('second-agent')
+    otherAgent.ctx.preset = 'coding'
+    agents.push(otherAgent)
+    assert.equal(weatherTool(await request('GET'), 'weather_now').mode, 'eager')
+    const writerUrl = '/lazy-tools/api?preset=writer'
+    const writer = await request('POST', { createPreset: true }, handler, true, writerUrl)
+    assert.equal(writer.status, 200)
+    assert.equal(weatherTool(writer, 'weather_now').mode, 'unavailable')
+    assert.equal((await request('POST', { tool: 'weather_now', mode: 'lazy' }, handler, true, writerUrl)).status, 400)
+    assert.equal((await request('DELETE', null, handler, true, writerUrl)).status, 200)
+    agents.pop()
+    ctx.tools.definitions = scope => scope === agent ? definitions.filter(t => t.name !== 'toolbox') : definitions
+    const direct = weatherTool(await request('GET'), 'weather')
+    assert.equal(direct.mode, 'eager', 'a tool still sent directly is not missing from the model')
+    assert.equal(direct.protected, true)
+    assert.equal((await request('POST', { tool: 'weather', mode: 'lazy' })).status, 400)
+    ctx.tools.definitions = scope => scope === agent ? definitions.filter(t => t.name === 'toolbox') : definitions
+    const empty = await request('GET')
+    assert.ok(empty.body.groups.every(g => g.mode === 'unavailable' && g.tokens === 0))
+    assert.equal((await request('POST', { all: 'lazy' })).status, 400)
+    assert.equal((await request('POST', { group: 'weather', mode: 'lazy' })).status, 400)
+    assert.equal((await request('POST', { plugin: 'demo-github', mode: 'lazy' })).status, 400)
+    assert.equal((await request('POST', { category: 'research', mode: 'lazy' })).status, 400)
+    ctx.tools.definitions = originalScope
+    await request('DELETE')
     result = await request('POST', { tool: 'weather', mode: 'eager' })
     assert.equal(result.status, 200)
     assert.equal(weatherTool(result, 'weather').mode, 'eager')
@@ -878,6 +939,20 @@ test('no prompt pollution for unrelated text, native-only tools, explicit opt-ou
   const off = promptedHost(tools, { toolHints: false })
   await off.input(a, 2, 'send_meme')
   assert.equal(off.hint(a), '')
+})
+
+test('a toolbox-only scope never projects signatures or counts savings for unseen definitions', async () => {
+  const ctx = makeContext(), agent = makeAgent('empty-view')
+  definitions = liveDefinitions().concat({ name: 'private_weather', description: 'Forecast', parameters: {} })
+  ctx.tools.definitions = scope => scope === agent ? definitions.filter(t => t.name === 'toolbox') : definitions
+  apply(ctx, { eager: false, skills: false })
+  const toolbox = registered.at(-1)
+  step(agent)
+  globalThis.__projectCalls = 0
+  const listing = await toolbox.execute({ action: 'list' }, makeExec(agent))
+  assert.match(listing.text, /Tools \(0, about 0 tokens/)
+  assert.doesNotMatch(listing.text, /private_weather|Forecast/)
+  assert.equal(globalThis.__projectCalls, 0)
 })
 
 test('unrelated turns project no deferred schemas, and hints only project matching tools', async () => {

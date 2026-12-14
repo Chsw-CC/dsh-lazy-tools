@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.0
+
+- Report real output compression. The toolbox matches the exact spans a rendered command result contains, so a condensed result shows its measured saving instead of zero.
+- Identify tools a session never sends to the model, from native declarations and the `run_code` SDK bindings, and keep them out of single and bulk deferral, candidate hints and token estimates. A namesake private tool cannot stand in for a global one.
+- Add a hide/show toggle beside the search box for tools that were not sent to the model. The toggle only filters this panel view: it survives searching, refresh and tab switches, and leaves saved access rules untouched.
+- Keep a tool usable in the panel when the scope still calls it directly but its toolbox is disabled, and skip the toolbox guide when a scope has nothing to defer.
+- Read the DSH 0.2 per-step admission set when classifying conditional tools.
+
 ## 1.8.0
 
 - Configure tool access for each Agent preset. The panel fetches active presets

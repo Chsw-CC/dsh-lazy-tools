@@ -112,6 +112,99 @@ test('the shared browser panel renders descriptions and sends exact operations',
   assert.equal(plugin.mode, 'eager')
 })
 
+test('tools absent from model input have a visible status, no recommendations and no access controls enabled', async () => {
+  const missing = { name: 'weather_inactive', mode: 'unavailable', protected: true, tokens: 0, category: 'research' }
+  const { document, click, flush } = await boot([missing])
+  const panel = () => document.querySelector('[data-plugin="host-tools"]')
+  assert.match(panel().textContent, /未发送给模型/)
+  assert.ok(panel().querySelector('[data-mode="lazy"]').disabled)
+  assert.ok(panel().querySelector('[data-mode="eager"]').disabled)
+  click('[data-action="expand"][data-id="plugin:host-tools"]')
+  await flush()
+  const card = panel().querySelector('[data-tool="weather_inactive"]')
+  assert.match(card.textContent, /未发送给模型/)
+  assert.match(card.textContent, /不生成.*提示/)
+  assert.doesNotMatch(card.textContent, /已收纳|建议收纳|提示词占比/)
+  assert.ok(card.querySelector('[data-mode="lazy"]').disabled)
+  assert.ok(card.querySelector('[data-mode="eager"]').disabled)
+})
+
+test('hiding all tools keeps the restore button and follows permission recovery', async () => {
+  const { document, click, fixture, flush, calls } = await boot()
+  const tool = { name: 'permission_check', mode: 'unavailable', protected: true, tokens: 0 }
+  fixture.groups = [{ key: 'permission', mode: 'unavailable', count: 1, tools: [tool] }]
+  const ctrl = name => document.querySelector('[data-control="' + name + '"]')
+  const toggle = '[data-action="toggle-unavailable"]'
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="groups"]')
+  assert.ok(ctrl('all').disabled)
+  click(toggle)
+  assert.match(ctrl('cards').textContent, /没有匹配的结果/)
+  assert.ok(!ctrl('unavailable').disabled)
+  click(toggle)
+  assert.match(ctrl('cards').textContent, /permission_check/)
+  click(toggle)
+  Object.assign(tool, { mode: 'eager', protected: false })
+  fixture.groups[0].mode = 'eager'
+  click('[data-action="refresh"]')
+  await flush()
+  assert.match(ctrl('cards').textContent, /permission_check/)
+  assert.ok(!ctrl('all').disabled)
+  assert.ok(ctrl('unavailable').disabled)
+  assert.ok(calls.every(call => call.payload === undefined))
+})
+
+test('visibility filter hides only unsent tools across tabs, search and refresh without writing settings', async () => {
+  const missing = name => ({ name, mode: 'unavailable', protected: true, tokens: 0, category: 'research' })
+  const inactive = missing('weather_inactive'), absent = missing('host_missing')
+  const { document, window, click, fixture, plugin, flush, calls } = await boot([absent])
+  const toggle = '[data-action="toggle-unavailable"]'
+  const ctrl = name => document.querySelector('[data-control="' + name + '"]')
+  const cards = () => ctrl('cards').textContent
+  assert.ok(ctrl('unavailable').disabled)
+  plugin.tools[0].category = 'research'
+  plugin.tools.push(inactive)
+  plugin.toolCount++
+  fixture.groups[0].tools.push(inactive)
+  fixture.groups[0].count++
+  fixture.groups.push({ key: 'host', count: 1, mode: 'unavailable', tools: [absent] })
+  fixture.categories = [{ key: 'research', tokens: 6 }]
+  fixture.usage = [{ id: 'test', lastAt: 1000, calls: [['weather_inactive', 3], ['weather', 1]] }]
+  const refresh = async () => { click('[data-action="refresh"]'); await flush() }
+  await refresh()
+  assert.match(ctrl('unavailable').textContent, /隐藏未发送工具.*2/)
+  click('[data-action="expand"][data-id="plugin:demo-plugin"]')
+  assert.match(cards(), /weather_inactive/)
+  click(toggle)
+  assert.match(ctrl('unavailable').textContent, /显示未发送工具.*2/)
+  assert.equal(ctrl('unavailable').getAttribute('aria-pressed'), 'true')
+  assert.doesNotMatch(cards(), /weather_inactive|未发送给模型/)
+  assert.equal(document.querySelector('[data-plugin="host-tools"]'), null)
+  assert.match(document.querySelector('[data-plugin="demo-plugin"]').textContent, /2 个工具/)
+  click('[data-action="groups"]')
+  assert.equal(document.querySelector('[data-group="host"]'), null)
+  assert.match(cards(), /render_ui/)
+  const search = ctrl('query')
+  search.value = 'weather'
+  search.dispatchEvent(new window.Event('input', { bubbles: true }))
+  click('[data-action="categories"]')
+  assert.doesNotMatch(cards(), /weather_inactive|host_missing/)
+  assert.match(cards(), /1 个工具/)
+  await refresh()
+  assert.doesNotMatch(cards(), /weather_inactive/)
+  click('[data-action="usage"]')
+  assert.doesNotMatch(ctrl('usage').textContent, /weather_inactive/)
+  assert.match(ctrl('usage').textContent, /weather/)
+  click(toggle)
+  assert.match(ctrl('usage').textContent, /weather_inactive.*未发送给模型/)
+  click('[data-action="plugins"]')
+  assert.match(cards(), /weather_inactive/)
+  assert.equal(search.value, 'weather')
+  assert.ok(calls.every(call => call.payload === undefined))
+  assert.equal(inactive.mode, 'unavailable')
+})
+
 test('the panel identifies host-gated actions and keeps them outside bulk deferral', async () => {
   const card = { name: 'propose_action', description: 'Offer a card', mode: 'eager', protected: true, nativeOnly: true }
   const { document, click, flush } = await boot([card])

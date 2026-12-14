@@ -14,6 +14,15 @@ process.env.DSH_HOME = join(tmpdir(), 'lazy-tools-discovery-' + randomUUID())
 const root = new Context()
 const signal = new AbortController().signal
 let completed = false
+const agents = [], routes = new Map()
+
+async function panelTool(name) {
+  let result
+  await routes.get('/lazy-tools/api')({ method: 'GET', url: '/lazy-tools/api' }, {
+    writeHead: code => assert.equal(code, 200), end: text => { result = JSON.parse(text) },
+  })
+  return result.groups.flatMap(group => group.tools).find(tool => tool.name === name)
+}
 
 async function verify(ctx) {
   describeTools(ctx)
@@ -65,8 +74,12 @@ async function verify(ctx) {
     const { failed, text } = await invoke(agent, 'toolbox', args)
     return { failed, text }
   }
+  if (!modern) assert.equal((await panelTool('gate_check')).mode, 'unavailable')
   const first = agentFor('first'), second = agentFor('second')
+  agents.push(first)
   const request = await step(first, '请帮我查北京天气')
+  assert.equal((await panelTool('pre_denied')).mode, 'unavailable')
+  if (!modern) assert.equal((await panelTool('gate_check')).mode, 'unavailable')
   assert.deepEqual(request.tools, ['toolbox'])
   assert.match(request.hint, /weather\(city:str\)/)
   assert.doesNotMatch(request.hint, /北京|pre_denied|gate_check/)
@@ -104,7 +117,11 @@ async function verify(ctx) {
     assert.match((await call(first, { action: 'list' })).text, /gate_check/)
   } else {
     assert.deepEqual(updated.tools, ['gate_check', 'toolbox'])
+    assert.equal((await panelTool('gate_check')).mode, 'eager')
     assert.ok((await call(first, args('gate_check'))).failed, 'an active direct tool must be used directly')
+    active = false
+    await step(first, 'gate_check', 3)
+    assert.equal((await panelTool('gate_check')).mode, 'unavailable')
   }
   assert.ok((await call(first, args('toolbox'))).failed, 'a direct tool must be used directly')
   const undo = first.ctx.tools.restrict({ deny: ['weather'] })
@@ -122,6 +139,12 @@ async function verify(ctx) {
   await drop()
   await dropGate()
   assert.ok((await call(first, args('weather'))).failed)
+  const restore = first.ctx.tools.restrict({ allow: ['toolbox'] })
+  const empty = await step(first, 'pre_denied guarded_tool', 6)
+  assert.equal(empty.hint, '')
+  assert.doesNotMatch(empty.prefix, /For other capabilities use toolbox/)
+  assert.doesNotMatch((await call(first, { action: 'list' })).text, /pre_denied|guarded_tool/)
+  await restore()
   assert.equal(seen.length, 2, 'only two explicitly authorized calls reach the body')
   completed = true
   console.log('Verified contextual discovery, stable schemas, policy changes, guards, validation and exact dispatch.')
@@ -130,6 +153,9 @@ async function verify(ctx) {
 try {
   // The assembly path only needs the projection registry's registration handle.
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
+  root.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
+  root.provide('connection', { requestRejection() {} })
+  root.provide('agents', { list: () => agents })
   await root.plugin(SystemPrompt).await()
   await mountTools(root)
   await root.plugin(lazy, { eager: false, autoEager: false, skills: false }).await()
