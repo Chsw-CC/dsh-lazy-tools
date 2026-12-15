@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.0
+
+- Configure which tools stay directly available in each local workspace. The most specific directory rule wins. Use `noDefer` to keep selected tools available across projects and presets. Existing configurations keep their current behavior.
+- Reuse token estimates for identical tool definitions across agents. Each agent retains its own visibility checks, and registry changes invalidate the cached estimates.
+- Add two repository checks for maintainers. `bun run check:official` inventories static tool names in a DSH desktop archive and compares them with a baseline. `bun run bench:agents` measures registry refresh and catalog generation with 1, 10 and 16 agents.
+
 ## 1.9.1
 
 - Condense output from chained commands. A `cd`/`export` prefix joined with `&&`, or a pipe into `head`, `tail` or `cat`, now classifies to the same filter as the command it wraps, so `cd repo && git log` and `git log | head -40` report their saving instead of being skipped.

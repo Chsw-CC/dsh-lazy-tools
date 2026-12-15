@@ -228,7 +228,14 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal((await request('GET')).body.compression.enabled, true)
     assert.equal((await request('POST', { compression: { ...disabled, minChars: 0 } })).status, 400)
     assert.equal((await request('POST', { compression: { ...disabled, include: ['*'] } })).status, 400)
+    const { writeSelection } = await import('../lib/panel.js')
+    const local = { projects: { '/research': { eager: ['weather'] } }, noDefer: ['weather_now'] }
+    writeSelection([], {}, {}, {}, undefined, {}, {}, local)
     const changed = await request('POST', { compression: disabled })
+    const pinned = changed.body.groups.flatMap(group => group.tools).find(t => t.name === 'weather_now')
+    assert.equal(pinned.mode, 'eager')
+    assert.equal(pinned.protected, true)
+    assert.equal((await request('POST', { tool: 'weather_now', mode: 'lazy' })).status, 400)
     assert.equal(changed.body.compression.enabled, false)
     assert.deepEqual(changed.body.usage, usage)
     assert.equal(changed.body.compression.minChars, 4096)
@@ -238,6 +245,9 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal((await request('DELETE')).body.compression.enabled, false)
     const { readSelection } = await import('../lib/panel.js')
     assert.deepEqual(readSelection().compression, disabled)
+    assert.deepEqual(readSelection().projects, local.projects)
+    assert.deepEqual(readSelection().noDefer, local.noDefer)
+    writeSelection([], {}, {}, {}, disabled)
     const reset = await request('POST', { compression: null })
     assert.equal(reset.body.compression.minChars, 1200)
     assert.equal(reset.body.compression.enabled, true)
@@ -1287,6 +1297,88 @@ test('skills:false disables the skill action and its guide line', async () => {
     () => toolbox.execute({ action: 'skill', skill: 'pdf' }, makeExec(undefined)),
     /disabled by "skills: false"/,
   )
+})
+
+test('project overrides follow committed roots, freeze choices and keep global pins', async () => {
+  const { writeSelection, readSelection } = await import('../lib/panel.js')
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = join(tmpdir(), 'lazy-projects-' + randomUUID())
+  try {
+    const overrides = { noDefer: ['pin_*'], projects: {
+      'C:/work': { eager: ['research_*'], defer: ['weather', 'pin_*', 'read'] },
+      'C:/work/sub': { eager: ['extra'], defer: ['research_*'] },
+      'relative': { eager: ['extra'] },
+    } }
+    writeSelection([], {}, {}, {}, undefined, {}, { analyst: { tools: { weather: 'eager' } } }, overrides)
+    assert.deepEqual(readSelection().projects, overrides.projects)
+    const ctx = makeContext()
+    const service = { get: s => s.actual, host: s => s.remote }
+    ctx.get = key => key === 'workingDirectory' ? service : undefined
+    definitions = liveDefinitions().concat(['research_a', 'weather', 'extra', 'pin_one'].map(name => ({ name })))
+    restricted.length = 0
+    apply(ctx, {})
+    const agent = makeAgent('first')
+    agent.session = { header: { cwd: 'C:/work/sub', agentPreset: 'analyst' }, actual: 'c:\\WORK\\a' }
+    const check = async (cwd, expected) => {
+      agent.session.actual = cwd
+      await handlers.get('agent/pre-step')({ agent }, async () => ({}))
+      const names = restricted.at(-1).allow
+      for (const name of ['read', 'pin_one', 'toolbox']) assert.ok(names.includes(name), name)
+      assert.deepEqual(names.filter(n => ['research_a', 'weather', 'extra'].includes(n)).sort(), expected, cwd)
+    }
+    await check(agent.session.actual, ['research_a'])
+    const first = restricted.length
+    writeSelection(['extra'])
+    await check('C:/work/other/../other/', ['research_a'])
+    assert.equal(restricted.length, first, 'same rule does not reinstall the mask')
+    await check('C:/work/sub/child', ['extra', 'weather'])
+    await check('C:/workshop', ['weather'])
+    await check('C:/work', ['research_a'])
+    agent.session.remote = { id: 'remote', cwd: 'C:/work' }
+    await check('C:/work', ['weather'])
+    const next = makeAgent('second')
+    next.session = { header: { cwd: 'C:/work' } }
+    handlers.get('agent/created')({ agent: next })
+    assert.ok(restricted.at(-1).allow.includes('extra'))
+    assert.ok(!restricted.at(-1).allow.includes('pin_one'))
+  } finally {
+    const { rmSync } = await import('node:fs')
+    rmSync(process.env.DSH_HOME, { recursive: true, force: true })
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    mount()
+  }
+})
+
+test('schema cost is shared across agents but revoked at tools/change', async () => {
+  const box = mount({ skills: false })
+  let serialized = 0
+  const tool = definitions.find(d => d.name === 'mcp_github__create_issue')
+  Object.defineProperty(tool.parameters, 'toJSON', { value: () => { serialized++; return {} } })
+  const agents = [makeAgent('a'), makeAgent('b')]
+  const list = async agent => { step(agent); return (await box.execute({ action: 'list' }, makeExec(agent))).text }
+  const before = await Promise.all(agents.map(list))
+  assert.equal(serialized, 1)
+  tool.description = 'expanded '.repeat(100)
+  handlers.get('tools/change')()
+  const after = await Promise.all(agents.map(list))
+  assert.equal(serialized, 2)
+  assert.notEqual(before[0].split('tokens')[0], after[0].split('tokens')[0])
+})
+
+test('project lookup uses absolute directory components and handles missing services', async () => {
+  const { workspacePolicy } = await import('../lib/workspaces.js')
+  assert.equal(workspacePolicy({}), undefined)
+  assert.equal(workspacePolicy({ projects: { relative: {}, 'C:relative': {}, '/bad': null } }), undefined)
+  const policy = workspacePolicy({ projects: { '/src': { eager: ['task', 2] }, '/src/db': {}, '//host/share': {} } })
+  const match = cwd => policy.match({}, { header: { cwd } })
+  assert.deepEqual(match('/src/other').eager, ['task'])
+  assert.equal(match('/src/db').root, '/src/db/')
+  assert.equal(match('/src-old'), undefined)
+  assert.equal(match('/SRC'), undefined)
+  assert.equal(match('//HOST/share/a'), match('//host/share'))
+  assert.ok(match('//host/share'))
+  assert.equal(policy.match({ get() { throw Error('unavailable') } }, { header: { cwd: '/src' } }), undefined)
 })
 
 test('list projects signatures once per registry generation', async () => {

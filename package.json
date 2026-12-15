@@ -1,6 +1,6 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "description": "保留核心工具，用 toolbox 按需加载其余工具，并在本地精简冗长的命令输出，支持回看原文。",
   "license": "MIT",
   "type": "module",
@@ -39,7 +39,9 @@
     "test:compression": "node scripts/check-compression.mjs",
     "check": "node --check lib/index.js && bun test tests/",
     "measure": "node scripts/measure-first-call.mjs",
-    "bench": "node scripts/bench-catalog.mjs"
+    "bench": "node scripts/bench-catalog.mjs",
+    "bench:agents": "node scripts/bench-agents.mjs",
+    "check:official": "bun scripts/official-tool-names.mjs"
   },
   "dsh": {
     "bundle": {

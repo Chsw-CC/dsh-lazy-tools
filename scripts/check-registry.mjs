@@ -19,7 +19,7 @@ const testHome = join(tmpdir(), 'lazy-registry-' + randomUUID())
 process.env.DSH_HOME = testHome
 writeSelection([], {}, {}, {}, undefined, {}, {
   analyst: { categories: { research: 'eager' } },
-})
+}, { projects: { '/labs': { eager: ['weather'] } } })
 const signal = new AbortController().signal
 let sequence = 0
 function fixture(name, extra = {}) {
@@ -61,7 +61,7 @@ async function verify(mode) {
     return { tools: body.groups.flatMap(group => group.tools), stats: body.compression.rows }
   }
   root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
-  root.provide('workingDirectory', { ensure: async () => process.cwd() })
+  root.provide('workingDirectory', { get: session => session.cwd, ensure: async () => process.cwd() })
   await root.plugin(SystemPrompt).await()
   await root.plugin(ToolsService).await()
   let finished = false
@@ -146,6 +146,14 @@ async function verify(mode) {
       const grouped = await step()
       assert.ok(grouped.names.includes('weather'), 'research category is eager in analyst preset')
       agent.session.header.agentPreset = 'writer'
+      agent.session.cwd = '/labs/project'
+      assert.ok((await step()).names.includes('weather'), 'project rule activates a direct tool')
+      const revoke = agent.ctx.tools.restrict({ deny: ['weather'] })
+      const privateStep = await step()
+      assert.ok(!privateStep.names.includes('weather'))
+      assert.doesNotMatch((await invoke(privateStep, { action: 'list' })).text, /weather/)
+      await revoke()
+      agent.session.cwd = '/labs-other'
       const initial = await step()
       if (ptc) assert.deepEqual(initial.prompt.tools.map(t => t.name), ['run_code'])
       assert.ok(!initial.names.includes('weather'), 'hidden tools must be absent from direct schemas and the SDK')
