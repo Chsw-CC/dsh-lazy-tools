@@ -1,4 +1,22 @@
+<div align="center">
+
+<img src="assets/banner.svg" alt="dsh-lazy-tools — 核心工具常驻 · 长尾工具按需发现 · 输出压缩可回看" width="100%">
+
 # dsh-lazy-tools
+
+**让核心工具常驻，把长尾工具收进一个工具箱，把上下文留给真正重要的事。**
+
+[![Release](https://img.shields.io/github/v/release/Chsw-CC/dsh-lazy-tools?style=flat-square&color=23695e)](https://github.com/Chsw-CC/dsh-lazy-tools/releases)
+[![npm](https://img.shields.io/npm/v/@chsw/dsh-lazy-tools?style=flat-square&color=23695e)](https://www.npmjs.com/package/@chsw/dsh-lazy-tools)
+[![Tests](https://img.shields.io/github/actions/workflow/status/Chsw-CC/dsh-lazy-tools/tests.yml?branch=main&style=flat-square&label=tests)](https://github.com/Chsw-CC/dsh-lazy-tools/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/Chsw-CC/dsh-lazy-tools?style=flat-square&color=23695e)](LICENSE)
+![DSH](https://img.shields.io/badge/DSH-0.2%20%7C%200.3-23695e?style=flat-square)
+
+[安装](#安装) · [插件面板](#工具放行面板) · [配置](#配置) · [更新日志](CHANGELOG.md) · [QQ 交流群](#qq-交流群)
+
+<a href="https://github.com/Chsw-CC/dsh-lazy-tools"><img src="https://img.shields.io/badge/⭐_去_GitHub_点个_Star-支持这个插件-23695e?style=for-the-badge&logo=github" alt="Star on GitHub" height="38"></a>
+
+</div>
 
 用**一个** `toolbox` 入口按需加载工具，并在本地精简过长的命令输出。
 
@@ -15,11 +33,56 @@
 - **原生模式**下，模型直接调用常驻工具和 `toolbox`。
 - **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
 
+## 支持与交流
+
+如果 dsh-lazy-tools 帮到了你，欢迎去 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点一个 **Star** ⭐，让更多人发现它；也欢迎在 [Issues](https://github.com/Chsw-CC/dsh-lazy-tools/issues) 反馈问题或想法。
+
+<div align="center">
+
+[![Star 支持](https://img.shields.io/badge/⭐_Star_支持-去_GitHub_点个_Star-23695e?style=for-the-badge&logo=github)](https://github.com/Chsw-CC/dsh-lazy-tools)
+
+</div>
+
+### QQ 交流群
+
+<div align="center">
+
+**QQ 群号：1109770369**
+
+<img src="assets/qq-group.webp" alt="dsh-lazy-tools QQ 交流群二维码，群号 1109770369" width="240">
+
+扫码或搜索群号 **1109770369** 加入交流群，遇到问题、想提建议都欢迎来聊。
+
+</div>
+
+<details>
+<summary><b>目录</b></summary>
+
+- [工具放行面板](#工具放行面板)
+- [输出压缩与回看](#输出压缩与回看)
+- [为什么不是全藏起来](#为什么不是全藏起来)
+- [省多少](#省多少)
+- [安装](#安装)
+- [配置](#配置)
+- [动作](#动作)
+- [行为边界](#行为边界)
+- [和同类插件的差别](#和同类插件的差别)
+- [已知限制](#已知限制)
+- [开发](#开发)
+
+</details>
+
 ## 工具放行面板
 
 左侧导航栏的「工具放行」就是面板（`sidebar.panellist` 占位，`main` 渲染页面）。
 同样的内容也在 `http://127.0.0.1:<端口>/lazy-tools`，两个入口读写同一份选择。
 保存、更改归属和重置都需要通过宿主的连接校验。若宿主未提供校验服务，面板仅显示基础清单。
+
+<div align="center">
+
+![dsh-lazy-tools 插件面板](assets/panel.webp)
+
+</div>
 
 「按插件管理」优先展示插件自带的中文简介。长介绍可展开查看，外文简介和工具说明可点击
 「中文机翻」，使用 DSH 的默认模型翻译，译文可以切回原文。翻译仅在点击后发起。
@@ -43,6 +106,16 @@
 面板保存的放行选择从新会话生效。当前会话仍会跟随宿主注册、权限和条件开关的变化。工具在某一步被替换后，旧步骤不能借同名工具调用新定义。
 
 “重置”恢复全局部署配置。“全部收纳”只影响当前编辑范围内的可选工具，受保护的工具继续由 DSH 管理。
+
+### 关于页
+
+顶部标签栏的「关于」页集中展示插件简介、功能亮点和常用链接：可直接跳转 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点 Star，也有 [Issues](https://github.com/Chsw-CC/dsh-lazy-tools/issues)、[更新日志](CHANGELOG.md) 和插件市场入口。页面同时展示 QQ 交流群二维码与群号 **1109770369**，支持一键复制群号。
+
+<div align="center">
+
+![dsh-lazy-tools 关于页](assets/about-page.webp)
+
+</div>
 
 ### 按工作区放行或收纳工具
 
@@ -213,7 +286,7 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 （8 个参数，含 7 个可选）被截成 `ego_click(selector?:str, x?:num, …)`，仍然够直接调用。
 预算放宽到 2400 才升到 tier 1（摘要 + 签名），说明签名档确实在吃满中等预算，而不是摆设。
 
-## 装
+## 安装
 
 ```bash
 dsh plugin --profile desktop add github:Chsw-CC/dsh-lazy-tools
@@ -349,5 +422,9 @@ node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，
 注册表测试使用官方工具服务、提示词服务和两种注册表。它通过测试运行时调用实际 SDK 绑定，用测试工具模拟主机路由和动态加载，不连接远程主机或启动桌面客户端。
 
 `lib/registry.js` 读取不同宿主的工具视图并核对步骤权限。`lib/tool-policy.js` 定义默认工具、自动放行规则和受保护的调用路径。`lib/catalog.js` 负责目录格式和预算。运行上面的基准脚本可以分别测量目录渲染耗时与示例提示开销。
+
+## 支持这个项目
+
+如果它帮你省下了 token，欢迎在 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点个 **Star** ⭐；也欢迎加入 QQ 群 **1109770369** 一起交流。
 
 MIT

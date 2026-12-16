@@ -199,6 +199,18 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     apply(ctx, { eager: ['read', 'bash', 'mcp_github__create_issue'] })
     const handler = routes.get('/lazy-tools/api')
     assert.equal(typeof handler, 'function')
+    const qr = routes.get('/lazy-tools/assets/qq-group.webp')
+    assert.equal(typeof qr, 'function')
+    let qrStatus, qrHeaders, qrBody
+    await qr({ method: 'GET', url: '/lazy-tools/assets/qq-group.webp', headers: {} }, {
+      writeHead(code, headers) { qrStatus = code; qrHeaders = headers },
+      end(value) { qrBody = value },
+    })
+    assert.equal(qrStatus, 200)
+    assert.equal(qrHeaders['content-type'], 'image/webp')
+    assert.ok(Buffer.isBuffer(qrBody) && qrBody.length > 5000)
+    assert.equal(qrBody.subarray(0, 4).toString(), 'RIFF')
+    assert.equal(qrBody.subarray(8, 12).toString(), 'WEBP')
     async function request(method, body, endpoint = handler, authorized = true, url = '/lazy-tools/api') {
       let status, text
       const headers = { 'content-type': 'application/json', authorization: authorized ? 'test' : undefined }

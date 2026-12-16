@@ -646,6 +646,36 @@ test('only saved schemes are editable, recheck live choices and scope deletion t
   assert.match(ctrl('message').textContent, /权限已失效/)
 })
 
+test('the About page introduces the plugin, links the repository and shares the QQ group', async () => {
+  const { document, window, click, flush } = await boot()
+  const about = () => document.querySelector('[data-control="about"]')
+  assert.equal(about().hidden, true)
+  assert.equal(document.querySelector('[data-control="tab-about"]').getAttribute('aria-pressed'), 'false')
+  click('[data-action="about"]')
+  assert.equal(about().hidden, false)
+  assert.equal(document.querySelector('[data-control="tab-about"]').getAttribute('aria-pressed'), 'true')
+  assert.equal(document.querySelector('[data-control="cards"]').hidden, true)
+  assert.equal(document.querySelector('[data-control="message"]').hidden, true)
+  const star = about().querySelector('a.lazy-about-star')
+  assert.equal(star.getAttribute('href'), 'https://github.com/Chsw-CC/dsh-lazy-tools')
+  assert.equal(star.getAttribute('rel'), 'noopener noreferrer')
+  assert.match(star.textContent, /Star/)
+  const qr = about().querySelector('img.lazy-qq-image')
+  assert.equal(qr.getAttribute('src'), '/lazy-tools/assets/qq-group.webp')
+  assert.match(qr.getAttribute('alt'), /QQ/)
+  assert.match(about().textContent, /1109770369/)
+  assert.ok(code.includes("PLUGIN_VERSION = '" + pkg.version + "'"), 'menu version must match package.json')
+  assert.match(about().textContent, new RegExp(pkg.version.replaceAll('.', '\\.')))
+  document.execCommand = () => true
+  click('[data-action="copy-qq"]')
+  await flush()
+  assert.match(document.querySelector('[data-control="qq-feedback"]').textContent, /已复制群号/)
+  assert.match(document.querySelector('[data-action="copy-qq"]').textContent, /已复制群号/)
+  click('[data-action="plugins"]')
+  assert.equal(about().hidden, true)
+  assert.equal(document.querySelector('[data-control="cards"]').hidden, false)
+})
+
 test('the panel occupies the workspace rail and its main page', () => {
   const React = { createElement: () => null, useEffect: () => {}, useRef: value => ({ current: value }) }
   const module = spec.factory(() => React)

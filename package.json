@@ -1,6 +1,6 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "保留核心工具，用 toolbox 按需加载其余工具，并在本地精简冗长的命令输出，支持回看原文。",
   "license": "MIT",
   "type": "module",
@@ -26,6 +26,7 @@
   },
   "files": [
     "lib",
+    "assets",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",

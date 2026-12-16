@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.0
+
+- Add an About tab to the panel. It introduces the plugin, links to the GitHub repository with a Star call-to-action, lists Issues, Changelog and the plugin market page, and shows the QQ group QR code with group number `1109770369` and a copy button.
+- Serve the QQ group QR image from the host at `/lazy-tools/assets/qq-group.webp` and include the `assets/` directory in the published package.
+- Polish the panel visuals: a brand header with version badge, refined tabs, buttons, search focus and hover states, a responsive feature grid, and reduced-motion support. Refresh the README homepage with a banner, badges, panel screenshots and a support section.
+
 ## 1.10.0
 
 - Configure which tools stay directly available in each local workspace. The most specific directory rule wins. Use `noDefer` to keep selected tools available across projects and presets. Existing configurations keep their current behavior.
