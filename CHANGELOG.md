@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.1
+
+- Refresh the About page content to cover workspace rules, runtime classification, native skills and action cards, and DSH 0.2 / 0.3 native and PTC support. Add capability badges and expand the feature grid to eight cards, with matching English copy.
+- Update the README feature notes and plugin market description to match the current release, and remove the obsolete Plugins-page inclusion panel instructions.
+
 ## 1.11.0
 
 - Add an About tab to the panel. It introduces the plugin, links to the GitHub repository with a Star call-to-action, lists Issues, Changelog and the plugin market page, and shows the QQ group QR code with group number `1109770369` and a copy button.

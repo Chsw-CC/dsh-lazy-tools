@@ -33,6 +33,18 @@
 - **原生模式**下，模型直接调用常驻工具和 `toolbox`。
 - **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
 
+## 功能一览
+
+- **核心工具常驻，长尾工具按需发现**：常用工具直接调用，低频工具与静态 MCP 工具收进统一的 `toolbox`，不改变会话习惯。
+- **精细放行面板**：按插件、功能分类、工具分组或 Agent 预设调整放行范围，支持搜索、中文简介机翻、提示词占比估算、风险提醒与收纳建议。
+- **调用统计与推荐**：按轮次与会话统计真实调用，识别从未下发给模型的工具，并给出放行或收纳建议。
+- **本地输出压缩与回看**：精简测试、构建、Git、搜索等命令输出，支持 `&&` 链式与管道到 `head`、`tail`、`cat` 的命令，并可凭回看编号取回原文。
+- **工作区规则**：用 `projects` 和 `noDefer` 为不同项目目录设置独立规则，进入对应目录自动生效。
+- **运行时识别**：运行时自动放行 UI、图片和上下文压缩工具，后装的同类插件无需等待本插件更新也能生效。
+- **技能与操作卡片兼容**：保留原生 `skill` 与 `propose_action` 路径，以及 MCP 加载器、条件工具和宿主路由工具。
+- **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
+- **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
+
 ## 支持与交流
 
 如果 dsh-lazy-tools 帮到了你，欢迎去 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点一个 **Star** ⭐，让更多人发现它；也欢迎在 [Issues](https://github.com/Chsw-CC/dsh-lazy-tools/issues) 反馈问题或想法。
@@ -58,6 +70,7 @@
 <details>
 <summary><b>目录</b></summary>
 
+- [功能一览](#功能一览)
 - [工具放行面板](#工具放行面板)
 - [输出压缩与回看](#输出压缩与回看)
 - [为什么不是全藏起来](#为什么不是全藏起来)
@@ -109,7 +122,7 @@
 
 ### 关于页
 
-顶部标签栏的「关于」页集中展示插件简介、功能亮点和常用链接：可直接跳转 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点 Star，也有 [Issues](https://github.com/Chsw-CC/dsh-lazy-tools/issues)、[更新日志](CHANGELOG.md) 和插件市场入口。页面同时展示 QQ 交流群二维码与群号 **1109770369**，支持一键复制群号。
+顶部标签栏的「关于」页集中展示插件简介、能力标签、八项功能亮点和常用链接：可直接跳转 [GitHub 仓库主页](https://github.com/Chsw-CC/dsh-lazy-tools) 点 Star，也有 [Issues](https://github.com/Chsw-CC/dsh-lazy-tools/issues)、[更新日志](CHANGELOG.md) 和插件市场入口。页面同时展示 QQ 交流群二维码与群号 **1109770369**，支持一键复制群号。
 
 <div align="center">
 
@@ -326,7 +339,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - run_code                  # 没有这个工具的部署会自动跳过
     # eager: []                  # 清空显式列表，保留宿主管理的路径
     autoEager: true               # 自动放行官方入口、界面、图像和上下文压缩工具
-    includePlugins: []            # 设置页“插件收录”保存的 Loader entry id；新会话生效
+    includePlugins: []            # 可选：按 Loader entry id 或模块名词根放行该插件的工具；新会话生效
     catalogDescriptionChars: 96  # 目录每行摘要长度
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
@@ -339,11 +352,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
 
-### 插件页「插件收录」
+### 按插件放行
 
-插件页（Plugins）的「插件收录」面板会列出当前 profile 里运行的插件，勾选后把 entry id 写进 `includePlugins`。面板通过 `plugins.bundle.config` 注册，只在插件页存在时加载；配置命名空间是 Loader entry id，所以同时探测包名 `@chsw/dsh-lazy-tools` 与补丁 id `dsh-lazy-tools`。
-
-新会话建立视图时，插件按模块名的词根匹配工具名：`dsh-image-gen` 匹配 `generate_image`、`edit_image`，`dsh-session-dm` 匹配 `session_dm_send`，`dsh-univer-office` 匹配 `univer_api`。这是命名约定，不是注册表的 owner 元数据；名字不含词根的工具仍留在工具箱，也可以手动加进 `eager`。选择保存到当前 profile，已有会话的可见面不会改写，重启或新建会话后生效。
+`includePlugins` 可手动填入 Loader entry id 或模块名。新会话建立视图时，插件按模块名的词根匹配工具名：`dsh-image-gen` 匹配 `generate_image`、`edit_image`，`dsh-session-dm` 匹配 `session_dm_send`，`dsh-univer-office` 匹配 `univer_api`。这是命名约定，不是注册表的 owner 元数据；名字不含词根的工具仍留在工具箱，也可以手动加进 `eager`。已有会话的可见面不会改写，新建会话后生效。
 
 **UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
