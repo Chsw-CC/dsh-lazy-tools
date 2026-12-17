@@ -11,7 +11,7 @@
 import nodeFs from "node:fs";
 import nodeOs from "node:os";
 import nodePath from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildStampPath, compareBuildId, compareBuildStamp, readBuildStamp, repoBuildId, repoVersion, writeBuildStamp } from "../src/rooms/build-stamp.mjs";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
@@ -93,6 +93,29 @@ tests["S-6 repoBuildId：12 位十六进制且稳定；改一个源文件内容�
     const after = repoBuildId(root);
     t.eq(/^[0-9a-f]{12}$/.test(before), true, "临时树也要给出 12 位哈希");
     t.eq(before === after, false, "源文件内容变了，构建标识必须变");
+  } finally {
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+tests["内置版发布布局：没有 compact 清单或 UI，使用根包版本并追踪引擎源码"] = async (t) => {
+  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "kifu-bundle-stamp-"));
+  try {
+    const src = nodePath.join(root, "compact", "src");
+    const file = nodePath.join(src, "rooms", "build-stamp.mjs");
+    nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
+    nodeFs.copyFileSync(nodePath.join(REPO, "src", "rooms", "build-stamp.mjs"), file);
+    nodeFs.writeFileSync(nodePath.join(root, "package.json"), JSON.stringify({ version: "2.3.4" }));
+    nodeFs.writeFileSync(nodePath.join(src, "engine.mjs"), "export default class Engine {}");
+    const packed = await import(pathToFileURL(file).href);
+    const dir = nodePath.join(root, "chess-context");
+    t.ok(packed.writeBuildStamp({ dir, bundled: true }).ok);
+    const stamp = packed.readBuildStamp(dir);
+    t.eq(stamp.version, "2.3.4");
+    t.ok(/^[0-9a-f]{12}$/.test(stamp.buildId));
+    nodeFs.appendFileSync(nodePath.join(src, "engine.mjs"), "\n// changed");
+    t.ok(packed.writeBuildStamp({ dir, bundled: true }).ok);
+    t.ok(packed.readBuildStamp(dir).buildId !== stamp.buildId);
   } finally {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }

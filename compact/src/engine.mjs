@@ -62,27 +62,34 @@ import { annotateManualCompactError } from "./rooms/manual-compact.mjs";
 
 const BASE_KEYS = new Set(BASE_KEY_LIST);
 
-/** 归档补折专用独立 preset：不继承父代理工具，仅挂离线工具守卫。 */
-const OFFLINE_SUMMARY_PRESET_ID = "gokifu-offline-summary";
-const OFFLINE_GUARD_PLUGIN = "dsh-gokifu-compact/offline-guard";
-const offlinePresetRegistry = new WeakMap();
+// 两个入口可能共用宿主 agentPresets。注册身份和缓存都按来源隔离。
+const standalonePreset = {
+  id: "gokifu-offline-summary",
+  guard: "dsh-gokifu-compact/offline-guard",
+  registry: new WeakMap(),
+};
+const bundledPreset = {
+  id: "lazy-tools-kifu-offline-summary",
+  guard: "@chsw/dsh-lazy-tools/kifu-offline-guard",
+  registry: new WeakMap(),
+};
 
 /**
  * Duplicate 错误可能来自别的插件/用户注册了同名 preset；若直接当作成功，子代理会继承对方的
  * 工具集（可能包括任意代码执行/写文件）。只有在宿主公开查询接口确认「已生效的该 preset
  * 所有保留修订都只挂载 offline-guard 一个模块」时才接受重复注册，否则按注册失败拒绝派发。
  */
-async function verifyExistingOfflinePreset(presets) {
-  if (typeof presets?.inspectCompositions !== "function") return false;
+async function verifyExistingOfflinePreset(presets, { id, guard }) {
   try {
+    if (typeof presets?.inspectCompositions !== "function") return false;
     const inspections = await presets.inspectCompositions();
     if (!Array.isArray(inspections)) return false;
-    const matches = inspections.filter((item) => item && item.id === OFFLINE_SUMMARY_PRESET_ID);
+    const matches = inspections.filter((item) => item && item.id === id);
     if (matches.length === 0) return false;
     return matches.every((item) => {
       const modules = Array.isArray(item.modules) ? item.modules : null;
       if (modules === null || modules.length !== 1) return false;
-      if (modules[0]?.moduleName !== OFFLINE_GUARD_PLUGIN) return false;
+      if (modules[0]?.moduleName !== guard) return false;
       if (Array.isArray(item.leakedServices) && item.leakedServices.length > 0) return false;
       return true;
     });
@@ -93,9 +100,9 @@ async function verifyExistingOfflinePreset(presets) {
 
 /**
  * 确保宿主已注册补折专用 preset（按 agentPresets 服务缓存，避免重复注册）。
- * 宿主没有 agentPresets.register 时返回 null —— 调用方必须拒绝派发，不能退回继承父代理工具。
+ * 宿主没有 agentPresets.register 时返回空 id，调用方必须拒绝派发，不能退回继承父代理工具。
  */
-export async function ensureOfflineSummaryPreset(ctx) {
+export async function ensureOfflineSummaryPreset(ctx, { bundled = false } = {}) {
   let presets = null;
   try {
     presets = ctx?.agentPresets ?? null;
@@ -110,43 +117,33 @@ export async function ensureOfflineSummaryPreset(ctx) {
     }
   }
   if (!presets || typeof presets.register !== "function") return { id: null, stage: "register" };
-  let pending = offlinePresetRegistry.get(presets);
+  const preset = bundled === true ? bundledPreset : standalonePreset;
+  const { id, guard, registry } = preset;
+  let pending = registry.get(presets);
   if (pending === undefined) {
     pending = Promise.resolve()
       .then(() => presets.register({
-        id: OFFLINE_SUMMARY_PRESET_ID,
+        id,
         name: "GOkifu 归档补折",
         description: "只读摘要子代理：独立于父代理工具集，仅允许 structured_output",
         order: 90,
-        plugins: [{ id: "offline-tool-guard", name: OFFLINE_GUARD_PLUGIN }],
+        plugins: [{ id: "offline-tool-guard", name: guard }],
       }))
-      .then(async () => {
-        // 注册后必须立即确认该 preset 实际只加载 offline-guard；宿主缺少组合查询接口时
-        // 无法确认守卫与工具限制已生效，同样拒绝派发子代理（fail-closed）。
-        const verified = await verifyExistingOfflinePreset(presets);
-        if (!verified) {
-          // 校验失败的注册不能永久缓存：修复或补跑 install 后必须允许重新读取。
-          if (offlinePresetRegistry.get(presets) === pending) offlinePresetRegistry.delete(presets);
-          return { id: null, stage: "composition" };
-        }
-        return { id: OFFLINE_SUMMARY_PRESET_ID, stage: "ok" };
-      })
-      .catch(async (error) => {
-        if (/Duplicate agent preset/i.test(String(error?.message ?? error))) {
-          if (await verifyExistingOfflinePreset(presets)) return { id: OFFLINE_SUMMARY_PRESET_ID, stage: "ok" };
-          offlinePresetRegistry.delete(presets);
-          return { id: null, stage: "composition" };
-        }
-        offlinePresetRegistry.delete(presets);
-        return { id: null, stage: "register" };
+      .catch((error) => {
+        if (!/Duplicate agent preset/i.test(String(error?.message ?? error))) throw error;
       });
-    offlinePresetRegistry.set(presets, pending);
+    registry.set(presets, pending);
   }
   try {
-    return await pending;
+    await pending;
   } catch {
+    if (registry.get(presets) === pending) registry.delete(presets);
     return { id: null, stage: "register" };
   }
+  // 只缓存注册。重复注册和缓存命中也须逐次核对所有保留修订，避免切换后误用另一包的守卫。
+  if (await verifyExistingOfflinePreset(presets, preset)) return { id, stage: "ok" };
+  if (registry.get(presets) === pending) registry.delete(presets);
+  return { id: null, stage: "composition" };
 }
 
 /** ★ P2-2（task-192）：foldMarks 只留最近这么多条（可观测用，不是审计日志）。
@@ -534,6 +531,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
 
   static Config = Config;
 
+  #bundled = this.constructor.bundled === true;
+
   constructor(ctx, config = {}) {
     super(ctx, pickBase(config));
     this.chess = resolveChess(config);
@@ -570,38 +569,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const root = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
       // 只认 live 布局（<home>/chess-context）：测试/自定义 graphDir 下不写，
       // 否则会在仓库或测试目录里留下 build.json（本轮实测踩过 test/build.json）。
-      if (nodePath.basename(root) === "chess-context") writeBuildStamp({ dir: root });
+      if (nodePath.basename(root) === "chess-context") writeBuildStamp({ dir: root, bundled: this.#bundled });
     } catch {
       /* ignore */
     }
-    // ★ C216：preset 的 compaction group 是 isolate 的 —— 根 realm 的 UI host（src/ui.mjs）
-    //   用 ctx.get("compaction") 拿不到我们。挂到进程全局（Symbol.for，两边的键名一致），
-    //   面板的「补做收尾」才有引擎可调。同一个进程里 4 个 preset 各建一个实例，最后一个生效即可。
-    try {
-      const key = Symbol.for("dsh-gokifu.engine");
-      // ★ C216：**按 agent 的 ctx 反查真身**。同一个进程里每个 preset 的 compaction group 各有一个
-      //   引擎实例，而事件是按 carrier 作用域派发的 —— 拿错实例去 flush 同一张图就是两个写者。
-      //   面板只拿得到 agent，所以这里给它一个「按 ctx 找引擎」的入口，而不是裸实例。
-      const forCtx = (c) => {
-        try {
-          return ENGINE_BY_CTX.get(c) ?? null;
-        } catch {
-          return null;
-        }
-      };
-      globalThis[key] = {
-        latest: this,
-        forCtx,
-        closeoutNow: (agent, options) => (forCtx(agent?.ctx) ?? this).closeoutNow(agent, options),
-        // 按钮补折：点一下只派一个子代理；模型只随本次调用传递，不写回 chess 全局配置。
-        runBackfillWithModel: (options) => (forCtx(null) ?? this).runBackfillSubagentOnce(options),
-        // ★ C529：**面板与人别撞车**。自动补账和面板补账可能同时选中同一个会话，
-        //   那就是两次模型调用 + 两个写者。面板动手前先问一句。
-        isBackfillBusy: (id) => (forCtx(null) ?? this)?._backfillInFlight?.has?.(String(id)) === true,
-      };
-    } catch {
-      /* 没有 globalThis（极端沙箱）：补账入口退化，不影响主路径 */
-    }
+    if (!this.#bundled) this.#publishStandaloneBridge();
     /** ★ C529：正在补账的会话 id（自动 / 面板共用一把锁，防同一会话被打两次模型）。 */
     this._backfillInFlight = new Set();
     this.graphs = new Map();
@@ -710,6 +682,25 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.#bindKeeper();
     // ★ C524：自动补账入口；T68 后由 autoArchiveBackfill（默认关）决定是否真的布防。
     this.#startAutoBackfill();
+  }
+
+  // C216：独立面板跨 preset 查找引擎。内置入口只使用宿主的 ctx，不向面板暴露。
+  #publishStandaloneBridge() {
+    try {
+      const forCtx = (ctx) => {
+        const engine = ENGINE_BY_CTX.get(ctx);
+        return engine?.#bundled ? null : engine ?? null;
+      };
+      globalThis[Symbol.for("dsh-gokifu.engine")] = {
+        latest: this,
+        forCtx,
+        closeoutNow: (agent, options) => (forCtx(agent?.ctx) ?? this).closeoutNow(agent, options),
+        runBackfillWithModel: (options) => this.runBackfillSubagentOnce(options),
+        isBackfillBusy: (id) => this._backfillInFlight?.has?.(String(id)) === true,
+      };
+    } catch {
+      /* 没有 globalThis（极端沙箱）：补账入口退化，不影响主路径 */
+    }
   }
 
   /* ────────────────────────── P7：预算消费 ────────────────────────── */
@@ -3074,11 +3065,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //   这段代码根本不会被执行。那种情况只能靠**重启**，不要指望它自己回来。
         // ★ C372：**路由自愈**——面板路由被热重载弄丢后，没有任何东西会把它装回去。
         //   这里每次轮到与模型交互时顺手尝一下（幂等，已注册就直接返回）。
-        try {
-          const ui = await import("./ui.mjs");
-          ui.ensureUiRoute?.(this.ctx);
-        } catch {
-          /* 自愈失败不影响主流程 */
+        // 内置包没有独立面板，也不能触发其 home patch 自愈。
+        if (!this.#bundled) {
+          try {
+            const ui = await import("./ui.mjs");
+            ui.ensureUiRoute?.(this.ctx);
+          } catch {
+            /* 自愈失败不影响主流程 */
+          }
         }
         const result = decideInjection({
           session,
@@ -3914,7 +3908,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const signal = options.signal ?? new AbortController().signal;
       // 安全：必须把子代理固定到独立、无工具（仅 structured_output）的 preset。
       // 宿主 startActivation 默认继承父代理 preset；不能只靠 prompt 文字约束日志里的行动请求。
-      const offlinePresetState = await ensureOfflineSummaryPreset(this.ctx);
+      const offlinePresetState = await ensureOfflineSummaryPreset(this.ctx, { bundled: this.#bundled });
       if (offlinePresetState.id === null) {
         return {
           ok: false,

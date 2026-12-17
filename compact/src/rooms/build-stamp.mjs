@@ -16,10 +16,12 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** 本仓 package.json 的版本（构建期常量，供写戳与自检共用）。 */
-export function repoVersion() {
+const COMPACT_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+/** 入口所属包的版本。独立版使用 compact 自己的清单。 */
+export function repoVersion(root = COMPACT_ROOT) {
   try {
-    const file = fileURLToPath(new URL("../../package.json", import.meta.url));
+    const file = nodePath.join(root, "package.json");
     return JSON.parse(nodeFs.readFileSync(file, "utf8")).version ?? "unknown";
   } catch {
     return "unknown";
@@ -33,7 +35,7 @@ export function repoVersion() {
  * 只比版本号会把「运行实例是几小时前的代码」判成一致（实测：C44–C52 全部落盘，
  * doctor 仍显示「运行实例 v1.17.1 与磁盘一致」）。构建标识一比就能看出落后。
  */
-export function repoBuildId(root = fileURLToPath(new URL("../..", import.meta.url))) {
+export function repoBuildId(root = COMPACT_ROOT, { bundled = false } = {}) {
   try {
     const files = [nodePath.join(root, "package.json")];
     const walk = (dir) => {
@@ -44,7 +46,14 @@ export function repoBuildId(root = fileURLToPath(new URL("../..", import.meta.ur
         else if (entry.name.endsWith(".mjs")) files.push(full);
       }
     };
-    walk(nodePath.join(root, "src"));
+    if (bundled) {
+      // 根包只分发引擎与 rooms，开发树中的独立 UI 不参与内置版标识。
+      const src = nodePath.join(root, "compact", "src");
+      files.push(nodePath.join(src, "engine.mjs"));
+      walk(nodePath.join(src, "rooms"));
+    } else {
+      walk(nodePath.join(root, "src"));
+    }
     const hash = nodeCrypto.createHash("sha256");
     for (const file of files.sort()) {
       hash.update(nodePath.relative(root, file));
@@ -77,12 +86,15 @@ export function buildStampPath(dir) {
  * 启动时写戳（每次启动都重写：startedAt/pid 是「这一次进程」的事实）。
  * @returns {{ok:boolean, path?:string, error?:string}}
  */
-export function writeBuildStamp({ dir, version = repoVersion(), buildId = repoBuildId(), now = Date.now(), pid = process.pid } = {}) {
+export function writeBuildStamp({ dir, bundled = false, version, buildId, now = Date.now(), pid = process.pid } = {}) {
   try {
     if (typeof dir !== "string" || dir.trim() === "") return { ok: false, error: "no-dir" };
     // 只写**绝对路径**：相对路径会把 build.json 落到当前工作目录（实测：测试跑出了 test/build.json）。
     // 诊断设施宁可少写，也不许在仓库/测试目录里留垃圾。
     if (!nodePath.isAbsolute(dir)) return { ok: false, error: "not-absolute" };
+    const root = bundled ? nodePath.dirname(COMPACT_ROOT) : COMPACT_ROOT;
+    if (version === undefined) version = repoVersion(root);
+    if (buildId === undefined) buildId = repoBuildId(root, { bundled });
     const file = buildStampPath(dir);
     nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
     const tmp = `${file}.tmp-${pid}`;

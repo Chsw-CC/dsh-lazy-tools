@@ -11,7 +11,8 @@ import zlib from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { DEFAULT_TREE } from "./panel-layout.test.mjs";
-import { load, makeCtx } from "./engine-harness.test.mjs";
+import { load, makeCtx, makeSession } from "./engine-harness.test.mjs";
+import { readBuildStamp } from "../src/rooms/build-stamp.mjs";
 import { encodeDeltaFrame, sha } from "./graph-fixtures.mjs";
 
 const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
@@ -781,6 +782,64 @@ tests["⑳ 安全：补折子代理固定到独立无工具 preset；宿主不�
     t.includes(report.error, "无法限制补折子代理的工具权限", "错误需说明无法限制工具权限");
     t.eq(calls.length, 0, "安全拒绝时不得调用 startActivation");
   }, { ctxServices: { agentPresets: null } });
+};
+
+tests["内置入口保留独立引擎桥，不探测面板路由，补折固定到同包守卫"] = async (t) => {
+  await withFixture("kifu-bundled-", async ({ Engine, engine, ctx, graphDir }) => {
+    const bridge = globalThis[ENGINE_KEY];
+    t.ok(bridge.latest === engine && bridge.forCtx(ctx) === engine);
+    const { mod } = await load();
+    const standalone = await mod.ensureOfflineSummaryPreset(ctx);
+    const presets = ctx.get("agentPresets");
+    const bundledCtx = makeCtx({ services: { agentPresets: presets } });
+    let probes = 0;
+    Object.defineProperty(bundledCtx, "webServer", { get() { probes++; return null; } });
+    class BundledEngine extends Engine { static bundled = true; }
+    const bundled = new BundledEngine(bundledCtx, { graphDir, auto: false, hotLedger: true, closeoutMinEvents: 1 });
+    t.ok(bundledCtx.compaction === bundled);
+    t.ok(globalThis[ENGINE_KEY] === bridge, "不能覆盖独立面板的全局入口");
+    t.eq(bridge.forCtx(bundledCtx), null, "独立面板不应取得内置实例");
+    const stamp = readBuildStamp(graphDir);
+    const pkg = JSON.parse(nodeFs.readFileSync(nodePath.resolve(HERE, "../../package.json"), "utf8"));
+    t.eq(stamp.version, pkg.version);
+    t.ok(/^[0-9a-f]{12}$/.test(stamp.buildId));
+    const session = makeSession({ id: "bundled-pre-step" });
+    await bundledCtx.waterfall("agent/pre-step", { agent: { session }, messages: [] }, () => ({ kind: "enter", messages: [] }));
+    t.ok(bundled.graphs.has(session.id), "内置版仍需执行清单逻辑");
+    t.eq(probes, 0, "注册独立 UI 会连带触发 home patch 自愈");
+
+    const calls = [];
+    const report = await bundled.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(report.ok, true, report.error);
+    t.eq(ctx.registeredPresets.length, 2, "共享服务不能串用独立版的注册缓存");
+    const def = ctx.registeredPresets[1];
+    t.ok(def.id !== standalone.id);
+    t.eq(calls[0].agentPreset, def.id);
+    t.eq(def.plugins.map((plugin) => plugin.name), ["@chsw/dsh-lazy-tools/kifu-offline-guard"]);
+    def.plugins[0].name = "dsh-gokifu-compact/offline-guard";
+    const denied = await mod.ensureOfflineSummaryPreset(bundledCtx, { bundled: true });
+    t.eq(denied, { id: null, stage: "composition" }, "缓存命中也要重新验证来源");
+  });
+};
+
+tests["内置补折拒绝包含独立版守卫的同名预设修订，不派发子代理"] = async (t) => {
+  let id;
+  const agentPresets = {
+    async register(def) { id = def.id; throw new Error("Duplicate agent preset"); },
+    inspectCompositions() {
+      return ["@chsw/dsh-lazy-tools/kifu-offline-guard", "dsh-gokifu-compact/offline-guard"]
+        .map((moduleName) => ({ id, modules: [{ moduleName }] }));
+    },
+  };
+  await withFixture("kifu-bundled-duplicate-", async ({ Engine, graphDir }) => {
+    class BundledEngine extends Engine { static bundled = true; }
+    const engine = new BundledEngine(makeCtx({ services: { agentPresets } }), { graphDir, auto: false, closeoutMinEvents: 1 });
+    const calls = [];
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtimeFixture(calls) });
+    t.eq(report.ok, false);
+    t.includes(report.error, "组合校验失败");
+    t.eq(calls.length, 0);
+  });
 };
 
 tests["㉑ 安全：offline-guard 只保留 structured_output；宿主无 restrict 时 fail-closed"] = async (t) => {
