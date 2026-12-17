@@ -13,8 +13,8 @@ import { createHash } from "node:crypto";
 
 export const GRAPH_VERSION = 1;
 /** 回滚兼容契约版本：只要基线包含待结算历史交接（historyHandoffs），写盘时提升到 3（2 仍保留为非法版本，沿用既有契约测试）。
- *  1.x 旧版 fromJSON 只认 version===1，因此会明确拒绝加载而不是“启动成功却漏结算/清空交接”。
- *  新版同时读取 1/2，内存统一回落到 GRAPH_VERSION，便于继续 1 版 delta。 */
+ *  只认 v1 的旧运行时会隔离 v3 并重建空图，降级前须先检查全部活动基线。
+ *  新版同时读取 1/3，内存统一回落到 GRAPH_VERSION，便于继续 1 版 delta。 */
 export const GRAPH_COMPAT_VERSION = 3;
 
 /* ────────────────────────────── 基础 ────────────────────────────── */

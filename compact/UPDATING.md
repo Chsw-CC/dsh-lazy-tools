@@ -106,18 +106,18 @@ dsh plugin --profile <p> add dsh-gokifu-compact@latest
 
 ## 回滚
 
+① 先停止所有共享该 `DSH_HOME` 或棋谱目录的宿主，等退出写入结束。旧版遇到 v3 基线会把它隔离，随后可能新建空图并清空增量。**旧版接触数据之前**，在新版插件包根目录执行下面的 Bash 命令。`ROOT` 设为实际棋谱根目录，默认为 `<DSH_HOME>/chess-context`。使用自定义 `graphDir` 时检查该路径，有多个目录时逐一执行。
+
 ```bash
-# ① 先停止所有共享该 DSH_HOME 的 DSH 宿主（确认全部进程已退出、退出钩子写入已结束，避免再次写托管段）
+# ①b 整目录备份及只读检查
+ROOT='/absolute/path/to/chess-context'
+cp -a "$ROOT/sessions" "$ROOT/sessions.bak-before-downgrade-$(date +%s)" &&
+node --input-type=module -e "import { checkV1Rollback } from './src/rooms/kifu-persist.mjs'; console.log(checkV1Rollback(process.argv[1]))" "$ROOT"
+```
 
-# ①b 备份并检查棋谱基线版本（v3 基线不能直接交给旧版）
-cp -a <DSH_HOME>/chess-context/sessions <DSH_HOME>/chess-context/sessions.bak-before-downgrade-$(date +%s)
-grep -RlE '"version"[[:space:]]*:[[:space:]]*3' <DSH_HOME>/chess-context/sessions/*/graph.json || true
-#    若上面有任何命中：停止降级！版本 3 基线含旧版不认识的交接持久化字段，旧版会拒绝加载，
-#    并在备份后挪走原基线、下一次落盘用新图占原路径，等于整张现役棋谱失联。
-#    必须先用新版完成/清空待结算交接（historyHandoffs），确认 graph.json 已全量重写回 version 1，
-#    且不再有 `"version": 3` 命中后再执行下面步骤；不要手工修改 version 绕过校验。
-#    若无法回到 v1，只能保留新版运行，或用上面刚做的会话备份按兼容恢复流程人工处理后再启动旧版。
+仅当备份成功、退出码为 0、输出 `ok: true` 且 `checked` 与会话数一致时继续，换版期间保持停写。检查会读取原始版本并重放增量，不修改文件。任何错误都要暂停降级。若发现 v3，使用新版恢复对应会话，等待工具结果结算与 `step/end` 绑定。最后一项交接清除后，新版下次提交会全量写回 v1。历史不完整、增量异常或读取失败时也应保留新版，处理后重新停写、备份和检查。
 
+```bash
 # ② 清理机器级 patch 托管段（不随降级/卸载自动撤销）
 #    编辑 <DSH_HOME>/cordis.patch.yml：从第一个 `# gokifu-compact:` 段头删到文件末尾，
 #    包括 `# gokifu-compact: 自动登记…` 与 `# gokifu-compact: 第三方 preset 覆盖…` 两段；
@@ -138,9 +138,7 @@ ls <DSH_HOME>/chess-context/migrate-backups/    # 迁移/修复脚本的备份�
 # ⑤ 启动宿主，确认旧版本加载的是用户层原配置，并检查日志中没有「棋谱读不出/版本不符」或基线被隔离
 ```
 
-> **回滚不会回滚 `graph.json`**：旧版通常忽略未知字段，但 **version 3 基线会被旧版拒绝加载并隔离**，
-> 因此降级前必须按第 ①b 步备份并核对不存在 version 3 基线；不要只改版本号绕过校验。
-> 真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手 —— 那是唯一的现场。
+> 切换插件版本不会恢复数据。禁止手改版本号、删除交接或清空增量来绕过检查。若旧版已隔离基线，先停写并另存现场，用新版在独立目录核对降级前的完整会话备份，再决定如何恢复。重新升级不会自动合并隔离文件和后续新账。
 > 机器级托管段由插件退出钩子写入、下次启动生效；如果退出时锁超时等导致未更新，日志会说明需要重试，回滚前按第 ② 步直接检查磁盘文件。
 
 ## 兼容性

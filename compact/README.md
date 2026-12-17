@@ -367,17 +367,20 @@ dsh plugin --profile <p> remove dsh-gokifu-compact
 | profile 备份 | `profiles/<name>/*.bak-before-chess-context-<ts>` | 安装器改 `cordis.patch.yml` / `package.json` 前的原样副本 | 确认新版稳定后删 |
 | 隔离实例 | `test/.harness/`（仅开发） | 测试用的假 home 与假图 | 可删（下次跑测试会重建） |
 
-**回滚到旧版本**：
+**回滚到旧版本**
+
+先停止共享 `DSH_HOME` 或棋谱目录的所有宿主，等退出写入结束。旧版会将含待结算交接的 v3 基线隔离，随后可能用空图覆盖活动棋谱并清空增量。**安装或启动旧版前**，在当前新版插件包根目录运行以下 Bash 命令。将 `ROOT` 换成实际的棋谱根目录，默认为 `<DSH_HOME>/chess-context`，自定义时使用 `graphDir`。有多个根目录时逐一检查。
 
 ```bash
-# ① 先停止 DSH 宿主（确认进程已退出，避免退出钩子再次写托管段）
+# ①b 停写后备份整个会话目录，再只读检查活动基线与增量
+ROOT='/absolute/path/to/chess-context'
+cp -a "$ROOT/sessions" "$ROOT/sessions.bak-before-downgrade-$(date +%s)" &&
+node --input-type=module -e "import { checkV1Rollback } from './src/rooms/kifu-persist.mjs'; console.log(checkV1Rollback(process.argv[1]))" "$ROOT"
+```
 
-# ①b 备份会话数据并检查基线版本
-cp -a <DSH_HOME>/chess-context/sessions <DSH_HOME>/chess-context/sessions.bak-before-downgrade-$(date +%s)
-grep -RlE '"version"[[:space:]]*:[[:space:]]*3' <DSH_HOME>/chess-context/sessions/*/graph.json || true
-#     有命中就不得直接降级：v3 基线会被旧版拒绝并隔离。先用新版清空待结算交接并全量重写回
-#     version 1，复核无 v3 后再继续；不要手工修改 version 绕过校验。无法回 v1 时保留新版运行。
+仅当备份成功、命令退出码为 0、输出 `ok: true` 且 `checked` 与该目录的会话数一致时继续。检查不修复文件。出现 v3 时，保持新版，恢复对应会话，等待工具结果结算并完成 `step/end` 绑定。最后一项交接清除后，新版下次提交会全量写回 v1。若有历史缺失、损坏增量、读取错误或无法完成交接，暂停降级。处理后重新停写、备份并检查，检查通过到换版期间须保持停写。
 
+```bash
 # ② 清理机器级 patch 托管段（保存面板空值、切换 profile 或只降级都不等于撤销）
 #    先确认所有共享该 DSH_HOME 的实例都已停止；若其它 profile 仍依赖该共享覆盖，先隔离 DSH_HOME 或协调处理。
 #    打开 <DSH_HOME>/cordis.patch.yml，从第一个 `# gokifu-compact:` 段头删到文件末尾：
@@ -392,9 +395,7 @@ dsh plugin --profile <p> add dsh-gokifu-compact@1.17.6
 # ④ 启动宿主，确认旧版本加载的是用户层原配置
 ```
 
-回滚**不会**回滚 `graph.json` —— 旧版通常忽略未知字段，但 **version 3 基线会被旧版拒绝加载并隔离**，
-所以必须按第 ①b 步先备份、核对并确认已回到 version 1 后再降级；不要只改版本号绕过校验。
-真出问题就先把 `<DSH_HOME>/chess-context/sessions/` **抄一份**再动手。
+切换插件版本不会恢复数据。禁止手改版本号、删除交接或清空增量来绕过检查。若旧版已隔离基线，先停写并另存现场，用新版在独立目录核对降级前的完整会话备份，再决定如何恢复。重新升级不会自动合并隔离文件和后续新账。
 机器级覆盖是退出时写、下次启动生效；回滚后必须按上面第 ② 步直接检查 `<DSH_HOME>/cordis.patch.yml` 确认旧覆盖行已移除，不能只看面板保存值或插件版本。
 
 仓库侧**一刀一 commit**，所以 `git revert <sha>` 是安全的；数据侧**只认 `.bak-<ts>` + sidecar**，
