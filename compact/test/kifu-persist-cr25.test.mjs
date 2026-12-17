@@ -179,13 +179,25 @@ for (const tail of ["bad", "stale"]) {
   });
 }
 
+function poisonDelta(root, p) {
+  const base = seed(root);
+  const frame = data => encodeDeltaFrame(base, { v: 1, ...data });
+  fs.appendFileSync(p.deltaFile, "\n" + frame({ scalars: { foldCount: 7 } }));
+  const prefix = fs.readFileSync(p.deltaFile);
+  fs.appendFileSync(p.deltaFile, frame({ nodes: { n2: null }, scalars: { foldCount: 9 }, orderDrop: {} })
+    + frame({ scalars: { foldCount: 11 } }));
+  fs.appendFileSync(p.deltaFile, Buffer.from([255])); // 备份不能经过 UTF-8 转码
+  return { prefix, original: fs.readFileSync(p.deltaFile) };
+}
+
+function deltaBackups(p) {
+  return fs.readdirSync(p.dir).filter(name => name.startsWith(`${path.basename(p.deltaFile)}.bad-`))
+    .map(name => fs.readFileSync(path.join(p.dir, name)));
+}
+
 for (const retry of [false, true]) {
   tests[`CR25 ${retry ? "恢复" : "加载"}时保留成功前缀，撤销抛错帧的部分写入并跳过后缀`] = () => fixture((root, p, port) => {
-    const base = seed(root);
-    const frame = data => encodeDeltaFrame(base, { v: 1, ...data });
-    fs.appendFileSync(p.deltaFile, frame({ scalars: { foldCount: 7 } })
-      + frame({ nodes: { n2: null }, scalars: { foldCount: 9 }, orderDrop: {} })
-      + frame({ scalars: { foldCount: 11 } }));
+    const { prefix, original } = poisonDelta(root, p);
     if (retry) port.readFileSync = (file, ...args) => {
       if (file === p.deltaFile) throw new Error("EIO");
       return fs.readFileSync(file, ...args);
@@ -199,10 +211,102 @@ for (const retry of [false, true]) {
     assert.equal(graph.nodes.n2.text, "node-2");
     assert.equal(graph.foldCount, 7);
     assert.equal(store.isHistoryTruncated(graph), true);
+    for (let i = 0; i < 2; i++) {
+      const cold = createPersistStore({ root }).load(session);
+      assert.deepEqual(cold.graph.order, ["n1", "n2"]);
+      assert.equal(cold.graph.foldCount, 7);
+      assert.equal(cold.incomplete, true);
+      assert.equal(cold.deltaDropped, null);
+      assert.deepEqual(fs.readFileSync(p.deltaFile), prefix);
+      assert.deepEqual(deltaBackups(p), [original]);
+    }
     assert.equal(store.flush(session, graph).wroteBaseline, true);
     assert.equal(createPersistStore({ root }).load(session).graph.foldCount, 7);
+    assert.deepEqual(deltaBackups(p), [original]);
   });
 }
+
+for (const failure of ["backup", "temporary", "replace"]) {
+  tests[`毒帧隔离 ${failure} 失败保留原件、阻止提交，重试成功后冷读仍有前缀`] = () => fixture((root, p, port) => {
+    const { prefix, original } = poisonDelta(root, p);
+    const baseline = fs.readFileSync(p.graphFile);
+    port.writeFileSync = (file, ...args) => {
+      if (failure === "backup" && file.startsWith(`${p.deltaFile}.bad-`)) throw new Error("blocked-backup");
+      if (failure === "temporary" && file.startsWith(`${p.deltaFile}.tmp-`)) {
+        fs.writeFileSync(file, "partial");
+        throw new Error("blocked-temporary");
+      }
+      fs.writeFileSync(file, ...args);
+    };
+    port.renameSync = (from, to) => {
+      if (failure === "replace" && to === p.deltaFile) {
+        assert.equal(path.dirname(from), p.dir);
+        assert.deepEqual(fs.readFileSync(from), prefix);
+        assert.deepEqual(fs.readFileSync(to), original);
+        assert.deepEqual(deltaBackups(p), [original]);
+        throw new Error("blocked-replace");
+      }
+      fs.renameSync(from, to);
+    };
+    const store = createPersistStore({ root, port });
+    const loaded = store.load(session);
+    assert.equal(loaded.deltaCleanupFailed, true);
+    assert.equal(loaded.deltaUnreadable, true);
+    assert.match(loaded.deltaDropped, new RegExp(`blocked-${failure}`));
+    assert.equal(loaded.graph.foldCount, 7);
+    assert.equal(store.isHistoryTruncated(loaded.graph), true);
+    add(loaded.graph, 3);
+    const blocked = store.flush(session, loaded.graph, { full: true });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, new RegExp(`blocked-${failure}`));
+    assert.equal(peekDirty(loaded.graph).empty, false);
+    assert.deepEqual(fs.readFileSync(p.graphFile), baseline);
+    assert.deepEqual(fs.readFileSync(p.deltaFile), original);
+    assert.equal(fs.readdirSync(p.dir).some(name => name.includes(".tmp-")), false);
+    Object.assign(port, createFsPort());
+    assert.equal(store.retryDeltaRecovery(session, loaded.graph).recovered, true);
+    assert.deepEqual(fs.readFileSync(p.deltaFile), prefix);
+    assert.deepEqual(deltaBackups(p), [original]);
+    assert.deepEqual(createPersistStore({ root }).load(session).graph.order, ["n1", "n2"]);
+    assert.equal(store.flush(session, loaded.graph).wroteBaseline, true);
+    assert.deepEqual(createPersistStore({ root }).load(session).graph.order, ["n1", "n2", "n3"]);
+  });
+}
+
+tests["毒帧备份期间活动日志已更新，不覆盖新日志或旧证据"] = () => fixture((root, p, port) => {
+  const { prefix, original } = poisonDelta(root, p);
+  const base = prefix.toString().split("\t", 1)[0];
+  const updated = prefix.toString() + encodeDeltaFrame(base, { v: 1, scalars: { foldCount: 42 } });
+  port.writeFileSync = (file, ...args) => {
+    fs.writeFileSync(file, ...args);
+    if (file.startsWith(`${p.deltaFile}.bad-`)) fs.writeFileSync(p.deltaFile, updated);
+  };
+  const loaded = createPersistStore({ root, port }).load(session);
+  assert.equal(loaded.deltaUnreadable, true);
+  assert.match(loaded.deltaDropped, /已变更/);
+  assert.equal(fs.readFileSync(p.deltaFile, "utf8"), updated);
+  assert.equal(createPersistStore({ root }).load(session).graph.foldCount, 42);
+  assert.deepEqual(deltaBackups(p), [original]);
+});
+
+tests["毒帧隔离重试不覆盖上次备份写入中断留下的文件"] = () => fixture((root, p, port) => {
+  const { prefix, original } = poisonDelta(root, p);
+  let partial;
+  port.writeFileSync = (file, ...args) => {
+    if (file.startsWith(`${p.deltaFile}.bad-`)) {
+      partial = file;
+      fs.writeFileSync(file, "partial");
+      throw new Error("ENOSPC");
+    }
+    fs.writeFileSync(file, ...args);
+  };
+  assert.equal(createPersistStore({ root, port }).load(session).deltaCleanupFailed, true);
+  assert.deepEqual(fs.readFileSync(p.deltaFile), original);
+  assert.equal(createPersistStore({ root }).load(session).deltaCleanupFailed, false);
+  assert.equal(fs.readFileSync(partial, "utf8"), "partial");
+  assert.ok(deltaBackups(p).some(bytes => bytes.equals(original)));
+  assert.deepEqual(fs.readFileSync(p.deltaFile), prefix);
+});
 
 tests["CR25 多帧成功重放的整图序列化次数与帧数无关"] = () => fixture((root, p, port) => {
   const base = seed(root);
