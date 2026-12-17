@@ -551,8 +551,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   于是 `super.compactNow(...)` 的私有品牌检查直接抛
     //   `Receiver must be an instance of class ChessCompactionEngine`。
     //   自动路径由我们自己调用，所以从不触发 —— 这正是「只有手动坏」的原因。
-    //   修法：三个公开入口在构造时**绑定到本实例**，摘下来调用也仍指向真身。
-    for (const name of ["compactNow", "compactRegion", "compactIfNeeded"]) {
+    //   宿主 serviceFor 也会用代理调用收尾。公开入口绑定到实例，以便访问私有方法。
+    for (const name of ["compactNow", "compactRegion", "compactIfNeeded", "closeoutNow"]) {
       const fn = this[name];
       if (typeof fn === "function") this[name] = fn.bind(this);
     }

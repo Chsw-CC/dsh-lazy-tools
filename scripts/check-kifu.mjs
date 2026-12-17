@@ -94,6 +94,9 @@ try {
   await save(['ptc'], [], 409)
   const retained = createScope(root, {})
   await registry.mount(retained.ctx, 'standard')
+  // DSH exposes the isolated service through a Cordis proxy.
+  const engine = registry.serviceFor(retained, 'compaction')
+  assert.deepEqual(await engine.closeoutNow(null), { ok: false, error: 'no session' })
   await save([], ['standard'])
   const fresh = createScope(root, {})
   await registry.mount(fresh.ctx, 'standard')
