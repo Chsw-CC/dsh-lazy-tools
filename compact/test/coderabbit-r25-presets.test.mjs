@@ -298,6 +298,8 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
   }
   const prior = planHomePatch(base, "").next;
   t.eq(hasExternalAnchorReference("description: first\n  ? *missing"), false);
+  t.eq(hasExternalAnchorReference("description: first\n\n  ? *missing"), false);
+  t.eq(hasExternalAnchorReference("description: first\n\n? *missing\n: value"), true);
   t.eq(hasExternalAnchorReference("description: first\n  more\n  ? *missing\nmetadata:\n  ? *pkg\n  : name"), true);
   for (const alias of ["*basic", "*engine", "{ originalPackage: *engine }", "\n    ? *engine\n    : package", "{ ? *basic : id }"]) {
     const text = base + group("b", `id: &basic compaction-basic${name}`) + `  metadata: ${alias}\n`;

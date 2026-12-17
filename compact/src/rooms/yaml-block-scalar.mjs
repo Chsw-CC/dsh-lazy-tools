@@ -548,7 +548,7 @@ export function hasExternalAnchorReference(blockText, referenced = undefined) {
     const kind = tracker.skipLineKind(line);
     if (kind.skip) {
       // 块标量正文（propertyLine=false）整行不扫；只扫 `suffix: &prompt |` 这类真实属性/头行。
-      plainParent = null;
+      if (line.trim() !== "") plainParent = null;
       if (kind.propertyLine && scanTokens(line, false)) return true;
       continue;
     }
