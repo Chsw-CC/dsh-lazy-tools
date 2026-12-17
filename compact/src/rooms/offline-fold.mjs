@@ -1251,7 +1251,7 @@ const GUARD_ROLE_BY_EVENT = Object.freeze({
  *
  * @param {Array<object>} events 会话事件（升序）
  * @param {{sessionId?: string|null}} [options]
- * @returns {{sessionId: string|null, events: Array<{seq:number, role:string, text:string}>}}
+ * @returns {{sessionId: string|null, events: Array<{seq:number, role:string, text:string, eventType:string}>}}
  */
 export function buildGuardSource(events, { sessionId = null } = {}) {
   const out = [];
@@ -1266,7 +1266,7 @@ export function buildGuardSource(events, { sessionId = null } = {}) {
         ? toolDigestLine(event.data)
         : plainText(event.data?.message?.content ?? event.data?.content, { reasoning: "conclude", hostRole: "strip" });
     if (String(text ?? "").trim() === "") continue;
-    out.push({ seq, role, text: String(text) });
+    out.push({ seq, role, text: String(text), eventType: event.type });
   }
   const id = typeof sessionId === "string" && sessionId.trim() !== "" ? sessionId : null;
   return { sessionId: id, events: out };
@@ -1467,7 +1467,7 @@ export function applyOfflineGuard(envelope, rawText) {
  * @param {number} args.rangeEnd 欠账区间终点
  * @param {number} [args.maxChars] 每段消息预算
  * @param {number} [args.maxChunks] 最多几段（1 = 只压尾部）
- * @param {(prompt:string, opts:{maxTokens:number}) => Promise<{text:string, usage:object|null, billedUsage?:object|null, billedCalls?:number, model:string|null, finish?:string|null}>} args.callModel
+ * @param {(prompt:string, opts:{maxTokens:number, signal?:AbortSignal}) => Promise<{text:string, usage:object|null, billedUsage?:object|null, billedCalls?:number, model:string|null, finish?:string|null}>} args.callModel
  * @param {(args:{graph:object, range:{start:number,end:number}, summaryText:string}) => object} args.measureQuality
  * @returns {Promise<{chunks:Array<object>, coveredStart:number|null, coveredEnd:number|null, uncoveredHead:number, uncoveredTail:number}>}
  */
@@ -1641,23 +1641,26 @@ export async function runOfflineFold({
             : new Promise((resolve) => {
                 retryTimer = setTimeout(() => {
                   if (!retryAbort.signal.aborted) retryAbort.abort(new Error("offline summary amplify retry deadline"));
-                  resolve(null);
+                  // 中止后正文已定，但流在 finally 才结算用量。最多等剩余时间的一半，
+                  // 且不超过一秒，避免不响应取消的传输耗尽首轮摘要的写回时间。
+                  const settleMs = Math.min(1_000, Math.floor((Number(deadline) - Date.now()) / 2));
+                  if (settleMs <= 0) return resolve(null);
+                  retryTimer = setTimeout(resolve, settleMs, null);
+                  retryTimer?.unref?.();
                 }, retryLimitMs);
                 retryTimer?.unref?.();
               });
           const bigger = await Promise.race([
-            callModel(prompt, { maxTokens: retryBudget, signal: retryAbort.signal }).catch((error) => {
-              // 重试自己失败/超时时保留首轮；只有成功返回的响应进入采纳比较。
-              return { __retryError: error };
-            }),
+            callModel(prompt, { maxTokens: retryBudget, signal: retryAbort.signal }),
             timed,
           ]);
-          if (bigger && bigger.__retryError) throw bigger.__retryError;
           if (bigger) {
             // ★ T49：这一次**真的发出去了** ⇒ 无论采不采用（还判截断 / 正文是空）都要记账。
             //   `sumFoldUsage` 先归一化再相加（两次调用的形状可能一个 `prompt_tokens`、一个 `inputTokens`）。
             billed = sumFoldUsage(billed, bigger?.billedUsage ?? bigger?.usage ?? null);
             billedCalls += Math.max(1, Math.floor(Number(bigger?.billedCalls) || 1));
+          }
+          if (bigger && !retryAbort.signal.aborted) {
             if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
               out = bigger;
               truncated = false;
@@ -1814,10 +1817,18 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   // 日志内尚未处理的可折消息与日志根本没覆盖到的尾部要区分：
   // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
   // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
-  const logEndedBeforeRangeEnd = Number.isFinite(coveredEnd) && coveredEnd < rangeEnd;
+  // 与引擎选择候选日志的口径一致，step/end 等非消息事件也能证明日志已到达该处。
+  let logEnd = -Infinity;
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.type === "session") continue;
+    const seq = Number(event?.seq);
+    if (Number.isFinite(seq) && seq > logEnd) logEnd = seq;
+  }
+  const logEndedBeforeRangeEnd = Number.isFinite(logEnd) && logEnd < rangeEnd;
+  const missingFrom = logEndedBeforeRangeEnd ? Math.max(rangeStart, logEnd + 1) : undefined;
   const uncoveredTail = tailSeqs.length > 0
     ? tailSeqs.length
-    : logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - coveredEnd) : 0;
+    : logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - missingFrom + 1) : 0;
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
@@ -1833,9 +1844,7 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
     return Number.isFinite(s) && s >= coveredStart && s <= coveredEnd;
   });
   const coveredEvents = coveredSeqs.length;
-  const uncoveredTailStart = tailSeqs.length > 0
-    ? Math.min(...tailSeqs)
-    : logEndedBeforeRangeEnd ? coveredEnd + 1 : undefined;
+  const uncoveredTailStart = tailSeqs.length > 0 ? Math.min(...tailSeqs) : missingFrom;
   const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
   return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
 }
@@ -1905,7 +1914,10 @@ export function offlineFoldOutcome(result, { rangeStart, rangeEnd, maxSeq } = {}
     return { tier: "offline", folded: 0, chunks: 0, stopped: result?.failed ?? STOPPED_EMPTY, error: null, partial: true };
   }
   const end = Number(result.coveredEnd);
-  const tail = Number.isFinite(end) ? Math.max(0, Number(maxSeq ?? rangeEnd) - end) : Number(rangeEnd ?? 0);
+  // 区间内用已核对日志的结果，区间外新增的事件仍算未覆盖。旧调用方缺字段时按序号回退。
+  const tail = Number.isFinite(result.uncoveredTail) && Number.isFinite(rangeEnd)
+    ? result.uncoveredTail + Math.max(0, Number(maxSeq ?? rangeEnd) - Math.max(rangeEnd, end))
+    : Number.isFinite(end) ? Math.max(0, Number(maxSeq ?? rangeEnd) - end) : Number(rangeEnd ?? 0);
   const head = Number(result.uncoveredHead) || 0;
   return {
     tier: "offline",
