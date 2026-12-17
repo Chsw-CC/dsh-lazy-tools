@@ -2705,6 +2705,62 @@ tests["C309 planChunkedCloseout：给一张图，直接算出要折成几段（�
   const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "engine.mjs"), "utf8");
   if (!src.includes("planChunkedCloseout(graph, {") ) throw new Error("引擎必须走统一入口，并把可配的单段上限定进去（C316）");
 };
+tests["独立归档在手动分段超时后接续，迟到提交只结算实际区间"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const ctx = makeCtx();
+  const id = "late-chunk-archive";
+  const dir = nodePath.join(graphDir, id);
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, closeoutMaxFoldTokens: 150_000, closeoutTimeoutMs: 30 });
+  const session = await p22Session(ctx, id, 1000);
+  await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+  const graph = engine.graphs.get(id);
+  for (const node of Object.values(graph.nodes)) node.seq = 2000;
+  graph.foldMarks = [{ seqStart: 900, seqEnd: 1000, shadowedTokens: 100_000 }];
+  const calls = [];
+  const second = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  engine.compactRegion = async (start, end) => {
+    calls.push([start, end]);
+    if (calls.length === 1) await new Promise(resolve => setTimeout(resolve, 1750));
+    else { second.resolve(); await release.promise; }
+    return { shadowedRange: { start, end }, shadowedSeqs: [start, end] };
+  };
+  const first = await engine.closeoutNow({ session });
+  t.eq(first.hostUnconfirmed, true);
+  await ctx.emitRaw("domain/changed", { domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: [id] } });
+  const guard = setTimeout(() => second.reject(new Error("归档未接续")), 5000);
+  try {
+    await second.promise;
+    for (let i = 0; i < 200 && graph.closeout.source !== "archive"; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    t.eq(graph.closeout.source, "archive");
+    t.eq(calls, [[1001, 1150], [1151, 1300]]);
+    t.eq((await engine.closeoutNow({ session })).error, "收尾仍在进行");
+  } finally { clearTimeout(guard); release.resolve(); }
+  await first.hostCompletion;
+  t.eq(engine.manualCloseouts.has(id), false);
+  const saved = await readGraphReplayed(dir, id);
+  t.eq(saved.closeout.chunkedThrough, 1300);
+  t.eq(saved.closeout.partial, true);
+  t.eq(saved.closeout.source, "archive");
+};
+tests["独立归档接续六段预算外的剩余部分，不重折前缀"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const ctx = makeCtx();
+  const id = "six-chunk-archive";
+  const dir = nodePath.join(graphDir, id);
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, closeoutMaxFoldTokens: 150_000 });
+  const session = await p22Session(ctx, id, 1000);
+  const graph = engine.graphs.get(id);
+  for (const node of Object.values(graph.nodes)) node.seq = 2000;
+  graph.foldMarks = [{ seqStart: 900, seqEnd: 1000, shadowedTokens: 100_000 }];
+  const work = engine.closeoutNow({ session });
+  await ctx.emitRaw("domain/changed", { domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: [id] } });
+  const report = await work;
+  await report.hostCompletion;
+  t.eq(engine.compactCalls.slice(6), [{ start: 1901, end: 2000 }]);
+  const saved = await readGraphReplayed(dir, id);
+  t.eq(saved.closeout.partial, undefined);
+};
 tests["CR25 closeoutNow 六段都成功但计划未覆盖全部尾债，落盘后仍为 partial"] = async (t) => {
   const { Engine, graphDir } = await load();
   const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");

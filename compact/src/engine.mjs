@@ -2754,40 +2754,75 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   unpin 放在 finally：异常路径漏一个 pin，这张图就永远回收不掉了。
     if (this.manualCloseouts.has(session.id)) return { ok: false, error: "收尾仍在进行" };
     const unpin = this.#pinGraph(session.id, `closeout-now:${source}`);
-    const job = { archive: null };
+    const job = { archive: null, region: null };
     this.manualCloseouts.set(session.id, job);
     let receipt;
     const release = (host) => {
-      this.manualCloseouts.delete(session.id);
       try {
-        // Only replay an independent, still-current archive after the host has stopped.
-        const archived = job.archive;
-        if (!archived || !this.acceptLateUsage || !this.archivedIds.has(session.id) || this.activeSessions.has(session.id)) return;
-        if (this.sessionRefs.get(session.id) !== archived || archived !== session) return;
-        if (receipt?.folded || Number(host?.value?.folded) > 0 || host?.value?.shadowedSeqs?.length) return;
         const graph = this.graphs.get(session.id);
-        if (!graph || foldMarkKey(graph.foldMarks?.at(-1)) !== job.mark) return;
-        this.#closeout(archived, "archive", { deferred: true });
+        if (!this.acceptLateUsage || !graph || graph !== job.graph) return;
+        if (job.region && host?.ok) {
+          const { start, end, planned } = job.region;
+          const range = host.value?.shadowedRange;
+          if (range?.start === start && range.end === end && host.value.folded !== false) {
+            // The timed-out call was the first unacknowledged chunk. Earlier
+            // chunks have already advanced the cursor and must not debit gaps twice.
+            if (graph.closeout !== job.snapshot) return;
+            const index = planned.chunks.findIndex(c => c.start === start && c.end === end);
+            if (index < 0) return;
+            const next = applyCloseoutOutcome(graph.closeout, {
+              tier: "chunked", folded: 1, chunks: planned.chunks.length - index,
+              covered: [planned.chunks[index]], remaining: planned.remaining,
+              tailThrough: planned.tailThrough, stopped: index + 1 < planned.chunks.length ? "deadline" : "done",
+            });
+            next.folded = next.chunkedFolded = index + 1;
+            next.chunkedChunks = planned.chunks.length;
+            delete next.foldError;
+            delete next.foldNote;
+            graph.closeout = next;
+            if (!this.#flush(session, { full: true }).ok || !next.partial) return;
+          } else if (host.value && host.value.folded !== false) return; // No proof of the exact range.
+        }
+        const archived = job.archive;
+        if (!archived || !this.archivedIds.has(session.id) || this.activeSessions.has(session.id)) return;
+        if (this.#sessionRef(session.id) !== archived || archived !== session) return;
+        if (foldMarkKey(graph.foldMarks?.at(-1)) !== job.mark) return;
+        if (graph.closeout?.partial && graph.closeout.chunkedChunks) {
+          const { tail } = closeoutTargets(debtOfGraph(graph), graph.closeout);
+          if (tail < (this.chess.closeoutMinEvents ?? 40)) return;
+        } else if (receipt?.folded || Number(host?.value?.folded) > 0 || host?.value?.shadowedSeqs?.length) return;
+        // Transfer ownership synchronously. A second timeout extends the same
+        // private completion promise, without extending the public request.
+        this.manualCloseouts.delete(session.id);
+        return this.closeoutNow(agent, { source: "archive" }).then(r => r.hostCompletion);
       } catch (error) {
         this.ctx.logger?.warn?.(`chess-context: 延后归档收尾失败：${String(error)}`);
-      } finally { unpin(); }
+      } finally {
+        if (this.manualCloseouts.get(session.id) === job) this.manualCloseouts.delete(session.id);
+        unpin();
+      }
     };
     let pendingHost;
     try {
-      job.mark = foldMarkKey(this.#graph(session).foldMarks?.at(-1));
-      receipt = await this.#closeoutNowBody(agent, session, source, work => { pendingHost = work; });
+      job.graph = this.#graph(session);
+      job.mark = foldMarkKey(job.graph.foldMarks?.at(-1));
+      receipt = await this.#closeoutNowBody(agent, session, source, (work, region) => {
+        pendingHost = work;
+        job.region = region;
+      });
+      job.snapshot = job.graph.closeout;
       if (pendingHost) {
-        // Keep the public timeout bounded. Only the local backfill coordinator
-        // needs this completion handle, never HTTP clients or persisted graphs.
-        Object.defineProperty(receipt, "hostCompletion", { value: pendingHost });
         receipt.hostUnconfirmed = true;
         receipt.ok = false;
         receipt.error ??= "收尾超时，宿主尚未确认取消";
       }
       return receipt;
     } finally {
-      if (pendingHost) pendingHost.then(release, release);
-      else release();
+      const completion = pendingHost ? pendingHost.then(release, release) : release();
+      if (completion) {
+        const lifetime = completion.catch(error => this.ctx.logger?.warn?.(`chess-context: 延后归档收尾失败：${String(error)}`));
+        if (receipt) Object.defineProperty(receipt, "hostCompletion", { value: lifetime });
+      }
     }
   }
 
@@ -2966,7 +3001,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  #closeout(session, source = "disposed", { deferred = false } = {}) {
+  #closeout(session, source = "disposed") {
     if (!session || typeof session.id !== "string") return;
     const closeoutId = session.id;
     const manual = this.manualCloseouts.get(closeoutId);
@@ -2979,7 +3014,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   注意只压「不同来源」的撞车：同一个来源再报一次（取消归档后再归档）仍然照做。
     const now = Date.now();
     const prev = this.closedOutAt.get(session.id);
-    if (!deferred && prev && prev.source !== source && now - prev.at < 10_000) return;
+    if (prev && prev.source !== source && now - prev.at < 10_000) return;
     this.closedOutAt.set(session.id, { at: now, source });
     // ★ C656：收尾（含下面那次**异步**折叠）期间把图钉住 —— 回收闸门不许在中途把它抽走，
     //   否则折叠会对着一个即将丢弃的对象记账：钱花了，盘上什么都没有。
@@ -3746,7 +3781,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               const raced = await Promise.race([regionWork, timeout]);
               const settled = raced === "timeout" ? await waitForCancellation(regionWork) : raced;
               if (settled === null) {
-                onPendingHost?.(regionWork);
+                onPendingHost?.(regionWork, { start, end, planned });
                 chunkOfflineFallbackAllowed = false;
                 throw Object.assign(new Error("chunk timeout: host commit unconfirmed"), { code: "CHUNK_TIMEOUT" });
               }
