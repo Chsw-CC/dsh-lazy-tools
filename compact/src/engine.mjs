@@ -41,6 +41,7 @@ import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeout
 import { renderFacts, danglingStats, estimateTokens, collectConstraints } from "./rooms/ledger.mjs";
 import { measureFoldQuality, sanitizeSummaryIds } from "./rooms/fold-quality.mjs";
 import { buildChessInstruction, extractConstraintsBlock, parseFactGuardEnvelope, renderFactGuardedSummary } from "./rooms/facts-prompt.mjs";
+import { extractLazyRecallRecords, renderLazyRecallBlock, appendLazyRecallBlock } from "./rooms/lazy-recall.mjs";
 // ★ AX-06（2026-11-07）：事实守卫（K-26 实验线）。只在 `factGuard:true` 时被调用；
 //   默认 false ⇒ 下面的 summarize 一行都不走它（零解析、零裁决）。冷代码、零模型调用。
 import { guardModelOutput } from "./rooms/fact-guard.mjs";
@@ -3114,8 +3115,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   假 Session（单测 / real-fold）不校验 JSON 序列化，所以之前一直没暴露 —— **summaryMode: rules 在
     //   真实 DSH 里从未成功过**。规则摘要没有模型，就用当前路由做「记账口径」，没有路由则用哨兵值。
     const routed = routedTarget(session);
+    // ★ 与 dsh-lazy-tools 协作：模型可能改写/丢掉工具输出 footer，这里从待折叠输入机械抽出，
+    //   在规则摘要与模型摘要两条路径都逐字补回最近仍可能命中的回看引用。
+    const lazyRecall = extractLazyRecallRecords(input.messages);
     const ruleResult = () => {
-      const text = ruleSummary(g, this.#activeRange());
+      const text = appendLazyRecallBlock(ruleSummary(g, this.#activeRange()), lazyRecall);
       // ★ 2026-11-01（C7）：**规则摘要也要记保真度**。以前只有模型路径设置 `_lastSummaryText`，
       //   于是 `summaryMode: rules` / hybrid 全挂后的降级 fold，`foldMark.quality` 永远是 null，
       //   doctor 只能写「未采集」—— 而「降级路径有没有丢约束/失败边」恰恰是最该被机器证明的。
@@ -3295,6 +3299,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     //   而路径本来就在图边的 action 里。机械解析、零模型调用、只进摘要（不进每步热清单）。
     const touchedBlock = touchedFilesBlock(g, range);
     if (touchedBlock) summary.push({ type: "text", text: touchedBlock });
+    // ★ 机械追加 lazy-tools 回看引用（只来自本次待折叠消息，模型已保留的同条 footer 不重复）。
+    const lazyBlock = renderLazyRecallBlock(lazyRecall, summary.map((block) => String(block.text ?? "")).join("\n"));
+    if (lazyBlock) summary.push({ type: "text", text: `\n\n${lazyBlock}` });
     // 记账：这次摘要调用了多少 token（provider 真实 usage）。#commit 会把它写进 graph.lastFoldUsage，
     // doctor / 计费对账直接读，不用再翻会话日志里的 compaction/summary 事件。
     // ★ P2-2（task-192）：**路由无条件记录**（有的 provider 不回 usage，但 route 永远可得）；

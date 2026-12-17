@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C738 | 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作 |
 | C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
 | C736 | CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固 |
 | C735 | CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固 |
@@ -665,6 +666,12 @@
 # 更新记录
 
 ## 未发布
+
+### C738 · 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作
+
+- 新增房间 `lazy-recall.mjs`：只读消息文本、零外部依赖地解析 `[lazy-tools: … full output: …({action:"recall",query:"<24hex>"})]` 回看 footer（兼容 `run_code` 嵌套的 `tools.` 目标），按 query 去重保留最近 8 条，机械追加到规则摘要与模型摘要；模型已保留的同条 footer 不重复，无 footer 时输出逐字不变。
+- 上限 `LAZY_RECALL_MAX_REFS=8` 与根仓库 `lib/compression.js` 的 `MAX_RECALL_REFS` 对齐，根仓库 `tests/compact-cooperation.test.mjs` 钉住双方契约、去重与超限说明；子项目在 `compact/` 目录保持独立安装与完整测试。
+- **测试**：全量 **2780 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）；九门禁复查。
 
 ### C737 · CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 UI 平台化加固
 

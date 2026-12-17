@@ -1,5 +1,5 @@
 {
-  "total": 2393,
+  "total": 2396,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -122,6 +122,7 @@
     "knowledge-markers.test.mjs": 2,
     "knowledge-progress.test.mjs": 1,
     "last-summary.test.mjs": 1,
+    "lazy-recall.test.mjs": 3,
     "ledger-boundary.test.mjs": 24,
     "ledger-budget-persist.test.mjs": 3,
     "ledger-budget.test.mjs": 4,
@@ -269,8 +270,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2777,
-  "passedAt": "2026-12-17T02:04:31.363Z",
+  "passed": 2780,
+  "passedAt": "2026-12-17T03:31:53.813Z",
   "skipped": 25,
   "failed": 6
 }
