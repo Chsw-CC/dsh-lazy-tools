@@ -33,6 +33,7 @@ import {
   intentFromAssistantText,
   parseArgs,
   touchedPaths,
+  edgeTouchedPaths,
   writtenPathsFromResult,
 } from "./rooms/keeper.mjs";
 import { createWorldTracker } from "./rooms/world.mjs";
@@ -6116,12 +6117,6 @@ function collectConstraintText(g) {
   // ★ C656：约束收集只有一份口径（R06 `collectConstraints`：按原文去重）。
   //   规则兜底摘要曾在这里自己走一遍、再 `slice(0, 12)` —— 第 13/14 条就是这样丢的。
   return collectConstraints(g);
-}
-
-function edgeTouchedPaths(edge) {
-  const m = /^(?:write|edit|write_file|edit_file)\(file_path=(["'])([\s\S]+?)\1|(?:write|edit|write_file|edit_file)\(file_path=([^,)]+)/.exec(edge.action ?? "");
-  const value = m ? (m[2] ?? m[3] ?? "").trim() : "";
-  return value === "" ? [] : [value];
 }
 
 /** ★ C487：规则摘要每行里 action / error 的字符上限（超出部分可按 evidence seq 回读）。 */
