@@ -5197,6 +5197,19 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     }
   }
 
+  // 在线折叠可能同时等待不同会话的模型。只记录本图等待期间实际应用的回执。
+  #activeFoldReceipts = new Set();
+
+  #applyOfflineReceipt(graph, { billingId, billedCalls, usage }) {
+    if (!billingId || !usage) return false;
+    const mark = graph.foldMarks?.find((m) => m?.usagePending === true && m.billingId === billingId);
+    if (!mark) return false;
+    Object.assign(mark, { billedCalls, usage });
+    delete mark.usagePending;
+    delete mark.billingId;
+    return true;
+  }
+
   async #settleOfflineUsage(id, pending) {
     try {
       const receipts = await pending;
@@ -5208,13 +5221,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const graph = resident ?? loaded?.graph;
       if (!this.#isGraphComplete(id, graph)) return;
       let changed = false;
-      for (const { billingId, billedCalls, usage } of receipts) {
-        if (!billingId || !usage) continue;
-        const mark = graph.foldMarks?.find((m) => m?.usagePending === true && m.billingId === billingId);
-        if (!mark) continue;
-        Object.assign(mark, { billedCalls, usage });
-        delete mark.usagePending;
-        delete mark.billingId;
+      for (const receipt of receipts) {
+        if (!this.#applyOfflineReceipt(graph, receipt)) continue;
+        for (const fold of this.#activeFoldReceipts) {
+          if (fold.graph === graph) fold.receipts.push(receipt);
+        }
         changed = true;
       }
       if (!changed) return;
@@ -5508,9 +5519,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     //   （flush 是 1.2s debounce）；只回图不清 dirty 会让下一次 delta 重删恢复的节点（C113），
     //   而只回图 + 清 dirty 会让这个还没落盘的节点永远写不下去（C142 的 P0）。
     const dirtySnapshot = peekDirty(g);
+    const fold = { graph: g, receipts: [] };
     const restore = () => {
       try {
         restoreFromSnapshot(g, graphSnapshot, dirtySnapshot);
+        // 回执是绝对累计值。只重放快照中仍待确认的同一笔账，不带回失败折叠的其他修改。
+        for (const receipt of fold.receipts) this.#applyOfflineReceipt(g, receipt);
       } catch {
         /* 快照本身坏了就放弃恢复（不掩盖原始错误） */
       }
@@ -5535,6 +5549,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     const foldStartedAt = Date.now();
     this._chessActiveRange = { start: range.start, end: range.end };
     let result;
+    this.#activeFoldReceipts.add(fold);
     try {
       result = await this.compactRegion(range.start, range.end, agent, signal);
     } catch (error) {
@@ -5568,6 +5583,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       }
       throw error;
     } finally {
+      this.#activeFoldReceipts.delete(fold);
       this._chessActiveRange = null;
     }
     if (result === null || result === undefined) {

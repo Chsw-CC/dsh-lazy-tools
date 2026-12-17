@@ -1473,11 +1473,16 @@ function attemptCount(calls) {
   return Number.isSafeInteger(count) && count > 0 ? count : 1;
 }
 
+function verifiedRetryUsage(usage) {
+  const normalized = normalizeUsage(usage);
+  return normalized?.totalTokens == null ? null : normalized;
+}
+
 /** 宽限期外只交回绝对累计值。无可核实用量就让折痕保持未确认，不把它当作零。 */
 async function lateUsageReceipt(attempt, firstUsage, firstCalls) {
   const { usage, calls } = await attempt;
-  const retryUsage = normalizeUsage(usage);
-  if (retryUsage?.totalTokens == null) return null;
+  const retryUsage = verifiedRetryUsage(usage);
+  if (!retryUsage) return null;
   return { billedCalls: firstCalls + attemptCount(calls), usage: sumFoldUsage(firstUsage, retryUsage) };
 }
 
@@ -1624,6 +1629,7 @@ export async function runOfflineFold({
     /** 这一段真的发出去过几次调用；没有 usage 的 attempt 也计数，但不凭空造 token。 */
     let billedCalls = attemptCount(out?.billedCalls);
     let hasAggregate = billedCalls > 1;
+    let usagePending = false;
     let lateUsage = null;
     // ★ C522：**被截断的摘要不能当完整**。真机 8cc34e32：completion_tokens 正好 4000（撞上限），
     //   摘要停在半句话上，后面的「已验证事实 / 未验证 / 原始坐标」全没了，而账上却记成成功。
@@ -1685,14 +1691,15 @@ export async function runOfflineFold({
           billedCalls += 1; // 派发即计一次，收到回执再按实际传输次数校正。
           const receipt = await Promise.race([attempt, timed]);
           if (receipt === null) {
+            usagePending = true;
             lateUsage = lateUsageReceipt(attempt, billed, firstCalls).catch(() => null);
           } else {
             billedCalls = firstCalls + attemptCount(receipt.calls);
-            // T49⑤：重试未报告用量时仍保留已知账单，不凭空生成合计。
-            if (receipt.response || receipt.usage != null) {
-              billed = sumFoldUsage(billed, receipt.usage);
-              hasAggregate = true;
-            }
+            // 重试已结束也可能只有调用次数。保留首轮账单，不用空回执冲掉已知用量。
+            const retryUsage = verifiedRetryUsage(receipt.usage);
+            usagePending = retryUsage === null;
+            if (retryUsage) billed = sumFoldUsage(billed, retryUsage);
+            if (retryUsage || receipt.response) hasAggregate = true;
             const bigger = receipt.response;
             if (bigger && !retryAbort.signal.aborted) {
               if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
@@ -1801,7 +1808,8 @@ export async function runOfflineFold({
       //   只在**真的重试过**时出现 ⇒ 99% 的单次调用折痕形状逐字不变。
       ...(billedCalls > 1 ? { billedCalls } : {}),
       ...(hasAggregate || lateUsage ? { billedUsage: billed } : {}),
-      ...(lateUsage ? { usagePending: true, [LATE_USAGE]: lateUsage } : {}),
+      ...(usagePending ? { usagePending: true } : {}),
+      ...(lateUsage ? { [LATE_USAGE]: lateUsage } : {}),
       usage: out?.usage ?? null,
       model: out?.model ?? null,
       // ★ C650：**上游是怎么结束的**（`length` / `max-tokens` / `stop`…）。`callModel` 的契约里
