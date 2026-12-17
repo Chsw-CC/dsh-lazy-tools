@@ -261,6 +261,13 @@ function transportRetryDelayMs(retry, random) {
   return Math.round(exponential * (0.8 + unit * 0.4));
 }
 
+// 补记账单不会产生新折痕，也不应阻止正在进行的同区间补折。
+function foldMarkKey(mark) {
+  if (!mark) return null;
+  const { usage, billedCalls, billingId, usagePending, ...evidence } = mark;
+  return JSON.stringify(evidence);
+}
+
 /** T66：finish error/aborted 必须保留 message+code；提前到流内判，TRANSPORT 才能进入重试。 */
 function throwIfOfflineFinishError(assembler) {
   const finish = (() => {
@@ -658,6 +665,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
      *   那条折叠就会对着一个即将被丢弃的对象写账（钱花了，盘上没有）。 */
     /** 正在用这张图的人数（fold / closeout / offline / backfill）—— >0 一律不回收。 */
     this.graphPins = new Map();
+    this.acceptLateUsage = true;
+    ctx.effect?.(() => () => { this.acceptLateUsage = false; });
     /** 每个会话最近一次落盘的结局；闸门只认 `ok && full` —— 落盘失败 = 失败图，必须留。 */
     this.lastFlush = new Map();
     /** 正在跑回合的会话（`agent/status: running`）—— 活跃图绝不回收。 */
@@ -2755,10 +2764,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //   都会被算成 `folded: true` ⇒ closeout 写着"折了"，图里一条 foldMark 都没有。
         //   证据只有两种：① 结果自报 `folded > 0`（分段/离线）；② 图里**真的多了一条 mark**（单段）。
         attemptedFold = true;
-        const beforeLastMark = JSON.stringify((g.foldMarks ?? []).at(-1) ?? null);
+        const beforeLastMark = foldMarkKey(g.foldMarks?.at(-1));
         const beforeCloseout = JSON.stringify(g.closeout ?? null);
         const result = await this.#closeoutFold(agent, source);
-        const afterLastMark = JSON.stringify((g.foldMarks ?? []).at(-1) ?? null);
+        const afterLastMark = foldMarkKey(g.foldMarks?.at(-1));
         const resultFolded = Number(result?.folded) > 0 || result?.folded === true;
         // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
         if (beforeLastMark !== afterLastMark) newMark = g.foldMarks?.at(-1);
@@ -4397,6 +4406,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               folded: foldedNow,
               segments: marks,
               usage: outcome?.usage ?? null,
+              ...(outcome?.usagePending ? { usagePending: true } : {}),
               stopped: outcome?.stopped ?? null,
               partial: outcome?.partial ?? null,
               error: outcome?.error ?? null,
@@ -4892,10 +4902,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // I3：发起模型调用时记录活动代次与当时折痕集合；返回后若代次变化或待补区间已被新折痕覆盖则拒绝旧结果。
       const callActiveGeneration = this.#activeGenerationOf(id);
       const marksBeforeList = Array.isArray(graph.foldMarks) ? graph.foldMarks : [];
-      const marksBeforeJson = JSON.stringify(graph.foldMarks ?? []);
       const marksBeforeKeys = new Map();
       for (const mark of marksBeforeList) {
-        const key = JSON.stringify(mark);
+        const key = foldMarkKey(mark);
         marksBeforeKeys.set(key, (marksBeforeKeys.get(key) ?? 0) + 1);
       }
       let result = await Promise.race([
@@ -4965,13 +4974,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "active-generation-changed", partial: true };
       }
       const marksNow = Array.isArray(graph.foldMarks) ? graph.foldMarks : [];
-      if (JSON.stringify(marksNow) !== marksBeforeJson) {
-        const remaining = new Map(marksBeforeKeys);
+      if (marksNow.length) {
         const newMarks = [];
         for (const mark of marksNow) {
-          const key = JSON.stringify(mark);
-          const count = remaining.get(key) ?? 0;
-          if (count > 0) remaining.set(key, count - 1);
+          const key = foldMarkKey(mark);
+          const count = marksBeforeKeys.get(key) ?? 0;
+          if (count > 0) marksBeforeKeys.set(key, count - 1);
           else newMarks.push(mark);
         }
         const overlap = newMarks.some((mark) => Number(mark?.seqStart) <= rangeEnd && Number(mark?.seqEnd) >= rangeStart);
@@ -5120,6 +5128,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           `chess-context: 离线补折基线已提交，但 delta 清理未确认（${written?.error ?? String(flushError ?? "unknown")}）；保留待全量写入`,
         );
       }
+      // 只有基线提交后才能补记。回调只持有会话 ID，不把折叠时的候选图写回。
+      if (applied.pendingUsage) this.#settleOfflineUsage(id, applied.pendingUsage);
       this.ctx.logger?.info?.(
         `chess-context: 离线补折完成 ${applied.marksAdded} 段（段 ${lastChunk.start}-${lastChunk.end}，` +
           `摘要 ${String(lastChunk.text ?? "").length} 字符${outcome.partial ? "，仍有缺口" : ""}）`,
@@ -5131,6 +5141,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         committed: true,
         baselineReplaced: fullSuccess || written?.baselineReplaced === true,
         usage: candidate.foldMarks?.at(-1)?.usage ?? null,
+        ...(expectedMark?.usagePending === true ? { usagePending: true } : {}),
       };
     } catch (error) {
       this.ctx.logger?.warn?.(`chess-context: 离线补折失败（不影响归档）：${String(error)}`);
@@ -5146,6 +5157,35 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         /* 解 pin 失败不许影响补折结局 */
       }
       if (claimed !== null) this._backfillInFlight.delete(claimed);
+    }
+  }
+
+  async #settleOfflineUsage(id, pending) {
+    try {
+      const receipts = await pending;
+      if (!this.acceptLateUsage || !receipts?.length) return;
+      const resident = this.graphs.get(id);
+      // 归档后可能已回收。冷读必须重放最新增量，不能仅凭基线重写。
+      const loaded = resident ? null : this.persist.load({ id, cwd: "" });
+      if (loaded?.repaired || loaded?.incomplete || loaded?.deltaUnreadable) return;
+      const graph = resident ?? loaded?.graph;
+      if (!this.#isGraphComplete(id, graph)) return;
+      let changed = false;
+      for (const { billingId, billedCalls, usage } of receipts) {
+        if (!billingId || !usage) continue;
+        const mark = graph.foldMarks?.find((m) => m?.usagePending === true && m.billingId === billingId);
+        if (!mark) continue;
+        Object.assign(mark, { billedCalls, usage });
+        delete mark.usagePending;
+        delete mark.billingId;
+        changed = true;
+      }
+      if (!changed) return;
+      if (!resident) this.graphs.set(id, graph);
+      this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
+      if (!resident) this.#releaseColdGraph(id, "late-usage");
+    } catch (error) {
+      if (this.acceptLateUsage) this.ctx.logger?.warn?.(`chess-context: 离线重试用量未能补记：${String(error)}`);
     }
   }
 

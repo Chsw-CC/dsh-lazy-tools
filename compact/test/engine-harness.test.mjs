@@ -3198,6 +3198,7 @@ export async function runAutoBackfillTickFixture({
   initialSegmentMs,
   config = {},
   entry = "auto",
+  runTick,
   profileProvider = "fixture-provider",
   profileModel = "fixture-model",
 } = {}) {
@@ -3316,7 +3317,7 @@ export async function runAutoBackfillTickFixture({
     if (initialSegmentMs !== undefined) engine._backfillSegMs = initialSegmentMs;
     let report;
     if (entry === "auto") {
-      report = await engine.runAutoBackfillOnce();
+      report = runTick ? await runTick(engine, graphDir) : await engine.runAutoBackfillOnce();
     } else {
       const session = makeSession({ id: specs[0].id });
       if (entry === "timeout") {
