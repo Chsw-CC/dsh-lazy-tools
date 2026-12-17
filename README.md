@@ -273,7 +273,11 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 在 DSH 0.3 的会话菜单选择「复制到模式…」，或输入 `/mode-copy <模式 id>`。输入 `/mode-copy` 可查看已注册的预设。新会话沿用宿主复制的消息和工具历史，使用目标预设。
 
-默认情况下，菜单会在副本落盘并挂回工作区后打开副本，等界面确认打开、再次核验副本和原会话进度后才归档原会话。打开失败或原会话已有新记录时保留原会话。复制超时可能已有副本，请先检查会话列表。关闭 `openNew` 或使用命令行时，复制核验和工作区挂载成功后按 `archiveOld` 归档，命令加 `--keep-old` 可单次保留原会话。
+默认保留原会话。菜单在副本落盘并挂回工作区后打开副本。复制超时可能已有副本，请先检查会话列表。
+
+只有显式设置 `archiveOld: true` 才尝试归档空闲的原会话，命令加 `--keep-old` 可单次保留。菜单默认等页面确认主视图已载入副本，再由服务端复核副本。确认来自已获授权的客户端，服务端无法独立验证页面显示。关闭 `openNew` 或使用命令时跳过页面确认。
+
+归档不会请求停止活动。插件在归档前后复核原会话，发现新增事件或归档后读取失败会尝试撤销归档。DSH 0.3.0-rc.3 不支持带事件序号的原子归档，期间短暂隐藏、进程退出或撤销失败都可能需要手工处理。此时请检查归档列表。副本只包含复制时的历史，后续消息仍在原会话中。
 
 此功能参考 [LZ-jun/dsh-purge-changer](https://github.com/LZ-jun/dsh-purge-changer)，只使用宿主已有的预设。缺少会话复制接口时，工具收纳和输出压缩仍可使用。
 
@@ -376,7 +380,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     hideOthers: true              # false = 只加工具箱、不收窄视图
     toolHints: true               # 按当前用户请求提示至多 3 个已收纳工具
     kifuTools: false              # 开启三层工具查询和棋谱摘要协作
-    archiveOld: true              # 核验副本成功后归档原会话
+    archiveOld: false             # 设为 true 才尝试归档空闲的原会话
     openNew: true                 # 从菜单复制后打开副本
     compressOutputs: true         # 设为 false 时禁用压缩与回看，面板无法覆盖
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536

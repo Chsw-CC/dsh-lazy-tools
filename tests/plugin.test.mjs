@@ -591,7 +591,7 @@ test('config schema keeps includePlugins volatile and accepts eager:false', () =
   const parsed = Config({})
   assert.equal(parsed.toolName, 'toolbox')
   assert.equal(parsed.autoEager, true)
-  assert.equal(parsed.archiveOld, true)
+  assert.equal(parsed.archiveOld, false)
   assert.equal(parsed.openNew, true)
   assert.equal(parsed.kifuTools, false)
   assert.equal(Config({ archiveOld: false, openNew: false }).archiveOld, false)

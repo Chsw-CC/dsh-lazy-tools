@@ -45,7 +45,7 @@ export interface Config {
    * applied to the next session's view.
    */
   includePlugins?: string[]
-  /** Archive the source Session after a successful, verified copy (default true). */
+  /** Try to archive an inactive source after a verified copy (default false). */
   archiveOld?: boolean
   /** Let the context menu switch to the copied Session after success (default true). */
   openNew?: boolean

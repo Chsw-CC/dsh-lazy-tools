@@ -52,6 +52,8 @@ function makeHost(overrides = {}) {
     async close() { calls.push(['sourceData.close']) },
   }
   const observation = {
+    source: overrides.prepared ? 'prepared' : 'live',
+    persistedEventCount: overrides.prepared ? persisted : undefined,
     header: sourceData.header,
     data: sourceData,
     [Symbol.dispose]() { calls.push(['observation.dispose']) },
@@ -136,6 +138,11 @@ function makeHost(overrides = {}) {
     async archiveSession(id, options) {
       calls.push(['archiveSession', id, options])
       if (overrides.archiveError) throw overrides.archiveError
+      overrides.duringArchive?.(sourceData)
+    },
+    async unarchiveSession(id) {
+      calls.push(['unarchiveSession', id])
+      if (overrides.undoError) throw overrides.undoError
     },
   }
   const services = {
@@ -208,7 +215,8 @@ test('copies through the official SessionData fork, verifies storage, then archi
     'observation.dispose',
     'createFromData', 'mount',
     'sessionData.open', 'verify.close',
-    'workspaces.list', 'attachSession', 'pinSession', 'archiveSession',
+    'workspaces.list', 'attachSession', 'pinSession',
+    'observeSession', 'observation.dispose', 'archiveSession', 'observeSession', 'observation.dispose',
   ])
   const create = host.calls.find(call => call[0] === 'createFromData')
   assert.deepEqual(create, [
@@ -216,7 +224,7 @@ test('copies through the official SessionData fork, verifies storage, then archi
     { provider: 'demo', model: 'chat', reasoningEffort: 'high' }, 'function',
   ])
   assert.deepEqual(host.calls.find(call => call[0] === 'archiveSession'), [
-    'archiveSession', 'session-old', { stopActivity: true },
+    'archiveSession', 'session-old', { stopActivity: false },
   ])
   const open = host.calls.find(call => call[0] === 'sessionData.open')
   assert.deepEqual(open, ['sessionData.open', result.sessionId, 'read'])
@@ -330,9 +338,39 @@ test('falls back to a read-only SessionData open and forks the persisted cut', a
   const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
   assert.equal(result.ok, true, result.reason)
   assert.equal(result.copiedEventCount, 3)
+  assert.equal(result.archived, true)
   const fork = host.calls.find(call => call[0] === 'fork')
   assert.equal(fork[2].at, 2)
   assert.ok(host.calls.some(call => call[0] === 'sourceData.close'))
+})
+
+test('direct archive refuses a changed source, prior archive or missing rollback', async () => {
+  for (const setup of [host => { host.registry.pinSession = async () => { host.sourceData.seq++ } },
+    host => { host.registry.archivedSessionIds = ['session-old'] }, host => { delete host.registry.unarchiveSession }]) {
+    const host = makeHost()
+    setup(host)
+    const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
+    assert.ok(result.ok && !result.archived && result.archiveReason)
+    assert.ok(!host.calls.some(([name]) => name === 'archiveSession' || name === 'unarchiveSession'))
+  }
+})
+
+test('restore the original on an archive race or unreadable tail and surface a rollback failure', async () => {
+  for (const scenario of ['changed', 'unreadable', 'undo']) {
+    const host = makeHost({
+      duringArchive(data) {
+        if (scenario === 'unreadable') host.services.sessionQuery.observeSession = async () => { throw new Error('offline') }
+        else data.seq++
+      },
+      undoError: scenario === 'undo' ? new Error('refused') : undefined,
+    })
+    host.registry.pinnedSessionIds = ['session-old']
+    const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
+    assert.ok(result.ok && !result.archived)
+    assert.match(result.archiveReason, scenario === 'undo' ? /撤销归档失败.*refused/ : /已撤销归档/)
+    assert.equal(host.calls.filter(([name]) => name === 'unarchiveSession').length, 1)
+    assert.equal(host.calls.some(([name, id]) => name === 'pinSession' && id === 'session-old'), scenario !== 'undo')
+  }
 })
 
 test('reports unsupported hosts before touching the source', async () => {
@@ -446,6 +484,31 @@ test('HTTP roster distinguishes a missing read from a successful empty list', as
   assert.equal(failed.body.error.code, 'modes-failed')
   const empty = await request(routeHost({ modes: [] }).routes, '/lazy-tools/api/modes', 'GET')
   assert.deepEqual(empty.body, { ok: true, value: { items: [] } })
+})
+
+test('menu keeps the original by default and cannot authorize archive via client flags', async () => {
+  for (const config of [{}, { openNew: false }]) {
+    const { host, routes } = routeHost({ config })
+    const post = input => request(routes, '/lazy-tools/api/mode-copy', 'POST', input)
+    const sessionId = 'session-old'
+    const { body: { value } } = await post({ sessionId, mode: 'writer', archiveOld: true })
+    assert.ok(value.archiveSkipped && !value.archiveAfterOpen)
+    assert.equal((await post({ sessionId, openedId: value.sessionId })).status, 409)
+    assert.ok(!host.calls.some(([name]) => name === 'archiveSession'))
+  }
+})
+
+test('menu ignores prepared read repairs and rolls back concurrent writes', async () => {
+  for (const prepared of [true, false]) {
+    const { host, routes } = routeHost(prepared ? { prepared, sourceSeq: 5, persisted: 3 } : { duringArchive(data) { data.seq++ } })
+    if (prepared) delete host.sourceData.persistedEventCount
+    const post = input => request(routes, '/lazy-tools/api/mode-copy', 'POST', input)
+    const sessionId = 'session-old'
+    const { body: { value } } = await post({ sessionId, mode: 'writer' })
+    assert.equal(value.copiedEventCount, 3)
+    assert.equal((await post({ sessionId, openedId: value.sessionId })).body.value.archived, prepared)
+    assert.equal(host.calls.some(([name]) => name === 'unarchiveSession'), !prepared)
+  }
 })
 
 test('menu only archives after one authenticated acknowledgement of the correct copy', async () => {
