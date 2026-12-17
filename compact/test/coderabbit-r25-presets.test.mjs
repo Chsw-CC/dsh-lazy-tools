@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildOverrideRows, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
-import { parseEngineBlock, patchEngineBlockConfigRaw, rewriteEngineNamesDetailed } from "../src/rooms/preset-format.mjs";
-import { healHomePatch, otherProfilesDefiningPresetUnderHome, planHomePatch } from "../src/rooms/user-patch.mjs";
+import { parseEngineBlock, patchEngineBlockConfigRaw, replaceEngineBlockRaw, rewriteEngineNamesDetailed } from "../src/rooms/preset-format.mjs";
+import { extractForeignRows, healHomePatch, otherProfilesDefiningPresetUnderHome, planHomePatch, splitTopLevelBlocks } from "../src/rooms/user-patch.mjs";
 
 export const tests = {};
 
@@ -57,6 +57,60 @@ tests["R25 先写 name 的引擎成员可新增及更新 config，仅改动成�
   t.eq(patchEngineBlockConfigRaw(next, { maxTokens: 4096 }), added);
   const configFirst = read("      - config: {}\n        id: gokifu-compact");
   t.eq(patchEngineBlockConfigRaw(configFirst, { maxTokens: 1 }).ok, false);
+};
+
+tests["R25 新增 config 后块标量的尾部空白及物理行尾逐字保留"] = (t) => {
+  const prefix = "- id: preset-x\n  config:\n    plugins:\n      - name: 'dsh-gokifu-compact/engine'\n        id: gokifu-compact\n";
+  for (const [header, tail, sibling = ""] of [
+    ["|+", "\n\n\n", "      - id: next\n"], [">+", "\n\n\n"], ["|", ""], ["!!str &n |2+", "\n              \n\n"],
+  ]) {
+    for (const eol of ["\n", "\r\n"]) {
+      const note = `        metadata:\n          note: ${header}\n            text${tail}`.replaceAll("\n", eol);
+      const source = prefix.replaceAll("\n", eol) + note + sibling.replaceAll("\n", eol);
+      const parsed = parseEngineBlock(source);
+      const patch = patchEngineBlockConfigRaw(parsed, { maxTokens: 4096 });
+      t.eq(patch.ok, true, header);
+      if (!patch.ok) continue;
+      const next = replaceEngineBlockRaw(source, parsed, patch.raw);
+      t.includes(next, note, header);
+      if (!sibling) t.ok(next.endsWith(note), header);
+      t.eq(next.replace(/        config:\r?\n          maxTokens: 4096[^\r\n]*\r?\n/, ""), source, header);
+      t.eq(parseEngineBlock(next).config.maxTokens, 4096);
+    }
+  }
+  const mixed = prefix + "        metadata:\r\n          note: |+\n            value\r\n\n";
+  const parsed = parseEngineBlock(mixed);
+  const added = patchEngineBlockConfigRaw(parsed, { maxTokens: 1024 });
+  t.ok(replaceEngineBlockRaw(mixed, parsed, added.raw).endsWith(mixed.slice(prefix.length)));
+  t.eq(parsed.rawMeta.reparse(added.raw.trimEnd()), null);
+  parsed.raw = parsed.raw.trimEnd();
+  t.eq(patchEngineBlockConfigRaw(parsed, { maxTokens: 1024 }).ok, false);
+};
+
+tests["R25 独占短横的根条目在首位和后续位置均阻止跨 profile 自愈"] = (t) => {
+  withHome((home, writeProfile, patch) => {
+    writeProfile("b", "- id: preset-other\n-\n  id: preset-x\n");
+    writeProfile("c", "- # root\r\n\r\n  # comment\r\n    name: demo\r\n    id: &p 'preset-x'\r\n");
+    writeProfile("d", "-\n  metadata:\n    id: preset-x\n    note: |+\n      -\n      id: preset-x\n  id: preset-other\n");
+    t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b", "c"]);
+    t.eq(healHomePatch({ home, profile: "a" }).reason, "self-conflict");
+    t.eq(fs.existsSync(patch), false);
+  });
+};
+
+tests["R25 独占短横预设可自愈、保留归属并排除同 ID 第三方行"] = (t) => {
+  const root = native.replace("- id:", "-\n  id:");
+  const mixed = `---\n- id: preset-other\n${root}- id: keep-me\n`;
+  t.eq(splitTopLevelBlocks(mixed).blocks.map((block) => block.start), [1, 2, 8]);
+  const plan = planHomePatch(mixed, "", { profile: "a" });
+  t.eq(plan.ids, ["preset-x"]);
+  t.includes(plan.next, "-\n  id: preset-x");
+  t.includes(plan.next, "- id: gokifu-compact");
+  t.notIncludes(plan.next, "keep-me");
+  t.eq(planHomePatch("", plan.next, { profile: "b" }).next, plan.next);
+  const foreignRows = [{ id: "preset-x", text: "-\n  id: preset-x\n  name: default" }];
+  t.eq(planHomePatch("-\n  id: preset-x\n", "", { foreignRows }).ids, []);
+  t.eq(extractForeignRows(planHomePatch("", "", { foreignRows }).next), foreignRows);
 };
 
 tests["R25 预设 ID 带锚点、标签或两者时仍拒绝跨 profile 覆盖"] = (t) => {

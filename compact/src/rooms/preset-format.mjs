@@ -264,6 +264,10 @@ export function replaceAllCompactionBlocks(text, blockLines) {
 
 /** 在保留原始换行符（含 CRLF）的文本里，按 parseEngineBlock 的行范围替换 raw。 */
 export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
+  return rewriteEngineLines(text, parsed, rewrittenRaw, false);
+}
+
+function rewriteEngineLines(text, parsed, rewrittenRaw, requireInsertion) {
   if (!parsed || typeof parsed.raw !== "string" || !Number.isInteger(parsed.rawStartLine) || !Number.isInteger(parsed.rawEndLine)) return null;
   const source = String(text);
   const matches = [...source.matchAll(/\r?\n/g)];
@@ -277,6 +281,22 @@ export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
   const end = offsetOf(parsed.rawEndLine);
   if (start === null || end === null || !(start <= end) || end > source.length) return null;
   const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(source) ? "\r\n" : "\n");
+  // 新增 config 仅插入新行，保留原文全部物理换行（含混合行尾和块标量的空行）。
+  const insertLine = parsed.rawMeta?.configInsertLine;
+  if (Number.isInteger(insertLine)) {
+    const before = parsed.raw.split("\n");
+    const after = rewrittenRaw.split("\n");
+    const count = after.length - before.length;
+    if (count > 0 && before.every((line, i) => line === after[i < insertLine ? i : i + count])) {
+      const boundary = matches[parsed.rawStartLine + insertLine - 1];
+      const at = boundary?.index ?? source.length;
+      const newline = boundary?.[0] ?? eol;
+      const added = after.slice(insertLine, insertLine + count).join(newline);
+      return source.slice(0, at) + newline + added + source.slice(at);
+    }
+  }
+  // 新增配置的校验不允许退回整块渲染，否则被删改的标量正文也可能通过重解析。
+  if (requireInsertion) return null;
   const rewritten = rewrittenRaw.replace(/\n/g, eol);
   const original = source.slice(start, end);
   // parsed.raw 自带的空白行/末尾换行属于块本体；原始区间比它多出的换行才是与下一项之间的分隔。
@@ -406,7 +426,8 @@ function parseMappingKeyContent(content) {
 const KEY_STYLES = Symbol("gokifu.presetKeyStyles");
 
 export function parseEngineBlock(text) {
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const source = String(text ?? "");
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
   // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
   // 以便 `config: |` 仍按不支持的写法报错。
   const tracker = createBlockScalarTracker();
@@ -418,6 +439,7 @@ export function parseEngineBlock(text) {
   });
   const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   let start = -1;
+  let memberIdIndex;
   let indent = "";
   let directFieldIndent = -1;
   const structuredMembers = findCompactionPluginMembers(lines);
@@ -426,6 +448,7 @@ export function parseEngineBlock(text) {
     const member = structuredMembers.members.find((item) => item.id === ENTRY_ID);
     if (member !== undefined) {
       start = member.startIndex;
+      memberIdIndex = member.idIndex;
       indent = (/^([ \t]*)/.exec(lines[start]) ?? ["", ""])[1];
       directFieldIndent = member.fieldIndent ?? indent.length + 2;
     } else {
@@ -593,18 +616,27 @@ export function parseEngineBlock(text) {
   const result = configError === null
     ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
     : { indent, raw, rawStartLine, rawEndLine, config, commentLines: [], configError };
+  const memberMissingConfig = configError === null && configHeaderLine < 0;
+  // 下一项前已有分隔换行，可直接续写。文件末尾可能是无终止换行的 | 或 |+，
+  // 此时在已定位的单行 id 后插入，绝不为末尾标量补换行。
+  const insertion = end < lines.length ? end : (memberIdIndex ?? start) + 1;
+  const configInsertLine = memberMissingConfig ? insertion - first : null;
   Object.defineProperty(result, "rawMeta", {
     value: {
       configHeaderLine: configHeaderLine < 0 ? -1 : configHeaderLine - first,
       configFieldIndent,
       configFieldOffsets,
       directFieldIndent,
-      memberMissingConfig: configError === null && configHeaderLine < 0,
+      memberMissingConfig,
+      configInsertLine,
       // 独立片段可能以 name 开头，还可能含有形似引擎的嵌套示例。放回原文后校验同一成员。
-      reparse(raw) {
-        const doc = [...lines.slice(0, first), raw, ...lines.slice(end)].join("\n");
+      reparse(candidate) {
+        if (memberMissingConfig && result.raw !== raw) return null;
+        const doc = rewriteEngineLines(source, result, candidate, memberMissingConfig);
+        if (doc === null) return null;
         const updated = parseEngineBlock(doc);
-        return updated?.rawStartLine === first && updated.raw === raw && updated.rawMeta.directFieldIndent === directFieldIndent
+        if (memberMissingConfig && updated?.rawMeta.configHeaderLine !== configInsertLine) return null;
+        return updated?.rawStartLine === first && updated.raw === candidate && updated.rawMeta.directFieldIndent === directFieldIndent
           ? updated : null;
       },
     },
@@ -625,8 +657,7 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
   if (meta.memberMissingConfig === true && Number.isInteger(meta.directFieldIndent) && meta.directFieldIndent >= 0) {
     // 引擎成员确实没有直接 config 键：在成员字段列追加 config 块及本次编辑字段。
     // 若原解析存在结构错误（如无法解码的已有 config 键），memberMissingConfig 为 false，仍走下方拒绝分支。
-    const entryLines = String(parsed.raw ?? "").replace(/\r\n/g, "\n").split("\n");
-    while (entryLines.length > 0 && entryLines.at(-1).trim() === "") entryLines.pop();
+    const entryLines = parsed.raw.split("\n");
     const keyIndent = " ".repeat(meta.directFieldIndent);
     const fieldIndent = " ".repeat(meta.directFieldIndent + 2);
     const addedFields = [];
@@ -636,7 +667,7 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
       const pad = " ".repeat(Math.max(1, 20 - key.length));
       addedFields.push(`${fieldIndent}${keyText}: ${formatScalar(value)}${note ? `${pad}# ${note}` : ""}`);
     }
-    entryLines.push(`${keyIndent}config:`, ...addedFields);
+    entryLines.splice(meta.configInsertLine, 0, `${keyIndent}config:`, ...addedFields);
     const addedRaw = entryLines.join("\n");
     const reparsedAdded = meta.reparse(addedRaw);
     if (reparsedAdded === null || reparsedAdded.configError) {
