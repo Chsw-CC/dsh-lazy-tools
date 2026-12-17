@@ -123,10 +123,12 @@ function parsePresetRowId(rest) {
 /** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
 function inspectPresetBlockId(blockLines) {
   const first = String(blockLines[0] ?? "");
-  const prefix = /^[ \t]*-[ \t]*/.exec(first);
+  const prefix = /^([ \t]*)-(?:[ \t]+|$)/.exec(first);
   if (prefix === null) return { foundKey: false, id: null };
-  const keyIndent = prefix[0].length;
-  for (let i = 0; i < blockLines.length; i += 1) {
+  // 独占短横后的首个非注释子行决定直接字段列，不能从嵌套 metadata 中取 id。
+  const standalone = /^(?:#.*)?$/.test(first.slice(prefix[0].length));
+  let keyIndent = standalone ? null : prefix[0].length;
+  for (let i = standalone ? 1 : 0; i < blockLines.length; i += 1) {
     let content;
     if (i === 0) {
       content = first.slice(keyIndent);
@@ -134,6 +136,8 @@ function inspectPresetBlockId(blockLines) {
       const raw = String(blockLines[i] ?? "");
       if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
       const lead = (/^[ \t]*/.exec(raw) ?? [""])[0].length;
+      if (lead <= prefix[1].length) break;
+      keyIndent ??= lead;
       if (lead !== keyIndent) continue;
       content = raw.slice(lead);
     }
@@ -148,7 +152,7 @@ function parsePresetBlockId(blockLines) {
   return inspectPresetBlockId(blockLines).id;
 }
 
-/** 把 YAML 文本切成顶层行块（每个 `- ` 开头的行是一个块的起点）。 */
+/** 只在第零列的序列指示符切块，允许独占短横，排除文档头及缩进的嵌套序列。 */
 export function splitTopLevelBlocks(text) {
   const LF = String.fromCharCode(10);
   const CR = String.fromCharCode(13);
@@ -158,7 +162,7 @@ export function splitTopLevelBlocks(text) {
   const blocks = [];
   let current = null;
   lines.forEach((line, index) => {
-    if (/^- /.test(line)) {
+    if (/^-(?:[ \t]|$)/.test(line)) {
       current = { start: index, end: index, lines: [line] };
       blocks.push(current);
     } else if (current !== null) {
