@@ -56,6 +56,7 @@ export const STOPPED_REASONS = Object.freeze({
   "no-log": "找不到会话日志",
   "empty-log": "日志为空",
   "no-range": "没有可折区间",
+  "input-budget": "输入预算未能容纳可折事件，保留缺口等待补折",
   "no-model": "拿不到模型",
   "inactive-context": "后台定时器拿不到宿主服务（等活跃回合）",
   "wrong-log": "按会话目录名找到的日志头身份不匹配（拒绝写错图）",

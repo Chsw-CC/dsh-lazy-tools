@@ -29,6 +29,7 @@ const KNOWN_STOPPED = {
   "no-log": "找不到会话日志",
   "empty-log": "日志为空",
   "no-range": "没有可折区间",
+  "input-budget": "输入预算不足，保留欠账",
   "no-model": "拿不到模型",
   // ★ C600：后台定时器里宿主服务容器是 inactive 的（真机：cannot get required service "llm"）
   //   ⇒ 这一轮**不折**，等活跃回合拿句柄再折。它不是"失败"，是"时机不对"。
