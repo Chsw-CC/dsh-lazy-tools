@@ -124,6 +124,7 @@ function makeHost(overrides = {}) {
     },
   }
   const registry = {
+    archivedSessionIds: [],
     list() {
       calls.push(['workspaces.list'])
       return overrides.workspaces ?? [workspace]
@@ -139,11 +140,13 @@ function makeHost(overrides = {}) {
     async archiveSession(id, options) {
       calls.push(['archiveSession', id, options])
       if (overrides.archiveError) throw overrides.archiveError
+      registry.archivedSessionIds = [id]
       overrides.duringArchive?.(sourceData)
     },
     async unarchiveSession(id) {
       calls.push(['unarchiveSession', id])
       if (overrides.undoError) throw overrides.undoError
+      registry.archivedSessionIds = []
     },
   }
   const services = {
@@ -343,6 +346,21 @@ test('falls back to a read-only SessionData open and forks the persisted cut', a
   const fork = host.calls.find(call => call[0] === 'fork')
   assert.equal(fork[2].at, 2)
   assert.ok(host.calls.some(call => call[0] === 'sourceData.close'))
+})
+
+test('an unchanged history cannot confirm an archive that another operation reversed', async () => {
+  for (const state of [[], undefined]) {
+    let decision
+    const host = makeHost({ duringArchive() {
+      decision = pendingArchive('session-old')
+      host.registry.archivedSessionIds = state
+    } })
+    const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
+    assert.equal(result.archived, false)
+    assert.match(result.archiveReason, /无法确认/)
+    assert.equal(await decision, false)
+    assert.ok(!host.calls.some(([name]) => name === 'unarchiveSession'))
+  }
 })
 
 test('embedded closeout waits for the final archive decision, including failed undo', async () => {
@@ -550,12 +568,14 @@ test('a direct copy waits for menu rollback and pin restoration only on the same
     return observe(...args)
   }
   host.registry.archiveSession = async () => {
+    host.registry.archivedSessionIds = [sessionId]
     failPostCheck = order.length === 0
     order.push('archive')
   }
   host.registry.unarchiveSession = async () => {
     undoStarted.resolve()
     await allowUndo.promise
+    host.registry.archivedSessionIds = []
     order.push('undo')
   }
   host.registry.pinSession = async id => { if (id === sessionId) order.push('repin') }
