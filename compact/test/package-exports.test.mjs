@@ -173,7 +173,10 @@ tests["C155 打包清单必须包含全部运行时文件（新增房间漏进 f
   // Windows 下 npm 是 .cmd，必须经 shell；用**单条命令字符串**避免 DEP0190（args+shell 已废弃）
   const packed = spawnSync("npm pack --dry-run --json", { cwd: REPO, encoding: "utf8", shell: true });
   t.eq(packed.status, 0, `npm pack --dry-run 必须成功：${String(packed.stderr ?? "").slice(0, 200)}`);
-  const info = JSON.parse(packed.stdout)[0];
+  // npm 10 返回数组，npm 12 以包名为键。
+  const manifest = JSON.parse(packed.stdout);
+  const info = Array.isArray(manifest) ? manifest[0] : manifest[PKG.name];
+  t.ok(Array.isArray(info?.files), `npm pack 缺少 ${PKG.name} 的文件清单`);
   const files = new Set(info.files.map((f) => f.path));
 
   // ① 关键运行时文件一个都不能少
