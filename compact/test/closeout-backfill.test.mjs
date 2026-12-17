@@ -234,36 +234,146 @@ tests["取消归档、恢复和收尾共用截止时间，慢归档完成后才�
   }
 };
 
-tests["取消归档超时后迟到的成功只还原一次，迟到的失败不触发还原"] = async (t) => {
+tests["取消归档超时仍隔离同一会话，迟到的成功或失败都不能重新归档"] = async (t) => {
   mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   try {
     for (const success of [true, false]) {
       const calls = [];
       const pending = Promise.withResolvers();
-      const report = backfillArchivedSessions({
+      const options = {
         items: [{ sessionId: "a" }], perItemMs: 100,
         registry: {
           archivedSessionIds: ["a"],
-          unarchiveSession: () => pending.promise,
+          unarchiveSession: () => { calls.push("unarchive"); return pending.promise; },
           archiveSession: id => calls.push(`restore:${id}`),
         },
-        resolveAgent: () => calls.push("unexpected resume"),
-        closeout: () => calls.push("unexpected closeout"),
-      });
+        resolveAgent: id => { calls.push("resume"); return { session: { id } }; },
+        closeout: () => { calls.push("closeout"); return { folded: true }; },
+      };
+      const report = backfillArchivedSessions(options);
       await nextTurn();
       mock.timers.tick(100);
       const result = await report;
       t.eq(result.failed, 1);
       t.eq(result.restored, 0);
       t.includes(result.results[0].error, "取消归档");
+      t.eq(result.results[0].archiveStatus, "unarchive-pending");
+      options.registry.archivedSessionIds = []; // 用户已启用该会话，旧请求仍在等待宿主回执
+      const retry = await backfillArchivedSessions(options);
+      t.includes(retry.results[0].error, "在途");
       if (success) pending.resolve();
       else pending.reject(new Error("late failure"));
       await nextTurn();
-      t.eq(calls, success ? ["restore:a"] : []);
+      t.eq(calls, ["unarchive"]);
+      t.eq((await backfillArchivedSessions(options)).done, 1, "宿主完成后可重新补账");
+      t.eq(calls, ["unarchive", "resume", "closeout"]);
     }
   } finally {
     mock.timers.reset();
   }
+};
+
+tests["归档清理有独立上限，超时后继续其他会话，迟到回执不改进度和计数"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    const pending = Promise.withResolvers();
+    const progress = [];
+    const calls = [];
+    const options = {
+      items: [{ sessionId: "a" }, { sessionId: "b" }], perItemMs: 100,
+      registry: {
+        archivedSessionIds: ["a", "b"],
+        unarchiveSession: id => calls.push(`start:${id}`),
+        archiveSession(id) { calls.push(`restore:${id}`); if (id === "a") return pending.promise; },
+      },
+      resolveAgent: id => ({ session: { id } }),
+      closeout: () => ({ folded: true }),
+      onProgress: row => progress.push(row.archiveStatus),
+    };
+    const report = backfillArchivedSessions(options);
+    await nextTurn();
+    mock.timers.tick(99);
+    await nextTurn();
+    t.eq(progress, []);
+    mock.timers.tick(1);
+    await nextTurn();
+    t.eq(progress, ["restore-pending", "restored"]);
+    const result = await Promise.race([report, nextTurn()]);
+    t.ok(result, "归档清理超时后批次必须返回");
+    if (!result) return;
+    t.eq([result.done, result.folded, result.restored], [2, 2, 1]);
+    t.includes(result.results[0].archiveError, "超时");
+    const repeat = { ...options, items: [{ sessionId: "a" }], onProgress: undefined };
+    t.includes((await backfillArchivedSessions(repeat)).results[0].error, "在途");
+    t.eq(calls, ["start:a", "restore:a", "start:b", "restore:b"]);
+    pending.resolve();
+    await nextTurn();
+    t.eq(result.results[0].archiveStatus, "restore-pending");
+    t.eq(result.restored, 1);
+    t.eq(progress.length, 2);
+    t.eq((await backfillArchivedSessions(repeat)).restored, 1);
+  } finally {
+    mock.timers.reset();
+  }
+};
+
+tests["归档迟到失败仍释放在途标记，用户补账期间置顶的会话不再归档"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    const pending = Promise.withResolvers();
+    let restores = 0;
+    const registry = {
+      archivedSessionIds: ["a"], pinnedSessionIds: [],
+      unarchiveSession() { registry.archivedSessionIds = []; },
+      archiveSession() { restores++; return pending.promise; },
+    };
+    const options = {
+      items: [{ sessionId: "a" }], registry, perItemMs: 100,
+      resolveAgent: id => ({ session: { id } }),
+      closeout: () => { throw new Error("fold failed"); },
+    };
+    const report = backfillArchivedSessions(options);
+    await nextTurn();
+    mock.timers.tick(100);
+    await nextTurn();
+    pending.reject(new Error("late refusal"));
+    await nextTurn();
+    const result = await report;
+    t.eq(result.results[0].error, "fold failed");
+    t.eq(result.results[0].archiveStatus, "restore-pending");
+    registry.archivedSessionIds = ["a"];
+    const retry = await backfillArchivedSessions({
+      ...options, closeout: () => { registry.pinnedSessionIds = ["a"]; return { folded: true }; },
+    });
+    t.eq(retry.done, 1);
+    t.eq(retry.restored, 0);
+    t.includes(retry.results[0].archiveError, "置顶");
+    t.eq(restores, 1);
+  } finally {
+    mock.timers.reset();
+  }
+};
+
+tests["归档被宿主拒绝时保留折叠结果，等待期间用户已启用的下一项不做归档往返"] = async (t) => {
+  const calls = [];
+  const registry = {
+    archivedSessionIds: ["a", "b"],
+    unarchiveSession: id => calls.push(`start:${id}`),
+    archiveSession(id, options) {
+      calls.push(`restore:${id}:${options.stopActivity === true}`);
+      throw new Error("active");
+    },
+  };
+  const result = await backfillArchivedSessions({
+    items: [{ sessionId: "a" }, { sessionId: "b" }], registry,
+    resolveAgent: id => ({ session: { id } }),
+    closeout: () => { registry.archivedSessionIds = []; return { folded: true }; },
+  });
+  t.eq(calls, ["start:a", "restore:a:false"]);
+  t.eq(result.results[0].archiveStatus, "restore-failed");
+  t.eq(result.results[0].archiveError, "active");
+  t.eq(result.results[0].folded, true);
+  t.eq(result.restored, 0);
 };
 
 tests["C216 没接 registry 时退化成「只 resume 不收归档状态」：不假装自己能还原"] = async (t) => {

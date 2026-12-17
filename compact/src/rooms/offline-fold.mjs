@@ -1803,7 +1803,7 @@ export async function runOfflineFold({
   return { chunks, coveredStart, coveredEnd, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
-/** 手工与自动路径共用：只数 collectMessages 判定为可折、且落在欠账区间内的事件。 */
+/** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */
 export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }) {
   const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart }).messages;
   const foldableSeqs = [];
@@ -1826,9 +1826,8 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   }
   const logEndedBeforeRangeEnd = Number.isFinite(logEnd) && logEnd < rangeEnd;
   const missingFrom = logEndedBeforeRangeEnd ? Math.max(rangeStart, logEnd + 1) : undefined;
-  const uncoveredTail = tailSeqs.length > 0
-    ? tailSeqs.length
-    : logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - missingFrom + 1) : 0;
+  const missingSpan = logEndedBeforeRangeEnd ? Math.max(0, rangeEnd - missingFrom + 1) : 0;
+  const uncoveredTail = tailSeqs.length + missingSpan;
   // ★ T75（P0）：**条数与坐标必须分开承载**。
   //   旧写法只回条数，调用方再拿 `from + events - 1` 当 seq 终点 —— 混合非消息事件时
   //   （可折消息在 seq 1/3/5，中间夹着 turn/start 等）会把窗口算成 [1,3]，**seq5 永久漏折**。
