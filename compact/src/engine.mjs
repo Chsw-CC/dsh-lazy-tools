@@ -38,7 +38,7 @@ import {
 import { createWorldTracker } from "./rooms/world.mjs";
 import { isCheckpointSource, normalizeRange, planFold } from "./rooms/fold-planner.mjs";
 import { debtOfGraph, closeoutSettles, listDebts, rankDebts } from "./rooms/closeout-backfill.mjs";
-import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeoutExceedsLimit, planCloseoutChunks, planChunkedCloseout, runChunkedCloseout, applyCloseoutOutcome} from "./rooms/closeout-plan.mjs";
+import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeoutExceedsLimit, closeoutTargets, advanceGap, planCloseoutChunks, planChunkedCloseout, runChunkedCloseout, applyCloseoutOutcome} from "./rooms/closeout-plan.mjs";
 import { renderFacts, danglingStats, estimateTokens, collectConstraints } from "./rooms/ledger.mjs";
 import { measureFoldQuality, sanitizeSummaryIds } from "./rooms/fold-quality.mjs";
 import { buildChessInstruction, extractConstraintsBlock, parseFactGuardEnvelope, renderFactGuardedSummary } from "./rooms/facts-prompt.mjs";
@@ -322,15 +322,14 @@ async function runWithTransportRetry({
   throw new Error("chess-context: TRANSPORT retry exhausted without a terminal result");
 }
 
-/** 把补账的实测段耗时 / deadline / 日志接到纯重试循环；调用体内只留这一行，守住 C572 的 TDZ 窗口。 */
-/** 取消后等待宿主确认在线操作已结束（不再提交）；超时未确认返回 false，调用方不得启动离线回退。 */
+/** 取消后保留宿主的实际结果（含宽限期内的成功提交）。null 表示仍未结束，禁止离线回退。 */
 async function waitForCancellation(work, graceMs = 1500) {
   let timer = null;
   try {
     return await Promise.race([
-      work.then(() => true, () => true),
+      work,
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(false), graceMs);
+        timer = setTimeout(() => resolve(null), graceMs);
         timer?.unref?.();
       }),
     ]);
@@ -339,6 +338,7 @@ async function waitForCancellation(work, graceMs = 1500) {
   }
 }
 
+/** 把补账的实测段耗时 / deadline / 日志接到纯重试循环；调用体内只留这一行，守住 C572 的 TDZ 窗口。 */
 async function retryOfflineSummary(engine, call, deadline) {
   return runWithTransportRetry({
     call,
@@ -2745,6 +2745,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     let folded = false;
     let foldError = null;
     let chunkedEvidence = null;
+    let newMark = null;
     let attemptedFold = false;
     let foldWroteCloseout = false;
     if (this.chess.closeoutFold !== false && eventsSinceLastFold >= (this.chess.closeoutMinEvents ?? 40)) {
@@ -2760,7 +2761,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const afterLastMark = JSON.stringify((g.foldMarks ?? []).at(-1) ?? null);
         const resultFolded = Number(result?.folded) > 0 || result?.folded === true;
         // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
-        folded = resultFolded || beforeLastMark !== afterLastMark;
+        if (beforeLastMark !== afterLastMark) newMark = g.foldMarks?.at(-1);
+        folded = resultFolded || !!newMark;
         foldWroteCloseout = JSON.stringify(g.closeout ?? null) !== beforeCloseout;
         // 分段折叠不写 foldMark，必须保留已折范围和计划外的剩余区间一起结算。
         if (result?.tier === "chunked") chunkedEvidence = result;
@@ -2784,7 +2786,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       carried.folded = folded ? 1 : 0;
       for (const key of ["chunkedFolded", "chunkedChunks", "foldOffline"]) delete carried[key];
       if (folded && !chunkedEvidence) {
-        const debt = debtOfGraph(g);
+        if (newMark) {
+          const covered = [{ start: newMark.seqStart, end: newMark.seqEnd }];
+          advanceGap(carried, "offlineUncoveredTail", covered, false);
+        }
+        const debt = debtOfGraph({ ...g, closeout: carried });
         // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账。
         if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0 || (carried.partial && debt.tail > 0)) {
           carried.partial = true;
@@ -3360,28 +3366,27 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     } catch {
       this._lastSummaryInstructionTokens = undefined;
     }
-    this._lastSummaryChars = summary.reduce((n, b) => n + String(b.text ?? "").length, 0);
-    this._lastSummaryText = summary.map((b) => String(b.text ?? "")).join("\n");
     // ★ C458：**提示词挡不住的东西用代码挡**。C455 把「只能引用事实块里的 id」写成无条件规则，
     //   重启后第一次折叠仍然编了 34 个（连续编号 n3634,n3635,… —— 正是明禁的写法）。
     //   这里把「折叠时还不存在 / 图里没有」的 id 换成 n? / e?：checkpoint 不再指向不存在的实体。
     {
-      const cleaned = sanitizeSummaryIds(this._lastSummaryText ?? "", g, range);
-      if (cleaned.removed.length > 0) {
-        for (let i = 0; i < modelSummaryBlockCount && i < summary.length; i += 1) {
-          const block = summary[i];
-          if (block?.type !== "text") continue;
-          block.text = sanitizeSummaryIds(String(block.text ?? ""), g, range).text;
-        }
-        this._lastSummaryText = summary.map((b) => String(b.text ?? "")).join("\n");
-      } else {
-        this._lastSummaryText = cleaned.text;
+      const removed = [];
+      let checked = 0;
+      for (let i = 0; i < modelSummaryBlockCount; i += 1) {
+        const block = summary[i];
+        if (block?.type !== "text") continue;
+        const cleaned = sanitizeSummaryIds(String(block.text ?? ""), g, range);
+        if (cleaned.removed.length) block.text = cleaned.text;
+        for (const id of cleaned.removed) removed.push(id);
+        checked += cleaned.checked;
       }
-      this._lastSummarySanitized = cleaned.removed.length > 0 ? cleaned.removed : [];
+      this._lastSummaryText = summary.map((b) => String(b.text ?? "")).join("\n");
+      this._lastSummaryChars = summary.reduce((n, b) => n + String(b.text ?? "").length, 0);
+      this._lastSummarySanitized = removed;
       // ★ C482：`sanitizedIds: 0` 有两种截然不同的含义 ——「检查过，没毛病」与「根本没检查」。
       //   真机 c0a5847a 那次：`sanitizedIds: 0`，但 quality 里仍列出 20 个「更晚实体」——
       //   说明那次 **range 是 null，清洗直接返回了原文本**（checked=0），却被记成 0 个改动。
-      this._lastSummarySanitizeChecked = Number(cleaned.checked) || 0;
+      this._lastSummarySanitizeChecked = checked;
       // ★ C483：把**用的哪个 range** 也记下来。C482 只能看出"清洗没动手"，
       //   看不出"是 range 为空"还是"文本里真没有 id"——下一次直接看这个字段。
       this._lastSummarySanitizeRange =
@@ -3666,14 +3671,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 }
               })();
               const raced = await Promise.race([regionWork, timeout]);
-              if (raced === "timeout") {
-                // 超时只结束等待不够：必须等宿主确认本次 compactRegion 不会再提交，未确认则禁止离线回退。
-                const confirmed = await waitForCancellation(regionWork);
-                if (!confirmed) chunkOfflineFallbackAllowed = false;
-                throw Object.assign(new Error(confirmed ? "chunk timeout" : "chunk timeout: host commit unconfirmed"), { code: "CHUNK_TIMEOUT" });
+              const settled = raced === "timeout" ? await waitForCancellation(regionWork) : raced;
+              if (settled === null) {
+                chunkOfflineFallbackAllowed = false;
+                throw Object.assign(new Error("chunk timeout: host commit unconfirmed"), { code: "CHUNK_TIMEOUT" });
               }
-              if (!raced.ok) throw raced.error;
-              const out = raced.value;
+              if (!settled.ok) {
+                if (raced === "timeout") throw Object.assign(new Error("chunk timeout", { cause: settled.error }), { code: "CHUNK_TIMEOUT" });
+                throw settled.error;
+              }
+              const out = settled.value;
+              if (raced === "timeout") {
+                // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。
+                chunkOfflineFallbackAllowed = out?.folded === false;
+                if (out?.folded === true || (out?.shadowedRange?.start === start && out.shadowedRange.end === end)) return out;
+              }
               const g1 = (() => {
                 try {
                   return this.#graph(foldSession);
@@ -3687,6 +3699,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               // ② 图的 foldCount 涨了（单段路径）。**不再看全局计数差**。
               const stamped = afterStamp === true && beforeStamp === false;
               if (afterFolds === beforeFolds && stamped === false) {
+                if (Number(this.ledgerBudget?.externalFolds ?? 0) > beforeExternal) {
+                  this.ctx.logger?.debug?.(`chess-context: 外部折叠计数变化，但未找到本段 ${start}-${end} 的提交凭据`);
+                }
                 return { folded: false, skipped: "no-op" };
               }
               return out;
@@ -3732,14 +3747,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     }
     // ★ C557：**单段路径也要"折了才算折了"**。彩排测试（C557）发现：`compactIfNeeded` 返回一个
     //   非空对象（哪怕它其实什么都没做）就会被算成 `folded: true` —— 与 C531 在分段路径上修的是同一个洞。
-    //   这里折之前记一次 foldMarks 条数，折完再比对。
-    const marksBefore = (() => {
+    //   折痕达到保留上限后新增也不改变长度，所以对比最后一条折痕。
+    const lastMark = () => {
       try {
-        return (this.#graph(this.#asAgent(target)?.session ?? target)?.foldMarks ?? []).length;
+        return this.#graph(this.#asAgent(target)?.session ?? target)?.foldMarks?.at(-1) ?? null;
       } catch {
-        return null;
+        return undefined;
       }
-    })();
+    };
+    const markBefore = lastMark();
     const controller = new AbortController();
     const work = (async () => {
       try {
@@ -3759,18 +3775,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     });
     try {
       const raced = await Promise.race([work, timeout]);
-      const result = raced === "timeout" ? "timeout" : raced.ok ? raced.value : null;
-      if (result === "timeout") this.ctx.logger?.warn?.(`chess-context: 归档收尾折叠超时（${limitMs}ms），已放弃本次收尾`);
-      else if (result !== null && result !== undefined) this.ctx.logger?.info?.("chess-context: 归档收尾折叠完成");
+      const settled = raced === "timeout" ? await waitForCancellation(work) : raced;
+      if (settled === null) return { tier: "single", skipped: "timeout", hostUnconfirmed: true };
+      const result = settled.ok ? settled.value : null;
       // ★ C501：**超时也不该直接放弃**。在线折叠撞 90s 预算时，日志仍在磁盘上 ——
       //   但必须先等宿主确认取消后的在线调用不会再提交，否则离线回退会与迟到写入双写。
-      if (result === "timeout") {
-        const confirmed = await waitForCancellation(work);
-        if (!confirmed) return { tier: "single", skipped: "timeout", hostUnconfirmed: true };
+      const markAfter = lastMark();
+      if (raced === "timeout" && markAfter && markAfter !== markBefore) return result ?? { tier: "single", folded: true };
+      if (raced === "timeout" && result == null) {
+        this.ctx.logger?.warn?.(`chess-context: 归档收尾折叠超时（${limitMs}ms），已放弃本次收尾`);
         const offline = await this.#tryOfflineCloseout(target, "timeout");
         if (offline !== null) return offline;
         return { tier: "single", skipped: "timeout" };
       }
+      if (result != null) this.ctx.logger?.info?.("chess-context: 归档收尾折叠完成");
       // ★ C517：**折叠抛错也要试离线**。真机 c460d468：`compactRegion: start seq 496 not found in surface`
       //   —— 归档恢复后 surface 里没有这段，在线折叠永远失败；而离线补折读的是**日志**，正好能救。
       if (result !== null && result !== undefined && typeof result === "object" && typeof result.error === "string" && result.error !== "") {
@@ -3778,18 +3796,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         if (offline !== null) return offline;
       }
       // ★ C557：单段路径的"空转"判定 —— 调用了但 foldMarks 一条没多 ⇒ 当没折，转离线
-      if (marksBefore !== null && result !== null && result !== undefined) {
-        const marksAfter = (() => {
-          try {
-            return (this.#graph(this.#asAgent(target)?.session ?? target)?.foldMarks ?? []).length;
-          } catch {
-            return marksBefore;
-          }
-        })();
-        if (marksAfter === marksBefore) {
-          const offline = await this.#tryOfflineCloseout(target, "no-op");
-          if (offline !== null) return offline;
-        }
+      if (markBefore !== undefined && markAfter === markBefore && result != null) {
+        const offline = await this.#tryOfflineCloseout(target, "no-op");
+        if (offline !== null) return offline;
       }
       // ★ C474：null 不等于"没东西可折" —— 把 skip 原因一起带回去，让 closeout 能说清
       if (result === null || result === undefined) {
@@ -4614,16 +4623,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const logCandidates = Array.isArray(providedLogCandidates) ? providedLogCandidates : findSessionLogExactCandidates(home, id);
       if (logCandidates.length === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-log", partial: true };
       const debt = debtOfGraph(graph);
-      // ★ C572（审核发现）：**有前段缺口时要从缺口起点开始**，不是从 lastFoldSeq+1。
-      //   否则第一次「尾巴优先」的折叠把 lastFoldSeq 推到接近 maxSeq 之后，
-      //   前面那段缺口就再也够不到（gap 永远清不掉，欠账永远在）。
-      const gapFrom = Number(debt?.gap?.from ?? 0);
-      const hasGapFrom = Number.isFinite(gapFrom) && gapFrom > 0;
-      const rangeStart = hasGapFrom
-        ? gapFrom
-        : debt.lastFoldSeq === null || debt.lastFoldSeq === undefined
-          ? 1
-          : Number(debt.lastFoldSeq) + 1;
+      // 与在线分段共用剩余区间。compactRegion 只写 chunkedThrough，最后一条折痕可能远早于它。
+      const { targets, resume } = closeoutTargets(debt, graph.closeout);
+      if (!targets.length) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
+      const rangeStart = targets[0].from;
       // ★ C575（第二轮复核 P1）：**有缺口时范围要夹到缺口末端**。
       //   否则 `fromHead` 从头向前填，会把缺口**之后已经折过的尾巴**一起塞进同一个 prompt：
       //   实测 gap{from:21,events:30} + 已有 mark[51,100] ⇒ 本次 chunk = [21,100]，重叠 50 个事件、
@@ -4637,7 +4640,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
         ? gapEndReal
         : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
-      const rangeEndRaw = Number(debt.maxSeq) || 0;
+      // 在线已覆盖的前缀把小缺口和尾债隔开时，即使缺口小于门槛也不能跨过它合并。
+      const rangeEndRaw = resume ? Math.min(debt.maxSeq, targets[0].end) : debt.maxSeq;
       // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
       //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
       //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
@@ -4996,6 +5000,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         provider: target0.provider,
         model: target0.model,
       });
+      // 一次只补一个连续区间。填完独立前段后仍须保留在线游标，下一轮才能接着补尾段。
+      if (resume && targets.length > 1) {
+        candidate.closeout.partial = true;
+        outcome.partial = true;
+      } else if (!applied.partial) {
+        delete candidate.closeout.chunkedThrough;
+      }
       const lastChunk = result.chunks[result.chunks.length - 1];
       const expectedMark = candidate.foldMarks?.at(-1);
       const sameFoldMark = (mark) =>

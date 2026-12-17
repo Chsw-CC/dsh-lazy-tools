@@ -66,7 +66,7 @@ export function planCloseoutChunks({
 }
 
 // 宿主区间首尾都包含。先取并集再分段，独立的前段缺口和尾段不合并。
-function closeoutTargets(debt, closeout) {
+export function closeoutTargets(debt, closeout) {
   const ranges = [];
   const addGap = (gap) => {
     const from = Number(gap?.from ?? gap?.start);
@@ -223,8 +223,8 @@ export function recentFoldP90(marks, window = 20) {
   return foldDurationStats(list.map((m) => m?.ms)).p90;
 }
 
-// 只扣掉连续覆盖缺口起点的成功段，避免跨过未折的部分。老尾债没有坐标，只能按全部完成结算。
-function advanceGap(next, key, covered, complete) {
+// 从缺口两端扣除连续覆盖的成功段，不能越过未折的部分。老尾债没有坐标，只能按全部完成结算。
+export function advanceGap(next, key, covered, complete) {
   const gap = next[key];
   if (!(gap?.events > 0)) return;
   const from = Number(gap.from ?? gap.start ?? (key === "offlineUncoveredHead" ? 1 : NaN));
@@ -232,10 +232,17 @@ function advanceGap(next, key, covered, complete) {
     if (complete) delete next[key];
     return;
   }
-  const end = Number(gap.end ?? gap.to ?? (from + Number(gap.events) - 1));
+  let end = Number(gap.end ?? gap.to ?? (from + Number(gap.events) - 1));
+  const originalEnd = end;
   let cursor = from;
   let events = Number(gap.events);
   for (const chunk of covered) {
+    if (!Number.isFinite(chunk.start) || !Number.isFinite(chunk.end) || chunk.end < chunk.start) continue;
+    if (chunk.start > cursor && chunk.start <= end && chunk.end >= end) {
+      events -= Math.min(chunk.events ?? Infinity, end - chunk.start + 1);
+      end = chunk.start - 1;
+      continue;
+    }
     if (chunk.start > cursor || chunk.end < cursor) continue;
     if (chunk.end >= end) {
       delete next[key];
@@ -244,7 +251,7 @@ function advanceGap(next, key, covered, complete) {
     events -= Math.min(chunk.events ?? Infinity, chunk.end - cursor + 1);
     cursor = chunk.end + 1;
   }
-  if (cursor > from) next[key] = { from: cursor, end, events: Math.max(1, events) };
+  if (cursor > from || end < originalEnd) next[key] = { from: cursor, end, events: Math.max(1, events) };
 }
 
 /**
