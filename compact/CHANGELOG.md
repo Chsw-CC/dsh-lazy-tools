@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C736 | 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作 |
 | C735 | CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固 |
 | C734 | CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验 |
 | C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
@@ -663,6 +664,12 @@
 # 更新记录
 
 ## 未发布
+
+### C736 · 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作
+
+- 新增房间 `lazy-recall.mjs`：只读消息文本、零外部依赖地解析 `[lazy-tools: … full output: …({action:"recall",query:"<24hex>"})]` 回看 footer（兼容 `run_code` 嵌套的 `tools.` 目标），按 query 去重保留最近 8 条，机械追加到规则摘要与模型摘要；模型已保留的同条 footer 不重复，无 footer 时输出逐字不变。
+- 上限 `LAZY_RECALL_MAX_REFS=8` 与根仓库 `lib/compression.js` 的 `MAX_RECALL_REFS` 对齐，根仓库 `tests/compact-cooperation.test.mjs` 钉住双方契约、去重与超限说明；子项目保留独立安装与完整测试。
+- **测试**：全量 **2774 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）；九门禁复查。
 
 ### C735 · CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固
 
