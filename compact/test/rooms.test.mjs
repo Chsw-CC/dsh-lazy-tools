@@ -40,12 +40,6 @@ const ROOMS = {
     allowed: [],
     forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
   },
-  "lazy-recall": {
-    // 与 dsh-lazy-tools 协作：只读消息文本里的回看 footer，机械追加到摘要；零外部依赖。
-    file: "lazy-recall.mjs",
-    allowed: [],
-    forbid: [/^@deepseek-ai\//, /(^|\/)engine(\.mjs)?$/, /(^|\/)scripts\//, /(^|\/)lib\//],
-  },
   "preset-format": {
     file: "preset-format.mjs",
     allowed: ["./yaml-block-scalar.mjs"],
@@ -323,7 +317,7 @@ export function specifiersOf(text) {
   const namespace = String.raw`\*${ws}(?:as${ws}${ident})?`;
   const clause = String.raw`(?:${ident}${ws},${ws}${named}|${named}|${ident}${ws},${ws}${namespace}|${namespace}|${ident})`;
   const fromRe = new RegExp(
-    String.raw`(?:^|\n)[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
+    String.raw`(?:^|\n)(?:\uFEFF)?[ \t]*(?:import|export)${ws}(?:(?:type)${ws})?(?:${clause})${ws}from${ws}["']([^"']+)["']`,
     "gu",
   );
   // import "spec"
@@ -627,6 +621,9 @@ export const tests = {
     const specs = specifiersOf(multilineSource);
     t.eq(JSON.stringify(specs), JSON.stringify(["@deepseek-ai/dsh-host-internal", "./local.mjs"]), "多行静态 import/export 必须完整抽出说明符");
     t.ok((ROOMS["config-schema"]?.forbid ?? []).some((re) => re.test(specs[0])), "零依赖房间的 forbid 规则必须能拦住多行导入的宿主内部模块");
+    const bomSource = `\uFEFFimport x from "../scripts/install.mjs";\n`;
+    t.eq(specifiersOf(bomSource), ["../scripts/install.mjs"], "文件开头有 UTF-8 BOM 时仍须抽出首行静态 import");
+    t.eq(specifiersOf(bomSource.slice(1)), ["../scripts/install.mjs"], "无 BOM 对照同样能抽出首行静态 import");
   },
 
   "门禁①（A3-2-fix）：src/ 顶层只允许 engine.mjs / ui.mjs —— 已删的 8 个门面不许复活"(t) {
@@ -661,8 +658,8 @@ export const tests = {
     // 契约最终路径集合：11 个房间（顺序无关）
     t.eq(
       Object.keys(ROOMS).sort(),
-      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "lazy-recall", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "offline-tool-guard", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "yaml-block-scalar", "zstd-log"],
-      "房间集合必须与契约 40 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
+      ["backfill-route", "backfill-state", "build-stamp", "closeout-backfill", "closeout-plan", "config-schema", "fact-guard", "facts-prompt", "fold-planner", "fold-quality", "fold-stats", "foreign-presets", "guard-source", "hot-inject", "keeper", "kifu-model", "kifu-persist", "ledger", "ledger-budget", "loop-guard", "manual-compact", "migrate", "node-docs", "offline-fold", "offline-tool-guard", "preset-format", "profile-io", "query-recall", "retry-policy", "skip-stats", "summary-error", "summary-text", "tool-value-facts", "touched-files", "user-patch", "user-route", "verify", "world", "yaml-block-scalar", "zstd-log"],
+      "房间集合必须与契约 39 个一致（C339 closeout-plan；C306 profile-io；P6C-2 migrate；task-174 manual-compact；2026-11-01 touched-files 与 fold-quality；2026-11-02 user-patch 与 build-stamp；C216 closeout-backfill；C668 user-route）",
     );
     // 判据自检
     t.eq(roomPathViolations({ world: { file: "worldx.mjs" } }), ["world: file=worldx.mjs（契约要求 world.mjs）"], "file 名不符必须被检出");

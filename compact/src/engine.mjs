@@ -41,11 +41,11 @@ import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeout
 import { renderFacts, danglingStats, estimateTokens, collectConstraints } from "./rooms/ledger.mjs";
 import { measureFoldQuality, sanitizeSummaryIds } from "./rooms/fold-quality.mjs";
 import { buildChessInstruction, extractConstraintsBlock, parseFactGuardEnvelope, renderFactGuardedSummary } from "./rooms/facts-prompt.mjs";
-import { extractLazyRecallRecords, renderLazyRecallBlock, appendLazyRecallBlock } from "./rooms/lazy-recall.mjs";
 // ★ AX-06（2026-11-07）：事实守卫（K-26 实验线）。只在 `factGuard:true` 时被调用；
 //   默认 false ⇒ 下面的 summarize 一行都不走它（零解析、零裁决）。冷代码、零模型调用。
 import { guardModelOutput } from "./rooms/fact-guard.mjs";
 import { isValueFact } from "./rooms/tool-value-facts.mjs";
+import { githubReadShaped } from "./rooms/tool-value-facts.mjs";
 import { SCHEMA, BASE_KEYS as BASE_KEY_LIST, resolveConfig } from "./rooms/config-schema.mjs";
 import { createFsPort, createPersistStore, graphRoot, sessionPaths } from "./rooms/kifu-persist.mjs";
 // ★ C668：会话级「棋路」容器。**只在归档收尾时落盘**（不进上下文、不进热清单、不调模型）。
@@ -1322,7 +1322,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const before = lowerBoundSeq(start);
           const expectedFrom = before > 0 ? nodesBySeq[before - 1].id : null;
           const currentFrom = edge.from ?? null;
-          if (currentFrom !== expectedFrom) {
+          // 只修复历史缺失造成的临时起点（空起点或已不存在的节点）；已正确记录的实时前驱
+          // 可能来自 step/end 的合法状态置换，不能按节点时间顺序覆盖。
+          const fromMissing = currentFrom === null || g.nodes?.[currentFrom] === undefined;
+          const provisional = edge.provisionalFrom === true;
+          if ((fromMissing || provisional) && currentFrom !== expectedFrom) {
             edge.from = expectedFrom;
             markEdgeDirty(g, edgeId);
             changed += 1;
@@ -1359,7 +1363,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const callInfo = st.callInfo instanceof Map ? st.callInfo.get(callId) : undefined;
         const toolName = (st.toolNameByCall instanceof Map ? st.toolNameByCall.get(callId) : undefined) ?? callInfo?.name;
         if (typeof toolName === "string" && toolName !== "") item.name = toolName;
-        if (callInfo && callInfo.args !== undefined) item.args = callInfo.args;
+        if (callInfo && Object.prototype.hasOwnProperty.call(callInfo, "args")) {
+          item.readShaped = githubReadShaped(toolName, callInfo.args);
+        } else if (typeof callInfo?.readShaped === "boolean") {
+          item.readShaped = callInfo.readShaped;
+        }
         handoffEntries.push(item);
         handoffSeenEdges.add(edgeId);
       }
@@ -1784,6 +1792,33 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         } else if (logWrongIdentity) {
           this.ctx.logger?.warn?.(`chess-context: 历史日志头身份不匹配或缺失，拒绝回放并保留待补状态（${candidates.join(", ")}）`);
         } else if (chosenLog !== null && !logReadError) {
+          let useSnapshotInsteadOfPrefix = false;
+          if (deferSnapshotForLocalLog && !chosenCoversBoundary) {
+            // 恢复成功后的补历史先本地日志；但本地日志只能证明是前缀时，宿主完整快照更权威，
+            // 先尝试快照，拿不到有效事件才回放本地前缀并继续保留待补。
+            snapshot = this.#historyFromSnapshot(session, cutoff);
+            if (snapshot === null && hasSnapshotApi) snapshotApiFailed = true;
+            if (snapshot !== null && snapshot.length > 0) {
+              ({ replayed, changed } = this.#replayHistoryIntoGraph(
+                g,
+                st,
+                cutoff,
+                (take) => {
+                  for (const event of snapshot) {
+                    if (take(event) === false) break;
+                  }
+                },
+                { preserveCursor: wasPending, recoverOrphanEvent: findOrphanEvent },
+              ));
+              source = "session.snapshotEvents";
+              logStream = null;
+              logHeaderState = "none";
+              logWrongIdentity = false;
+              chosenCoversBoundary = true;
+              useSnapshotInsteadOfPrefix = true;
+            }
+          }
+          if (!useSnapshotInsteadOfPrefix) {
           source = chosenLog;
           // 第二遍：只从同一份字节缓冲逐条流式喂给回放，并再次校验文件头身份、坏帧/坏行与事件计数；
           // 两遍读同一 Buffer，期间磁盘文件被改写/归档也不会混入不同内容。
@@ -1830,6 +1865,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             { preserveCursor: wasPending, recoverOrphanEvent: findOrphanEvent },
           ));
           if (replayPassMismatch) throw new Error("历史日志两遍回放内容校验不一致");
+          }
         }
       }
       if (source === null && deferSnapshotForLocalLog && !retryThrottled) {
@@ -1881,6 +1917,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (g.historyPending !== undefined) delete g.historyPending;
           if (g.historyOrphans !== undefined) delete g.historyOrphans;
           if (g.historyBoundary !== undefined) delete g.historyBoundary;
+          if (this.persist.isHistoryTruncated?.(g) === true) this.persist.clearHistoryTruncated?.(session.id, g);
           if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
           if (wasPending) this.#flush(session, { full: true });
         } else {
@@ -1910,11 +1947,16 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         st.rehydrated = true;
         st.rehydratePending = false;
         resetLogRetryBudget();
-        if (replayed > 0) this.persist.clearHistoryTruncated?.(session.id, g);
+        if (replayed > 0 || this.persist.isHistoryTruncated?.(g) === true) this.persist.clearHistoryTruncated?.(session.id, g);
         if (g.historyPending !== undefined) delete g.historyPending;
         if (g.historyOrphans !== undefined) delete g.historyOrphans;
         if (g.historyBoundary !== undefined) delete g.historyBoundary;
         if (st.orphanToolResults instanceof Map) st.orphanToolResults.clear();
+        for (const [edgeId, edge] of Object.entries(g.edges ?? {})) {
+          if (edge?.provisionalFrom !== true) continue;
+          delete edge.provisionalFrom;
+          markEdgeDirty(g, edgeId);
+        }
         if (wasPending && replayed === 0) this.#flush(session, { full: true });
       }
       if (wasPending && replayed > 0 && Array.isArray(g.order)) {
@@ -2005,7 +2047,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (typeof entry.callId === "string" && entry.callId !== "" && !settled) {
           st.pendingEdges.set(entry.callId, entry.edgeId);
           if (!(st.callInfo instanceof Map)) st.callInfo = new Map();
-          st.callInfo.set(entry.callId, { name: entry.name, args: entry.args });
+          st.callInfo.set(entry.callId, {
+            name: entry.name,
+            ...(typeof entry.readShaped === "boolean" ? { readShaped: entry.readShaped } : {}),
+          });
           if (typeof entry.name === "string" && entry.name !== "") {
             if (!(st.toolNameByCall instanceof Map)) st.toolNameByCall = new Map();
             st.toolNameByCall.set(entry.callId, entry.name);
@@ -2040,9 +2085,13 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * 磁盘历史边，或新边从错误节点出发。
    */
   #applyIdRemap(id, remap) {
-    if (!remap || typeof remap !== "object") return;
     const st = this.runtime?.get?.(id);
     if (!st) return;
+    if (!remap || typeof remap !== "object") {
+      const graph = this.graphs?.get?.(id);
+      if (graph) this.#reconcileHandoffState(id, graph);
+      return;
+    }
     const nodeRemap = remap.nodeRemap && typeof remap.nodeRemap === "object" ? remap.nodeRemap : {};
     const edgeRemap = remap.edgeRemap && typeof remap.edgeRemap === "object" ? remap.edgeRemap : {};
     const mapNode = (nodeId) => (typeof nodeId === "string" && Object.hasOwn(nodeRemap, nodeId) ? nodeRemap[nodeId] : nodeId);
@@ -2066,6 +2115,51 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         .find((node) => node?.kind === "agent");
       if (latestAgent) st.lastNodeId = latestAgent.id;
       st.lastNodeFromGraph = false;
+    }
+    const graph = this.graphs?.get?.(id);
+    if (graph) this.#reconcileHandoffState(id, graph);
+  }
+
+  /** delta 恢复/id remap 后，用恢复后的边状态校正运行态交接：已结算边不再留在 pending，
+   *  未绑定步骤的已结算交接边继续留在 stepEdges，供后续 step/end 收口。 */
+  #reconcileHandoffState(id, g) {
+    const st = this.runtime?.get?.(id);
+    if (!st || !g) return;
+    const isSettled = (edge) =>
+      edge?.result === "success" || edge?.result === "failure" ||
+      (edge?.result === "unverified" && edge.verify?.kind !== undefined && edge.verify.kind !== "no-result");
+    const addStepEdge = (edgeId) => {
+      if (!Array.isArray(st.stepEdges)) st.stepEdges = [];
+      if (!st.stepEdges.includes(edgeId)) st.stepEdges.push(edgeId);
+    };
+    if (st.pendingEdges instanceof Map) {
+      for (const [callId, edgeId] of [...st.pendingEdges]) {
+        const edge = g.edges?.[edgeId];
+        if (!edge || !isSettled(edge)) continue;
+        st.pendingEdges.delete(callId);
+        st.callInfo?.delete?.(callId);
+        st.toolNameByCall?.delete?.(callId);
+        if (edge.to === null || edge.to === undefined) addStepEdge(edgeId);
+      }
+    }
+    if (Array.isArray(g.historyHandoffs) && g.historyHandoffs.length > 0) {
+      const next = [];
+      let mutated = false;
+      for (const entry of g.historyHandoffs) {
+        if (!entry || typeof entry.edgeId !== "string") { mutated = true; continue; }
+        const edge = g.edges?.[entry.edgeId];
+        if (!edge) { mutated = true; continue; }
+        if (isSettled(edge)) {
+          if (entry.callId !== undefined || entry.name !== undefined || entry.readShaped !== undefined) mutated = true;
+          if (edge.to === null || edge.to === undefined) {
+            next.push({ edgeId: entry.edgeId });
+            addStepEdge(entry.edgeId);
+          }
+        } else {
+          next.push(entry);
+        }
+      }
+      if (mutated) g.historyHandoffs = next;
     }
   }
 
@@ -3020,11 +3114,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   假 Session（单测 / real-fold）不校验 JSON 序列化，所以之前一直没暴露 —— **summaryMode: rules 在
     //   真实 DSH 里从未成功过**。规则摘要没有模型，就用当前路由做「记账口径」，没有路由则用哨兵值。
     const routed = routedTarget(session);
-    // ★ 与 dsh-lazy-tools 协作：模型可能改写/丢掉工具输出 footer，这里从待折叠输入机械抽出，
-    //   在规则摘要与模型摘要两条路径都逐字补回最近仍可能命中的回看引用。
-    const lazyRecall = extractLazyRecallRecords(input.messages);
     const ruleResult = () => {
-      const text = appendLazyRecallBlock(ruleSummary(g, this.#activeRange()), lazyRecall);
+      const text = ruleSummary(g, this.#activeRange());
       // ★ 2026-11-01（C7）：**规则摘要也要记保真度**。以前只有模型路径设置 `_lastSummaryText`，
       //   于是 `summaryMode: rules` / hybrid 全挂后的降级 fold，`foldMark.quality` 永远是 null，
       //   doctor 只能写「未采集」—— 而「降级路径有没有丢约束/失败边」恰恰是最该被机器证明的。
@@ -3204,9 +3295,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     //   而路径本来就在图边的 action 里。机械解析、零模型调用、只进摘要（不进每步热清单）。
     const touchedBlock = touchedFilesBlock(g, range);
     if (touchedBlock) summary.push({ type: "text", text: touchedBlock });
-    // ★ 机械追加 lazy-tools 回看引用（只来自本次待折叠消息，模型已保留的同条 footer 不重复）。
-    const lazyBlock = renderLazyRecallBlock(lazyRecall, summary.map((block) => String(block.text ?? "")).join("\n"));
-    if (lazyBlock) summary.push({ type: "text", text: `\n\n${lazyBlock}` });
     // 记账：这次摘要调用了多少 token（provider 真实 usage）。#commit 会把它写进 graph.lastFoldUsage，
     // doctor / 计费对账直接读，不用再翻会话日志里的 compaction/summary 事件。
     // ★ P2-2（task-192）：**路由无条件记录**（有的 provider 不回 usage，但 route 永远可得）；
@@ -4421,6 +4509,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       }
       if (this.persist.isIncompleteGraph?.(graph) === true) {
         return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-graph", partial: true };
+      }
+      if (normalizeHistoryPending(graph.historyPending) !== null) {
+        return { tier: "offline", folded: 0, chunks: 0, stopped: "history-pending", partial: true };
       }
       // 会话日志在 <home>/sessions/**，而 graphDir = <home>/chess-context/sessions
       // graphDir 的形态有两种（真机 = `<home>/chess-context`，测试里有人传 `<…>/chess-context/sessions`）——

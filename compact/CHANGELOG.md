@@ -2,7 +2,8 @@
 
 | 轮次 | 一句话 |
 |---|---|
-| C736 | 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作 |
+| C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
+| C736 | CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固 |
 | C735 | CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固 |
 | C734 | CodeRabbit 第十九轮审查修复：边界持久化、完整区间候选与全量 YAML/补丁结构校验 |
 | C733 | CodeRabbit 第十八轮审查修复：组合校验、暂存恢复事务、锚点安全与历史持久化 |
@@ -665,11 +666,26 @@
 
 ## 未发布
 
-### C736 · 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作
+### C737 · CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 UI 平台化加固
 
-- 新增房间 `lazy-recall.mjs`：只读消息文本、零外部依赖地解析 `[lazy-tools: … full output: …({action:"recall",query:"<24hex>"})]` 回看 footer（兼容 `run_code` 嵌套的 `tools.` 目标），按 query 去重保留最近 8 条，机械追加到规则摘要与模型摘要；模型已保留的同条 footer 不重复，无 footer 时输出逐字不变。
-- 上限 `LAZY_RECALL_MAX_REFS=8` 与根仓库 `lib/compression.js` 的 `MAX_RECALL_REFS` 对齐，根仓库 `tests/compact-cooperation.test.mjs` 钉住双方契约、去重与超限说明；子项目保留独立安装与完整测试。
-- **测试**：全量 **2774 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）；九门禁复查。
+逐项处理 fork PR #2 第二十二轮全量审查（review `6384116397` / `6384128066`）并补充回归测试：
+
+- **引擎/恢复**：回放补齐历史后只重绑「不完全历史期间创建的 provisional 实时边」及悬空前驱，保留合法置换前驱并在历史完整后清除标记；delta 恢复后本地日志只有前缀时优先完整宿主快照，拿不到快照再回放本地前缀并继续保留待补。`kifu-persist` 在独立副本上验证整批 delta 再替换基线，失败不把部分修改带入 needsFullRewrite；重试恢复读取磁盘不完整标记、不重复覆盖已成功写入的标记，ENOENT 不解除保护；碰撞重映射的本地节点保留在追加顺序原位置只跳过已删除节点。
+- **zstd 日志**：正常帧仍按结构边界解压不扫描负载 magic；解压失败则将结构边界视为暂定并从失败帧起点之后重新同步完整帧，流式与批量读取均可恢复后续事件；允许零长度 RLE 块但仍消耗 1 字节负载。
+- **YAML/预设/解析**：`foreignPresets` 与 `user-patch` 按 YAML 解码后的直接字段 ID 判冲突，支持 `\u` 等双引号转义及 `name` 字段排在 `id` 前；部分更新合并保留多行裸标量完整范围，范围不确定标 incomplete 保留旧基线；`patchEngineBlockConfigRaw` 保留外层锚点/未编辑字段与注释，批量替换只改真实 compaction 成员并保留禁用状态；`readDefaultModel` 改为按根序列项与直接字段解析任意字段顺序/行内 `config` 并忽略块标量与嵌套对象。
+- **回放与 UI**：单段补折在下界过滤 chunkStart 前消息/工具调用，同时保留尾部倒序预算；`findPresetFilesDetailed` 区分本包与第三方活动 preset 命中，仅本包命中仍扫描旧版 preset 目录；state 增加 `platform` 与 `pendingRecoveryVersion`，面板按宿主平台生成应用命令并在待暂存版本变化时重新拉取最新状态、过滤只读键、重放用户编辑后再确认。
+- **脚本/文档/测试**：install 字段缩进修正；生成器校验共用宿主兼容守卫匹配/已有 disabled 判定并只扣本次新增守卫；verify-install 合并相邻 semver 区间（`0.2.0` 与 `0.2.1-0` 相邻）并对未知宿主返回 warn 而非成功；配置总表/README/发布说明同步变量设置与分 shell 命令；更新 ui/ui-layout 快照及静态断言。全量测试 **2777 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
+
+### C736 · CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固
+
+逐项处理 fork PR #2 第二十一轮全量审查（review `6383517107` 与 follow-up minor comments，共 44 项；commit `32a41a9`）并新增 `test/coderabbit-r21-fixes.test.mjs` 6 条与 10 个既有测试文件收紧断言：
+
+- **历史交接与隐私**：`historyHandoffs` 去掉 100 条截断，只白名单持久化 `edgeId/callId/name/readShaped`，不再把工具 `args` 写入棋谱；生成时记录 `githubReadShaped(toolName, args)` 判定，恢复 callInfo 只带 `readShaped`；`resultKindForValueFacts` 增加第 4 参数，`readShaped=false` 或恢复项缺失自有 `args` 时禁用 GitHub 缺省 GET 弱读回退（保留显式缺省 GET 支持）；keeper `step/end` 对仍 pending 的历史边结算并标记 dirty，绑定步骤节点的边同步标记 dirty 后清除交接项。
+- **截断标记、回放与离线**：`kifu-persist` 用 `deltaDamagedThisLoad` 防止坏尾/坏 delta/读取失败时旧清理回执误删本次写入的 `history-incomplete`，暴露 `isHistoryTruncated`；引擎在 confirmedEmpty/replayed 成功分支按实际标记决定是否清除，并在 `#applyIdRemap` 后统一校正 `pendingEdges/callInfo/stepEdges` 与 `graph.historyHandoffs`；回放重接边只修缺失/悬空前驱，不再覆盖合法置换；离线补折遇 `history-pending` 返回独立诊断 `{stopped:"history-pending", partial:true}` 并登记协议表；默认模型解析遇同级新序列项（含独占 `-`）先结束当前块。
+- **YAML/预设/安装**：锚点扫描跨行共享引号状态且不逐行剥离注释；压缩成员定位支持独占 `-` 后下一行字段；`replaceCompactionBlock` 按真实成员范围保留同列 `metadata`、保留原生 `disabled: true` 并插到新 id 后；引号键完整解码（含 `\u0063onfig`）且非法转义/无法确认键值报错；引擎名迁移跳过块标量正文并只改写结构化真实成员；install 旧 id 迁移限定 `chess-context` 白名单与引擎成员 `name`，保留 `gokifu-ui`。
+- **外来预设与 UI**：`directFieldNodes`/`mergePartialDirectFields` 支持多行单双引号完整字段并在范围不完整时保留原文、扫描标不完整；`extractPresetBlocks` 暴露 `startLine`，UI 以真实行号与成员元数据定位 preset/引擎成员并扫描 config；`findPresetFilesDetailed` 只认真实 preset 判据才阻止旧目录回退；未加引号 flow 集合标量拒绝解析，普通标量续行按折行合并；`preset-hub,` 续行与 `\tall` 不再被 trim 成全选；备份按源 preset 权限创建且失败清理，不轮转旧备份。
+- **暂存/锁/doctor**：`lib/client.js` `load()` 返回明确成功/失败，保存遇 `pending-live-changed` 先载入最新 state、保留用户相对旧配置的草稿并重放到最新 config，确认后提交新 patch 与版本令牌，刷新失败如实报错；用户层 profile 归属只认目录；verified 标记先写完整 token 临时文件再 `linkSync` 原子发布，避免空标记永久阻塞；`apply-pending-preset` 已应用暂存清理失败逐路径报告并非零退出；doctor 区分普通更新与 insert 挂载、insert 子项扫描遇兄弟字段立即结束、C94/C95/C96 读取失败保留已确认冲突与原严重级别并附检查未完成、普通更新未给 `disabled` 时保留先前状态。
+- **文档/测试**：修正 1.19.0/1.20.2/1.21.0 发布说明与 README/配置总表命令示例并同步 SCHEMA 源头重新生成总表；更新 R14/R17/R18/R21 回归与 rooms/user-patch-heal 测试夹具；全量测试 **2777 passed / 25 skipped / 6 failed**（6 条为 Linux 平台性既有失败）。
 
 ### C735 · CodeRabbit 第二十轮审查修复：图完整性闸门、历史交接持久化与跨 profile/补丁结构加固
 

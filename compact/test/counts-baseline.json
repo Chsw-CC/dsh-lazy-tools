@@ -1,5 +1,5 @@
 {
-  "total": 2390,
+  "total": 2393,
   "files": {
     "accept-newcode.test.mjs": 3,
     "action-cost.test.mjs": 6,
@@ -45,6 +45,7 @@
     "coderabbit-r19-fixes.test.mjs": 2,
     "coderabbit-r2.test.mjs": 11,
     "coderabbit-r20-fixes.test.mjs": 6,
+    "coderabbit-r21-fixes.test.mjs": 6,
     "coderabbit-r3-fixes.test.mjs": 11,
     "coderabbit-r3.test.mjs": 8,
     "cold-graph-release.test.mjs": 14,
@@ -121,7 +122,6 @@
     "knowledge-markers.test.mjs": 2,
     "knowledge-progress.test.mjs": 1,
     "last-summary.test.mjs": 1,
-    "lazy-recall.test.mjs": 3,
     "ledger-boundary.test.mjs": 24,
     "ledger-budget-persist.test.mjs": 3,
     "ledger-budget.test.mjs": 4,
@@ -269,8 +269,8 @@
     "worldhash.test.mjs": 0,
     "ws-install.test.mjs": 21
   },
-  "passed": 2774,
-  "passedAt": "2026-12-17T01:24:23.902Z",
+  "passed": 2777,
+  "passedAt": "2026-12-17T02:04:31.363Z",
   "skipped": 25,
   "failed": 6
 }
