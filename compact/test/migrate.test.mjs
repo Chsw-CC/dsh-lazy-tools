@@ -526,6 +526,58 @@ Object.assign(tests, {
     });
   },
 
+  "verify 旧回执只统计本批与备份一致的不同边，旧边不能补足缺口"(t) {
+    withMigrationFixture(({ root, dir, sessionId, sidecar, opts }) => {
+      appendAttempt(dir);
+      apply(root, { ...opts, stamp: new Date(NOW) });
+      const { id, extraId } = appendAttempt(dir, { extra: true });
+      const summary = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      const record = summary.perSession[0];
+      t.eq(record.archived, 2);
+      delete record.archivedIds;
+      nodeFs.writeFileSync(nodePath.join(summary.backupDir, "APPLY.json"), JSON.stringify(summary));
+      const sc = JSON.parse(nodeFs.readFileSync(sidecar, "utf8"));
+      const check = (edges) => {
+        nodeFs.writeFileSync(sidecar, JSON.stringify({ ...sc, edges }));
+        return verify(root, { now: NOW, backupDir: summary.backupDir });
+      };
+      t.eq(check(sc.edges).ok, true);
+      const partial = sc.edges.filter((e) => e.id !== extraId);
+      const kept = partial.find((e) => e.id === id);
+      for (const edges of [partial, [...partial, kept], [...partial, { ...kept, id: extraId, intent: "changed" }]]) {
+        const result = check(edges);
+        t.eq(result.ok, false);
+        t.ok(result.problems.some((p) => p.startsWith(`${sessionId}: 本批归档 2 条边`) && p.endsWith("1 条")));
+      }
+    });
+  },
+
+  "apply 索引不可读时保留该会话，回执记录失败和前后成功归档的会话"(t) {
+    withMigrationFixture(({ root, dir, sessionId, delta, index, opts }) => {
+      const { frame } = appendAttempt(dir);
+      apply(root, { ...opts, stamp: new Date(NOW) });
+      nodeFs.writeFileSync(delta, frame); // 无待归档边，旧帧也不能提前清理。
+      for (const sid of ["a-ok", "pending", "z-ok"]) {
+        const session = makeSessionDir(root, sid, () => createGraph({ sessionId: sid }));
+        appendAttempt(session.dir);
+      }
+      const pending = nodePath.join(root, "pending");
+      for (const file of [index, nodePath.join(pending, "index.md")]) {
+        nodeFs.rmSync(file);
+        nodeFs.mkdirSync(file);
+      }
+      const before = [pending, dir].map(hashTree);
+      const { backupDir } = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      const receipt = JSON.parse(nodeFs.readFileSync(nodePath.join(backupDir, "APPLY.json"), "utf8"));
+      t.eq(receipt.badGraphs.map((r) => r.session), ["pending", sessionId]);
+      t.ok(receipt.badGraphs.every((r) => !r.ok && r.reason.includes("index.md")));
+      t.eq([pending, dir].map(hashTree), before);
+      t.eq(receipt.archived, 2);
+      t.eq(receipt.perSession.map((r) => r.session), ["a-ok", "z-ok"]);
+      t.eq(verify(root, { now: NOW, backupDir, only: ["a-ok", "z-ok"] }).ok, true);
+    });
+  },
+
   "没有新边的回灌预演不访问索引，也不清理旧帧"(t) {
     withMigrationFixture(({ root, dir, index, delta, opts }) => {
       const { frame } = appendAttempt(dir);

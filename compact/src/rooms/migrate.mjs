@@ -437,11 +437,18 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     }
     const { g, text, deltaFile } = loaded;
     const indexFile = nodePath.join(dir, "index.md");
+    let existingIndex;
+    try {
+      existingIndex = readMaintenanceIndex(indexFile);
+    } catch (error) {
+      badGraphs.push(recordBad(nodePath.basename(dir), `index.md 读不出（${String(error?.message ?? error)}）`));
+      continue;
+    }
     // 即使主图已没有可归档边，也必须核对派生索引：上次可能在替换 graph.json 后、写 index.md 前中断，
     // 重试若只看 residue 会直接跳过，留下与主图不一致的旧索引。
     const plan = planSession(g, { now });
     if (plan.residue.length === 0) {
-      const index = maintenanceIndex(readMaintenanceIndex(indexFile), g);
+      const index = maintenanceIndex(existingIndex, g);
       cleanStaleDelta(loaded);
       if (index.stale) {
         writeFileAtomic(indexFile, index.text);
@@ -470,7 +477,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     }
     const n = removeEdges(g, plan.residue.map((e) => e.id));
     const next = toJSON(g);
-    const index = maintenanceIndex(readMaintenanceIndex(indexFile), g);
+    const index = maintenanceIndex(existingIndex, g);
     writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     writeFileAtomic(graphFile, next);
     if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
@@ -860,6 +867,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       problems.push(`${sid}: 备份图或 delta 读不出（${err.message}）`);
       continue;
     }
+    const matchedLegacyIds = !hasArchiveIds && typeof applyRecord?.archived === "number" ? new Set() : null;
     for (const edge of sidecarValidEdges) {
       // 旧版备份没有 archivedIds 时，按旧 sidecar 的成员关系区分批次。
       const current = hasArchiveIds ? expectedIds.has(edge.id) : !oldEdges.has(edge.id);
@@ -870,7 +878,11 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       }
       const identical = JSON.stringify(source) === JSON.stringify(edge);
       if (!identical) problems.push(`${sid}/${edge.id}: 字段与备份不一致`);
+      if (current && identical) matchedLegacyIds?.add(edge.id);
       comparisons.push({ session: sid, edge: edge.id, identical });
+    }
+    if (matchedLegacyIds && matchedLegacyIds.size !== applyRecord.archived) {
+      problems.push(`${sid}: 本批归档 ${applyRecord.archived} 条边，sidecar 中与备份匹配的不同边有 ${matchedLegacyIds.size} 条`);
     }
   }
   for (const sid of pendingRecords.keys()) problems.push(`${sid}: APPLY.json 中的归档会话未找到，缺少目录或 graph.json`);
