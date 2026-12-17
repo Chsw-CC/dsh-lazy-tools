@@ -504,8 +504,8 @@ export function hasExternalAnchorReference(blockText, referenced = undefined) {
         continue;
       }
       justClosedQuote = false;
-      if (ch === "-" && nodeStart && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
-        // 序列项指示符：后面的节点仍处于节点起始位置。
+      if ((ch === "-" || ch === "?") && nodeStart && (i + 1 >= clean.length || /\s/.test(clean[i + 1]))) {
+        // 序列项或显式映射键指示符之后仍是节点起点，如 `? *pkg`。
         nodeStart = true;
         atLineStart = false;
         continue;

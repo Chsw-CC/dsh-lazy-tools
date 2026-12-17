@@ -296,7 +296,7 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
       .replace("id: compaction-basic", "id: gokifu-compact").replaceAll("@deepseek-ai/dsh-compaction-basic", "dsh-gokifu-compact/engine"));
   }
   const prior = planHomePatch(base, "").next;
-  for (const alias of ["*basic", "*engine", "{ originalPackage: *engine }"]) {
+  for (const alias of ["*basic", "*engine", "{ originalPackage: *engine }", "\n    ? *engine\n    : package", "{ ? *basic : id }"]) {
     const text = base + group("b", `id: &basic compaction-basic${name}`) + `  metadata: ${alias}\n`;
     const plan = planHomePatch(text, prior);
     t.eq(plan.selfHealFailures.map(item => item.id), ["preset-x"], alias);
@@ -315,6 +315,8 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
 tests["流式预设只检查直接 id，无法解析则保留已有登记"] = (t) => {
   withHome((home, writeProfile, patch) => {
     for (const row of ['- {id: preset-x, name: "cordis:group", config: {plugins: []}}',
+      "- {a: it's, id: preset-x, b: c's}", "- {a: words 'here, id: preset-x, b: c's}",
+      `- {a: &value 'quoted, id: preset-z', id: preset-x}`,
       '- {metadata: {id: preset-z}, # comment\n  "id": "preset-x"}', '-\n  {"id":"preset-x"}']) {
       writeProfile("b", row + "\n");
       t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b"], row);

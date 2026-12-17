@@ -109,12 +109,13 @@ function inspectFlowId(text) {
   const unknown = { flow: true, foundKey: true, id: null, presetLike: true };
   const ends = ["}"];
   let quote = "", field = "", result;
+  let nodeStart = true, afterQuote = false;
   for (let i = 1; i < text.length; i++) {
     const c = text[i];
     if (quote) {
       field += c;
       if ((quote === '"' && c === "\\") || (quote === "'" && c === "'" && text[i + 1] === "'")) field += text[++i];
-      else if (quote === c) quote = "";
+      else if (quote === c) { quote = ""; afterQuote = true; }
       continue;
     }
     if (c === "#" && /\s/.test(text[i - 1])) {
@@ -133,13 +134,27 @@ function inspectFlowId(text) {
         }
       }
       field = "";
+      nodeStart = true;
+      afterQuote = false;
       if (c === "}") {
         if (!text.slice(i + 1).split("\n").every(line => /^\s*(?:#.*)?$/.test(line))) return unknown;
         return result ?? { flow: true, foundKey: false, id: null, presetLike: false };
       }
       continue;
     }
-    if (c === '"' || c === "'") quote = c;
+    if (nodeStart && (c === "&" || c === "!")) {
+      const prop = /^(?:&[^\s,\[\]{}]+|!<[^<>\s]+>|![^<>\s,\[\]{}]*)\s+/.exec(text.slice(i));
+      if (!prop) return unknown;
+      field += prop[0];
+      i += prop[0].length - 1;
+      continue;
+    }
+    if (nodeStart && (c === '"' || c === "'")) quote = c;
+    if (!/\s/.test(c)) {
+      nodeStart = c === "[" || c === "{" || c === "," || (c === ":" && (afterQuote || /\s/.test(text[i + 1]))) ||
+        (nodeStart && c === "?" && /\s/.test(text[i + 1]));
+      afterQuote = false;
+    }
     if (c === "[" || c === "{") ends.push(c === "[" ? "]" : "}");
     if ((c === "]" || c === "}") && ends.pop() !== c) return unknown;
     field += c;
