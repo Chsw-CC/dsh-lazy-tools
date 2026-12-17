@@ -261,6 +261,40 @@ tests["恢复或收尾超时保留在途标记，迟到失败只释放标记"] =
   } finally { mock.timers.reset(); }
 };
 
+tests["未归档会话跨批次隔离慢恢复和收尾，不计作还原归档"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    for (const registry of [undefined, {}, { archivedSessionIds: [] }]) {
+      let writes = 0;
+      if (registry?.archivedSessionIds) registry.archiveSession = registry.unarchiveSession = () => { writes++; };
+      for (const stage of ["resolveAgent", "closeout"]) {
+        const pending = Promise.withResolvers();
+        let attempts = 0;
+        const opts = {
+          items: [{ sessionId: "live" }], registry, perItemMs: 100,
+          resolveAgent: id => ({ session: { id } }), closeout: () => ({ folded: true }),
+        };
+        const run = opts[stage];
+        opts[stage] = (...args) => ++attempts === 1 ? pending.promise : run(...args);
+        const first = backfillArchivedSessions(opts);
+        await nextTurn();
+        mock.timers.tick(100);
+        const result = await first;
+        t.eq(result.failed, 1);
+        t.eq(result.restored, 0);
+        t.eq(result.results[0].archiveStatus, undefined);
+        t.includes((await backfillArchivedSessions({ ...opts })).results[0].error, "在途");
+        t.eq(attempts, 1);
+        pending.resolve(run("live"));
+        await nextTurn();
+        const retry = await backfillArchivedSessions(opts);
+        t.eq([retry.done, retry.restored, attempts, writes], [1, 0, 2, 0]);
+        t.eq(retry.results[0].archiveStatus, undefined);
+      }
+    }
+  } finally { mock.timers.reset(); }
+};
+
 tests["超时前后返回的收尾回执均须等待底层任务真正退出"] = async (t) => {
   mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   try {

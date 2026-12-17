@@ -28,8 +28,9 @@ export const DEFAULT_LIMIT = 20;
 /** 单个会话的收尾预算。还原归档另有同样长的等待上限。 */
 export const DEFAULT_PER_ITEM_MS = 180_000;
 
-// 批次可超时返回，宿主写操作不可取消。同一 registry 的后续批次必须避开在途会话。
-const archiveCycles = new WeakMap();
+// 同一工作区的补账批次共享在途状态，包括不需要变更归档的会话。
+const backfillCycles = new WeakMap();
+const noRegistry = {};
 class BackfillTimeout extends Error {}
 
 /**
@@ -407,8 +408,8 @@ export async function runBackfill({
       if (cleanup) {
         try {
           const unfinished = activeWork;
-          await withinLimit(() => cleanup(unfinished), Number(perItemMs), `${sessionId}（还原归档）`);
-          record.archiveStatus = "restored";
+          const restored = await withinLimit(() => cleanup(unfinished), Number(perItemMs), `${sessionId}（还原归档）`);
+          if (restored !== false) record.archiveStatus = "restored";
         } catch (error) {
           record.archiveStatus = error instanceof BackfillTimeout ? "restore-pending" : "restore-failed";
           record.archiveError = String(error?.message ?? error).slice(0, 200);
@@ -452,16 +453,21 @@ export async function runBackfill({
  */
 export async function backfillArchivedSessions({ items = [], registry, resolveAgent, closeout, readGraph, dryRun = false, perItemMs = DEFAULT_PER_ITEM_MS, onProgress = () => {} } = {}) {
   const canCycle = Boolean(registry && typeof registry.unarchiveSession === "function" && typeof registry.archiveSession === "function");
-  if (canCycle && !archiveCycles.has(registry)) archiveCycles.set(registry, new Set());
-  const inFlight = archiveCycles.get(registry);
+  const scope = registry && (typeof registry === "object" || typeof registry === "function") ? registry : noRegistry;
+  if (!backfillCycles.has(scope)) backfillCycles.set(scope, new Set());
+  const inFlight = backfillCycles.get(scope);
   const itemLimit = Number.isFinite(Number(perItemMs)) && Number(perItemMs) > 0 ? Number(perItemMs) : DEFAULT_PER_ITEM_MS;
   const prepareSession = async (id, deadline) => {
-    if (!canCycle) return null;
-    if (inFlight.has(id)) throw new Error(`会话归档操作仍在途：${id}`);
+    if (inFlight.has(id)) throw new Error(`会话补账操作仍在途：${id}`);
     // 前一项可能耗时很久，到本项再读归档状态，避免把用户刚启用的会话归档回去。
-    if (!registry.archivedSessionIds?.some(value => String(value) === id)) return null;
+    const archived = canCycle && registry.archivedSessionIds?.some(value => String(value) === id);
     inFlight.add(id);
     const release = () => inFlight.delete(id);
+    if (!archived) return unfinished => {
+      if (unfinished) unfinished.then(release, release);
+      else release();
+      return false;
+    };
     let unarchiving;
     try {
       await beforeDeadline(() => {
@@ -483,6 +489,7 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
         if (registry.pinnedSessionIds?.includes(id)) throw new Error(`会话已被置顶，跳过归档：${id}`);
         // 由宿主在写队列内检查活动，绝不请求停止用户的工作。
         await registry.archiveSession(id, { stopActivity: false });
+        return true;
       } finally {
         release();
       }
