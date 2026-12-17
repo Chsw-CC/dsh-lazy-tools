@@ -2316,6 +2316,51 @@ tests["C216 closeoutNow（面板补账入口）：await 到折叠真的出结果
     throw new Error(`closeout 必须记下这次到底折没折（folded），实际 ${JSON.stringify(g.closeout.folded)}`);
   }
 };
+tests["CR25 closeoutNow 未折叠时保留未结清依据，落盘后百条尾债仍可筛选"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  for (const mode of ["disabled", "below-threshold", "no-op", "fresh"]) {
+    const dir = nodePath.join(graphDir, `cr25-${mode}`);
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, {
+      graphDir: dir, auto: false, closeoutFold: mode !== "disabled" && mode !== "fresh",
+      closeoutMinEvents: mode === "below-threshold" ? 2000 : 40,
+    });
+    const session = await p22Session(ctx, `sess-cr25-${mode}`);
+    const graph = engine.graphs.get(session.id);
+    for (const node of Object.values(graph.nodes)) node.seq = 200;
+    graph.foldMarks = [{ seqStart: 1, seqEnd: 100, trigger: "pressure" }];
+    const previous = {
+      partial: true, foldAttempted: true, folded: 0, foldError: "prior error", foldNote: "prior note",
+      ...(mode === "disabled" ? { offlineUncoveredHead: { from: 1, end: 5, events: 5 } } : {}),
+    };
+    if (mode !== "fresh") graph.closeout = { ...previous };
+    let attempts = 0;
+    engine.compactIfNeeded = async () => { attempts += 1; return { tier: "single", skipped: "timeout" }; };
+    t.eq(debtOfGraph(graph).due, true, "前置条件为尾债到期");
+    const report = await engine.closeoutNow({ session });
+    t.eq(report.ok, true);
+    t.eq(report.folded, false);
+    t.eq(attempts, mode === "no-op" ? 1 : 0);
+    const saved = await readGraphReplayed(dir, session.id);
+    if (mode === "fresh") t.eq(saved.closeout.foldAttempted, undefined, "未折叠不得伪造尝试记录");
+    else for (const [key, value] of Object.entries(previous)) t.eq(saved.closeout[key], value, `${mode} 必须保留 ${key}`);
+    t.eq(debtOfGraph(saved).due, true, `${mode} 不应让尾债从列表消失`);
+  }
+};
+tests["CR25 closeoutNow 实际折叠完成后清除旧失败与部分完成标记"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const dir = nodePath.join(graphDir, "cr25-settled");
+  const ctx = makeCtx();
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, growthFloorTokens: 0, minFoldTokens: 0, retainRatio: 0.1 });
+  const session = await p22Session(ctx, "sess-cr25-settled");
+  engine.graphs.get(session.id).closeout = { partial: true, foldAttempted: true, folded: 0, foldError: "old", foldNote: "old" };
+  const report = await engine.closeoutNow({ session, options: {} });
+  t.eq(report.folded, true);
+  const { closeout } = await readGraphReplayed(dir, session.id);
+  t.eq(closeout.folded, 1);
+  for (const key of ["partial", "foldError", "foldNote"]) t.eq(closeout[key], undefined, `成功后应清除 ${key}`);
+};
 tests["C216 归档收尾不会碰「启动前就已归档」的历史会话（没有会话对象 ⇒ 不白跑模型）"] = async () => {
   const { Engine, graphDir } = await load();
   const dir = nodePath.join(graphDir, "c216-history");
@@ -2558,12 +2603,12 @@ tests["C309 planChunkedCloseout：给一张图，直接算出要折成几段（�
   const planned = mod.planChunkedCloseout(big);
   if (planned === null) throw new Error("大尾巴必须给出分段计划");
   if (!(planned.chunks.length > 0 && planned.chunks.length <= 6)) throw new Error(`段数必须在 1..6：${planned.chunks.length}`);
-  // 首尾相接 + 每段不超上限
-  let cursor = planned.chunks[0].start;
+  // 闭区间连续且不重叠，每段不超上限。
+  let cursor = big.foldMarks.at(-1).seqEnd + 1;
   for (const c of planned.chunks) {
     if (c.start !== cursor) throw new Error("段必须首尾相接");
     if (c.estTokens > mod.CLOSEOUT_MAX_FOLD_TOKENS) throw new Error(`单段超上限：${c.estTokens}`);
-    cursor = c.end;
+    cursor = c.end + 1;
   }
   // 估不出来（无历史 fold）⇒ null（不瞎切）
   if (mod.planChunkedCloseout({ nodes: { n1: { seq: 999_999 } }, foldMarks: [] }) !== null) {
@@ -2572,6 +2617,30 @@ tests["C309 planChunkedCloseout：给一张图，直接算出要折成几段（�
   // 接线：引擎必须用它
   const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "engine.mjs"), "utf8");
   if (!src.includes("planChunkedCloseout(graph, {") ) throw new Error("引擎必须走统一入口，并把可配的单段上限定进去（C316）");
+};
+tests["CR25 closeoutNow 六段都成功但计划未覆盖全部尾债，落盘后仍为 partial"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  const dir = nodePath.join(graphDir, "cr25-truncated");
+  const ctx = makeCtx();
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, closeoutMaxFoldTokens: 150_000 });
+  const session = await p22Session(ctx, "sess-cr25-truncated", 1000);
+  const graph = engine.graphs.get(session.id);
+  for (const node of Object.values(graph.nodes)) node.seq = 2000;
+  graph.foldMarks = [{ seqStart: 900, seqEnd: 1000, shadowedTokens: 100_000 }];
+  const report = await engine.closeoutNow({ session, options: {} });
+  t.eq(report.folded, true);
+  const saved = await readGraphReplayed(dir, session.id);
+  t.eq(saved.closeout.chunkedFolded, 6);
+  t.eq(saved.closeout.chunkedChunks, 6);
+  t.eq(saved.closeout.partial, true, "六段上限外仍有 100 个事件未处理");
+  t.eq(saved.closeout.chunkedThrough, 1900);
+  t.eq(debtOfGraph(saved).due, true);
+  await engine.closeoutNow({ session, options: {} });
+  t.eq(engine.compactCalls.slice(6), [{ start: 1901, end: 2000 }], "续折只处理剩余 100 个事件");
+  const completed = await readGraphReplayed(dir, session.id);
+  t.eq(completed.closeout.partial, undefined);
+  t.eq(debtOfGraph(completed).due, false);
 };
 tests["C319 摘要终止原因必须从 assembler.finish 读（raw 是块数组，不是响应对象）"] = () => {
   const src = nodeFs.readFileSync(nodePath.join(HERE, "..", "src", "engine.mjs"), "utf8");
@@ -3915,6 +3984,30 @@ tests["AX17-3（P1-1）同 seq 的 tool/call 候选：online 证据源与 offlin
   t.eq(online.summary, offline.summary, "汇总计数同理");
   t.eq(online.facts[0].verdict, "SUPPORTED", "补上 tool/call 后该候选必须通过（不再被拒）");
   t.eq(online.facts[0].reasons, [], "接受时不许带原因码");
+};
+
+tests["CR25 在线摘要拒绝用 tool/call 实参证明返回值，接受 tool/result 真值"] = async (t) => {
+  const { mod } = await load();
+  const session = makeSession({ id: "cr25-guard" });
+  const call = ax17AppendToolCall(session, { name: "lookup", callId: "id1", arguments: { id: 7 } });
+  const result = session.append("tool/result", { message: { role: "tool", content: [{ type: "text", text: "lookup 返回 9" }] } }).seq;
+  const range = { start: call, end: result };
+  const events = mod.collectGuardEvents(session, range);
+  t.eq(events.map((event) => event.text), ["→ lookup(id=7)", "lookup 返回 9"]);
+  const envelope = {
+    facts: [
+      { id: "f-call", kind: "value", subject: "tool", claim: "lookup 返回 7", quote: "→ lookup(id=7)", evidenceSeq: call },
+      { id: "f-result", kind: "value", subject: "tool", claim: "lookup 返回 9", quote: "lookup 返回 9", evidenceSeq: result },
+    ],
+    narratives: [],
+  };
+  const run = await ax17RunEngine({ id: session.id, session, range, factGuard: true, modelText: JSON.stringify(envelope) });
+  t.eq(run.out.factGuard?.rejected, 1);
+  t.eq(run.out.factGuard?.supported, 1);
+  const verified = ax06Sections(run.text)["已验证事实"] ?? "";
+  t.eq(verified.includes("lookup 返回 7"), false);
+  t.includes(verified, "lookup 返回 9");
+  t.eq(events.map((event) => event.eventType), ["tool/call", "tool/result"]);
 };
 
 tests["AX17-4 真引擎 summarize：tool/call 候选被接受并渲染（online 不再 EVIDENCE_SEQ_NOT_FOUND）"] = async (t) => {

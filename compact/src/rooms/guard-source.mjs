@@ -1,7 +1,7 @@
 /**
  * guard-source.mjs —— 事实守卫的**证据源**（C689 · P1 归位第八次搬迁）
  *
- * 守卫裁决要引用的证据 = **本段折叠区间内**的会话事件 `{seq, role, text}`。为什么不是全量：
+ * 守卫裁决要引用的证据 = **本段折叠区间内**的会话事件 `{seq, role, text, eventType}`。为什么不是全量：
  * 摘要只折叠这一段，模型能引用的 seq 也只能是这一段里出现过的；把区间外的事件也当证据，
  * 等于允许「拿别的段落的话给这一段背书」。
  *
@@ -95,7 +95,7 @@ function guardEventText(event) {
 }
 
 /**
- * 守卫的证据源 = **本段折叠区间内**的会话事件 `{seq, role, text}`。
+ * 守卫的证据源 = **本段折叠区间内**的会话事件 `{seq, role, text, eventType}`。
  *
  * 为什么不是全量：摘要只折叠这一段，模型能引用的 seq 也只能是这一段里出现过的；
  * 把区间外的事件也当证据，等于允许「拿别的段落的话给这一段背书」（跨段引用）。
@@ -107,7 +107,7 @@ function guardEventText(event) {
  *
  * @param {object} session 宿主 session（读 `seq` 与 `eventAt(seq)`）
  * @param {{start:number,end:number}|null} range
- * @returns {Array<{seq:number, role:string, text:string}>}
+ * @returns {Array<{seq:number, role:string, text:string, eventType:string}>}
  */
 export function collectGuardEvents(session, range) {
   const events = [];
@@ -136,7 +136,8 @@ export function collectGuardEvents(session, range) {
     const role = guardEventRole(event);
     const text = guardEventText(event);
     if (role === null || text === "") continue;
-    events.push({ seq, role, text });
+    // 调用和结果的 role 都是 tool，守卫需要原始事件类型来区分实参与返回值。
+    events.push({ seq, role, text, eventType: String(event.type ?? "") });
     if (events.length >= GUARD_MAX_EVENTS) break;
   }
   return events;
