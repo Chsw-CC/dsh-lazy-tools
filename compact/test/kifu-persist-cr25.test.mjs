@@ -102,6 +102,60 @@ tests["CR25 暂时读不到基线时禁止隔离，恢复后合并本地与磁�
   assert.deepEqual(Object.values(result.graph.nodes).map(n => n.text).sort(), ["node-1", "node-2", "node-3"]);
 });
 
+for (const state of ["mismatch", "match", "bad-tail"]) {
+  tests[`基线 EIO 恢复按当前哈希和 delta 状态判定清理回执（${state}）`] = () => fixture((root, p, port) => {
+    const base = seed(root);
+    const baseHash = state === "mismatch" ? "ffffffffffffffff" : base;
+    fs.writeFileSync(p.historyIncompleteFile, JSON.stringify({ version: 1, pendingCleanup: true, baseHash }));
+    if (state === "bad-tail") fs.appendFileSync(p.deltaFile, "bad");
+    port.readFileSync = (file, ...args) => {
+      if (file === p.graphFile) throw new Error("EIO");
+      return fs.readFileSync(file, ...args);
+    };
+    const store = createPersistStore({ root, port });
+    const { graph, deltaUnreadable } = store.load(session);
+    assert.equal(deltaUnreadable, true);
+    port.readFileSync = fs.readFileSync;
+    const recovery = store.retryDeltaRecovery(session, graph);
+    const incomplete = state !== "match";
+    assert.equal(recovery.recovered, true);
+    assert.equal(recovery.incomplete, incomplete);
+    assert.equal(store.isIncompleteGraph(graph), incomplete);
+    assert.equal(store.isHistoryTruncated(graph), incomplete);
+    assert.equal(fs.existsSync(p.historyIncompleteFile), incomplete);
+    if (state === "bad-tail") assert.equal(JSON.parse(fs.readFileSync(p.historyIncompleteFile)).pendingCleanup, undefined);
+    assert.equal(store.flush(session, graph).wroteBaseline, true);
+    assert.equal(store.isIncompleteGraph(graph), incomplete);
+    assert.equal(createPersistStore({ root }).load(session).incomplete, incomplete);
+  });
+}
+
+tests["flush 直接恢复读取时与冷加载一致，不能凭旧回执清理历史文档"] = () => fixture((root, p, port) => {
+  seed(root);
+  fs.writeFileSync(p.historyIncompleteFile, JSON.stringify({ version: 1, pendingCleanup: true, baseHash: "ffffffffffffffff" }));
+  assert.equal(createPersistStore({ root }).load(session).incomplete, true);
+  port.readFileSync = (file, ...args) => {
+    if (file === p.graphFile) throw new Error("EIO");
+    return fs.readFileSync(file, ...args);
+  };
+  const store = createPersistStore({ root, port });
+  const { graph } = store.load(session);
+  const oldDoc = path.join(p.dir, "nodes", "n999.md");
+  fs.writeFileSync(oldDoc, "old");
+  port.readFileSync = fs.readFileSync;
+  assert.equal(store.flush(session, graph, { tree: true }).wroteBaseline, true);
+  assert.equal(store.isIncompleteGraph(graph), true);
+  assert.equal(fs.readFileSync(oldDoc, "utf8"), "old");
+});
+
+tests["基线缺失时无法核对清理回执，保留历史保护"] = () => fixture((root, p) => {
+  fs.writeFileSync(p.historyIncompleteFile, JSON.stringify({ version: 1, pendingCleanup: true, baseHash: "ffffffffffffffff" }));
+  const store = createPersistStore({ root });
+  const loaded = store.load(session);
+  assert.equal(loaded.incomplete, true);
+  assert.equal(store.isHistoryTruncated(loaded.graph), true);
+});
+
 for (const tail of ["bad", "stale"]) {
   tests[`CR25 ${tail} delta 清理失败可重试，只有坏尾会保留历史保护`] = () => fixture((root, p, port) => {
     seed(root);

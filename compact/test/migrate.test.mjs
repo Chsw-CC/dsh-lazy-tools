@@ -479,6 +479,68 @@ function withMigrationFixture(run) {
 }
 
 Object.assign(tests, {
+  "verify 按 only 校验 APPLY 记录，归档后缺少主图或整个目录也要报错"(t) {
+    withMigrationFixture(({ root, dir, sessionId, graph, opts }) => {
+      appendAttempt(dir);
+      const other = makeSessionDir(root, "other", () => createGraph({ sessionId: "other" }));
+      appendAttempt(other.dir);
+      const { backupDir } = apply(root, opts);
+      const check = (only) => verify(root, { now: NOW, backupDir, only });
+      t.eq(check().ok, true);
+      nodeFs.rmSync(graph);
+      t.eq(check(["other"]).ok, true);
+      const missing = check([sessionId]);
+      t.eq(missing.ok, false);
+      t.eq(missing.sessions, 0);
+      t.ok(missing.problems.some((problem) => problem.includes(sessionId) && problem.includes("graph.json")));
+      nodeFs.rmSync(other.dir, { recursive: true });
+      t.eq(check([]).problems.length, 2);
+      t.eq(check().ok, false);
+    });
+  },
+
+  "归档及回灌保留合法工具入口，健康索引无需修复，过期索引仍须重建"(t) {
+    withMigrationFixture(({ root, dir, index, graph, opts }) => {
+      const hint = 'agent.tools:tree-2({action:"tree"}) → tree(query=group) → schema(tools=[name]).';
+      const expected = () => renderIndexMd(fromJSON(nodeFs.readFileSync(graph, "utf8")), hint);
+      const read = () => nodeFs.readFileSync(index, "utf8");
+      nodeFs.writeFileSync(index, expected());
+      const initial = apply(root, { ...opts, stamp: new Date(NOW) });
+      t.eq(initial.indexesRepaired, undefined);
+      t.eq(read(), expected());
+      appendAttempt(dir);
+      const archived = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      t.eq(archived.archived, 1);
+      t.eq(read(), expected());
+      nodeFs.appendFileSync(index, "\nstale");
+      t.eq(apply(root, { ...opts, stamp: new Date(NOW + 2) }).indexesRepaired, ["sess-replay"]);
+      t.eq(read(), expected());
+      const merge = (n) => mergeSidecar(dir, { ...opts, apply: true, stamp: new Date(NOW + n) });
+      t.eq(merge(3).merged, 1);
+      t.eq(read(), expected());
+      const again = merge(4);
+      t.eq(again.indexRebuilt, false);
+      t.eq(again.backupDir, "");
+      nodeFs.appendFileSync(index, "\nstale");
+      t.eq(merge(5).indexRebuilt, true);
+      t.eq(read(), expected());
+    });
+  },
+
+  "维护索引不沿用伪造的工具提示或正文中的工具段"(t) {
+    withMigrationFixture(({ root, graph, index, opts }) => {
+      const g = fromJSON(nodeFs.readFileSync(graph, "utf8"));
+      const hint = 'tools({action:"tree"}) → tree(query=group) → schema(tools=[name]).';
+      const clean = renderIndexMd(g);
+      const invalid = [renderIndexMd(g, hint + " extra"), renderIndexMd(g, "bad name." + hint), clean + "\n\n" + renderIndexMd(g, hint)];
+      for (const [n, text] of invalid.entries()) {
+        nodeFs.writeFileSync(index, text);
+        apply(root, { ...opts, stamp: new Date(NOW + n) });
+        t.eq(nodeFs.readFileSync(index, "utf8"), clean);
+      }
+    });
+  },
+
   "迁移基于已重放的图估算大小，校验备份 delta，回滚逐字恢复"(t) {
     withMigrationFixture(({ root, dir, graph, opts, sessionId }) => {
       const attempt = appendAttempt(dir);
