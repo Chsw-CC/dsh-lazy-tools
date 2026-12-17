@@ -29,6 +29,8 @@ export interface Config {
   toolHints?: boolean
   /** Enable live tool-tree discovery and the optional compaction bridge (default false). */
   kifuTools?: boolean
+  /** Replace basic compaction in the named presets. Empty by default. Enables the tree with hideOthers. */
+  kifuPresets?: string[]
   /** Permit local compression of long model-facing CLI output. Default true. */
   compressOutputs?: boolean
   /** Minimum text length, in UTF-16 code units. Default 1200, range 256–65536. */
@@ -54,4 +56,4 @@ export interface Config {
 export declare const Config: unknown
 export declare const name: string
 export declare const inject: string[]
-export declare function apply(ctx: unknown, config?: Config): void
+export declare function apply(ctx: unknown, config?: Config): void | Promise<void>

@@ -6,10 +6,10 @@
 - Copy a session with its history into a registered DSH 0.3 preset from the session menu or `/mode-copy`. Keep the original by default. Opt-in archival respects host activity checks and attempts to undo an archive if the source advances during the write.
 - Add optional `kifuTools` discovery by group, signature and schema. The companion keeps a lookup hint in the index and replaces attributed tool instructions only in the summarizer's private request.
 - Repair incomplete checkpoint history from the same session's local log, retaining the original cutoff and retrying incomplete reads.
-- Merge the companion `dsh-gokifu-compact` plugin into `compact/` while keeping it independently installable and preserving its history.
+- Ship Kifu in the same package, off by default. Select presets in the panel or via `kifuPresets`. Existing Agents retain their engine. Preserve third-party backends and restore basic compaction on disable.
 - Share the lazy recall footer formatter as `recallFooter` and `MAX_RECALL_REFS`, so the compaction plugin preserves the latest recall references verbatim when it folds older messages.
 - Add cross-plugin contract tests for the footer parser, deduplication and cache bound.
-- Test DSH 0.3.0-rc.3 alongside rc.1 and 0.2.2-rc.5. Respect web-only Chat scopes and keep the Windows `pwsh` entry direct by default.
+- Test DSH 0.3.0-rc.4 alongside rc.3, rc.1 and 0.2.2-rc.5. Allow Bash replay without `description` on rc.4 while preserving its model schema, output compression and recall. Respect web-only Chat scopes and keep Windows `pwsh` direct by default.
 - Share registry policy and schema work across agents. Reuse complete listings only within the same permission view and recover after transient registry errors.
 - Filter usage by preset before projecting session titles. Keep historical preset choices and separate call counts for each preset.
 - Bound recall storage by agent, age and bytes. Verify access before offering summaries and on every recall. Preserve accepted IDs across enabled configuration edits and temporary permission changes.

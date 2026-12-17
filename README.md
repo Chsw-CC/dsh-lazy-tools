@@ -28,7 +28,9 @@
 > 一次绕路是好几轮请求，而它躲开的那行 schema 只有几十个 token。
 > 本插件的第一目标不是"少放 schema 进提示"，是**不改变会话行为**。
 
-支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 覆盖 `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.3`。在 rc.3 的内置聊天预设中，宿主只开放网页搜索与抓取。该预设没有工具箱时，插件不会补入其他工具、目录提示或调用建议。
+支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 覆盖 `0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.3` 和 `0.3.0-rc.4`。rc.3 和 rc.4 的内置聊天预设只开放网页搜索与抓取。没有工具箱时，插件不会补入其他工具、目录提示或调用建议。
+
+在 [DSH rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) 中，模型仍按 Bash 参数表提供 `description`。执行已有调用时允许省略该字段，输出精简和回看照常工作。空白说明和空命令仍交由宿主拒绝。
 
 - **原生模式**下，模型直接调用常驻工具和 `toolbox`。
 - **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
@@ -277,15 +279,19 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 只有显式设置 `archiveOld: true` 才尝试归档空闲的原会话，命令加 `--keep-old` 可单次保留。菜单默认等页面确认主视图已载入副本，再由服务端复核副本。确认来自已获授权的客户端，服务端无法独立验证页面显示。关闭 `openNew` 或使用命令时跳过页面确认。
 
-归档不会请求停止活动。插件在归档前后复核原会话，发现新增事件或归档后读取失败会尝试撤销归档。DSH 0.3.0-rc.3 不支持带事件序号的原子归档，期间短暂隐藏、进程退出或撤销失败都可能需要手工处理。此时请检查归档列表。副本只包含复制时的历史，后续消息仍在原会话中。
+归档不会请求停止活动。插件在归档前后复核原会话，发现新增事件或归档后读取失败会尝试撤销归档。DSH 0.3.0-rc.3 和 rc.4 不支持带事件序号的原子归档，期间短暂隐藏、进程退出或撤销失败都可能需要手工处理。此时请检查归档列表。副本只包含复制时的历史，后续消息仍在原会话中。
 
 此功能参考 [LZ-jun/dsh-purge-changer](https://github.com/LZ-jun/dsh-purge-changer)，只使用宿主已有的预设。缺少会话复制接口时，工具收纳和输出压缩仍可使用。
 
-### 与棋谱压缩配合
+### 内置棋谱（按模式开启）
 
-本仓库同时收录同门的上下文压缩后端 [`compact/`](compact/README.md)（`dsh-gokifu-compact`）。两个插件可分别安装；同时启用时，本插件负责在工具执行后精简模型看到的输出，棋谱压缩负责把更早的会话历史折叠成摘要。
+工具收纳从 1.12.0 起随包提供 [GOkifu](https://github.com/MYCF711/dsh-GOkifu-compact) 棋谱引擎和原 MIT 许可。安装或升级后默认关闭，无需另装棋谱。已在 DSH 0.3.0-rc.3 和 rc.4 验证启停。
 
-在工具收纳配置中启用 `kifuTools: true`，并保持 `hideOthers: true`。模型可以从棋谱索引进入工具箱，按三层查询。先用 `toolbox({action:"tree"})` 看分组，再用 `toolbox({action:"tree",query:"mcp__docs__*"})` 查看该组签名，最后用 `toolbox({action:"schema",tools:["mcp__docs__search"]})` 取完整参数。分组和工具名以当前返回为准，翻页时原样传入 `Next query`。每次查询都会检查当前权限。索引只保存入口，工具清单和参数不会写入棋谱。
+打开「工具放行 → 内置棋谱」，勾选要使用的 Agent 预设并保存，也可以在插件设置中填写 `kifuPresets`。例如只勾选 `standard` 时，PTC 继续使用原来的压缩后端。取消全部勾选并保存即可关闭。新建或重新打开的 Agent 使用新配置，运行中的 Agent 保留原来的压缩引擎。压缩和会话收尾可能调用模型并产生费用。自动补折已归档会话默认关闭。
+
+插件只在运行时替换预设中唯一、已启用且隔离的基础压缩引擎。已有独立棋谱或其他压缩后端的模式会显示不可用。切换前请先恢复该模式的基础压缩配置。关闭内置棋谱不会删除本地棋谱记录。需要降级时请先备份 `DSH_HOME/chess-context`，旧引擎可能无法读取新版记录。
+
+保持 `hideOthers: true` 时，选中任一棋谱预设会同时开启工具箱的三层查询。也可单独设置 `kifuTools: true`，沿用现有压缩后端。先用 `toolbox({action:"tree"})` 看分组，再用 `toolbox({action:"tree",query:"mcp__docs__*"})` 查看该组签名，最后用 `toolbox({action:"schema",tools:["mcp__docs__search"]})` 取完整参数。分组和工具名以当前返回为准，翻页时原样传入 `Next query`。每次查询都会检查当前权限。索引只保存入口，工具清单和参数不会写入棋谱。
 
 启用后，棋谱在摘要请求副本里用收纳提示替换宿主标明来源的工具箱说明和 PTC SDK，保留其他系统约束与原始消息。关闭该选项可恢复原提示，已有历史摘要保持原样。查询目录会占用工具调用和返回文本的上下文，不会单独调用摘要模型。
 
@@ -379,7 +385,8 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
     toolHints: true               # 按当前用户请求提示至多 3 个已收纳工具
-    kifuTools: false              # 开启三层工具查询和棋谱摘要协作
+    kifuPresets: []               # 例如 [standard, ptc]，空列表关闭内置棋谱
+    kifuTools: false              # 也可单独开启三层工具查询和棋谱摘要协作
     archiveOld: false             # 设为 true 才尝试归档空闲的原会话
     openNew: true                 # 从菜单复制后打开副本
     compressOutputs: true         # 设为 false 时禁用压缩与回看，面板无法覆盖
