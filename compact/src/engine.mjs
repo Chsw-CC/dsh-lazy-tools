@@ -38,7 +38,7 @@ import {
 import { createWorldTracker } from "./rooms/world.mjs";
 import { isCheckpointSource, normalizeRange, planFold } from "./rooms/fold-planner.mjs";
 import { debtOfGraph, closeoutSettles, listDebts, rankDebts } from "./rooms/closeout-backfill.mjs";
-import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeoutExceedsLimit, closeoutTargets, advanceGap, planCloseoutChunks, planChunkedCloseout, runChunkedCloseout, applyCloseoutOutcome} from "./rooms/closeout-plan.mjs";
+import {closeoutTimeoutAdvice, recentFoldP90, CLOSEOUT_MAX_FOLD_TOKENS, closeoutExceedsLimit, closeoutTargets, retainOfflineTargets, advanceGap, planCloseoutChunks, planChunkedCloseout, runChunkedCloseout, applyCloseoutOutcome} from "./rooms/closeout-plan.mjs";
 import { renderFacts, danglingStats, estimateTokens, collectConstraints } from "./rooms/ledger.mjs";
 import { measureFoldQuality, sanitizeSummaryIds } from "./rooms/fold-quality.mjs";
 import { buildChessInstruction, extractConstraintsBlock, parseFactGuardEnvelope, renderFactGuardedSummary } from "./rooms/facts-prompt.mjs";
@@ -3025,6 +3025,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    */
   #recordCloseoutOutcome(sessionId, ref, result, error) {
     if (typeof sessionId !== "string" || sessionId === "") return;
+    if (result?.verifiedEmpty && result.committed) return; // 已核销落盘，不能再以零段失败覆盖。
     try {
       const live = this.graphs.get(sessionId);
       if (live === undefined || live === null) return;
@@ -4048,7 +4049,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 持久层已确认基线提交（rename 成功）时，只读回读失败不能把已提交的一段误报为未落盘。
       if (!persisted && commitConfirmed) persisted = true;
       const flushError = typeof report?.results?.[0]?.persistError === "string" ? report.results[0].persistError : null;
-      const ok = !reportMissing && childError === null && flushError === null && report?.busy !== true && report?.cancelled !== true && (noDebt || (wrote && persisted));
+      const ok = !reportMissing && childError === null && flushError === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
       const stopped = report?.results?.[0]?.stopped;
       const error = childError ?? report?.error ?? flushError ?? (report?.cancelled === true ? "补折已取消" : null) ??
         (reportMissing ? "补折执行没有返回报告" : null) ?? (wrote && !persisted ? "折痕落盘校验失败" : null) ??
@@ -4445,6 +4446,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           error: lastOutcome?.error ?? null,
           ...(typeof lastOutcome?.persistError === "string" ? { persistError: lastOutcome.persistError } : {}),
           ...(lastOutcome?.committed === true ? { committed: true } : {}),
+          ...(lastOutcome?.verifiedEmpty === true ? { verifiedEmpty: true } : {}),
           ...(lastOutcome?.baselineReplaced === true ? { baselineReplaced: true } : {}),
         });
         try {
@@ -4650,8 +4652,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
         ? gapEndReal
         : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
-      // 在线已覆盖的前缀把小缺口和尾债隔开时，即使缺口小于门槛也不能跨过它合并。
-      const rangeEndRaw = resume ? Math.min(debt.maxSeq, targets[0].end) : debt.maxSeq;
+      // 显式尾缺口必须独立核实，即使只有一条 step/end，也不能被后续追加的消息掩盖。
+      const tailGap = graph.closeout?.offlineUncoveredTail;
+      const checkingTail = !(graph.closeout?.offlineUncoveredHead?.events > 0) && tailGap?.events > 0 &&
+        Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
+      const rangeEndRaw = Math.min(debt.maxSeq, resume ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
       // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
       //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
       //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
@@ -4667,6 +4672,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let events = [];
       let chosenCoversRange = false;
       let prefixFallback = null;
+      let verifiedEmpty = false;
       let sawRangeIncomplete = false;
       let sawCorrupt = false;
       let sawReadError = false;
@@ -4706,18 +4712,18 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           logStats = stats;
           continue;
         }
-        // 文件头 `{type:"session"}` 只用于身份校验，不算可折事件；与 collectMessages 同口径，
-        // 只有 user/message 或 assistant/message 才算可折消息。仅有文件头+step/end 的日志不选定，
-        // 继续向后找完整副本；选定后仍保留其中的工具/步骤事件作为折叠输入上下文。
+        // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
         const foldableEvents = attemptEvents.filter(
           (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
         );
-        const hasFoldableMessage = foldableEvents.some((event) => event.type === "user/message" || event.type === "assistant/message");
-        if (!hasFoldableMessage) {
-          sawHeaderOnly = true;
-          logStats = stats;
-          continue;
+        let candidateMinSeq = Number.POSITIVE_INFINITY;
+        let candidateMaxSeq = Number.NEGATIVE_INFINITY;
+        for (const event of foldableEvents) {
+          const seq = Number(event.seq);
+          if (seq < candidateMinSeq) candidateMinSeq = seq;
+          if (seq > candidateMaxSeq) candidateMaxSeq = seq;
         }
+        const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
         // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
         // 直接收工，错过另一个真正含该区间消息的候选。
         const provisional = collectMessages(attemptEvents, {
@@ -4728,22 +4734,23 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
         const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
         if (!providesInput) {
-          sawHeaderOnly = true;
+          // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
+          // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
+          if (checkingTail && rangeEnd === gapEnd) {
+            const seen = new Set();
+            for (const event of foldableEvents) {
+              const seq = Number(event.seq);
+              if (Number.isInteger(seq) && seq >= rangeStart && seq <= rangeEnd && event.type) seen.add(seq);
+            }
+            if (coversRange && seen.size === rangeEnd - rangeStart + 1) verifiedEmpty = true;
+            else sawRangeIncomplete = true;
+          } else sawHeaderOnly = true;
           logStats = stats;
           continue;
         }
         // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
         // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
         // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
-        let candidateMinSeq = Number.POSITIVE_INFINITY;
-        let candidateMaxSeq = Number.NEGATIVE_INFINITY;
-        for (const event of foldableEvents) {
-          const seq = Number(event?.seq);
-          if (!Number.isFinite(seq)) continue;
-          if (seq < candidateMinSeq) candidateMinSeq = seq;
-          if (seq > candidateMaxSeq) candidateMaxSeq = seq;
-        }
-        const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
         if (coversRange) {
           // 找到完整且含可折事件的候选：绑定并停止搜索。
           logFile = candidate;
@@ -4766,6 +4773,28 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         logStats = prefixFallback.stats;
         events = prefixFallback.events;
         chosenCoversRange = false;
+      }
+      if (logFile === null && verifiedEmpty) {
+        const empty = { tier: "offline", folded: 0, chunks: 0, usage: null };
+        if (this.activeSessions?.has?.(id)) return { ...empty, stopped: "session-active", partial: true };
+        const previous = graph.closeout;
+        const next = { ...previous, offlineVerifiedThrough: rangeEnd, foldNote: "nothing-to-fold:empty" };
+        delete next.offlineUncoveredTail;
+        delete next.partial;
+        delete next.foldError;
+        if (!Number(next.folded)) delete next.folded;
+        const partial = retainOfflineTargets(next, targets, rangeEnd);
+        // 同步写回，失败时恢复欠账。核验不产生折痕、模型用量或新增折叠计数。
+        graph.closeout = next;
+        let committed = false;
+        try {
+          const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
+          committed = written?.ok === true || written?.baselineReplaced === true;
+        } finally {
+          if (!committed) graph.closeout = previous;
+        }
+        if (!committed) return { ...empty, stopped: "persist-error", partial: true };
+        return { ...empty, stopped: "done", verifiedEmpty: true, committed, partial };
       }
       if (logFile === null) {
         if (sawReadError) {
@@ -5004,17 +5033,18 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         rangeStart,
         rangeEnd,
         // ★ C522：把"旧缺口有多大"告诉写回方 —— 它要按这次真压掉的量把游标往前推
-        previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined,
+        // 未核实尾缺口的 events 包括步骤事件，不能拿它减去消息数来推算前段缺口。
+        previousGapEvents: !checkingTail && debt.gap != null ? Number(debt.gap.events) : undefined,
         provider: target0.provider,
         model: target0.model,
       });
-      // 一次只补一个连续区间。填完独立前段后仍须保留在线游标，下一轮才能接着补尾段。
-      if (resume && targets.length > 1) {
-        candidate.closeout.partial = true;
-        outcome.partial = true;
-      } else if (!applied.partial) {
-        delete candidate.closeout.chunkedThrough;
-      }
+      // 完整日志确认本段之后只有非消息事件时，这些步骤也已核实；短日志与裁剪输入不能这样推进。
+      const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
+      outcome.partial = retainOfflineTargets(candidate.closeout, targets, through);
+      // 补独立前段时，新折痕的终点可能比原来的更早。续折不得重新读取中间已折过的区间。
+      const verified = Math.max(through, debt.lastFoldSeq ?? 0, candidate.closeout.offlineVerifiedThrough ?? 0);
+      if (verified > result.coveredEnd) candidate.closeout.offlineVerifiedThrough = verified;
+      else delete candidate.closeout.offlineVerifiedThrough;
       const lastChunk = result.chunks[result.chunks.length - 1];
       const expectedMark = candidate.foldMarks?.at(-1);
       const sameFoldMark = (mark) =>
