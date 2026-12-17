@@ -21,12 +21,13 @@ function makeHost(overrides = {}) {
   ]
   let storedEvents = []
   let childId = ''
+  let childMode
   let childInherited = 0
   let verifyCalls = 0
   const sourceSeq = overrides.sourceSeq ?? sourceEvents.length
   const persisted = overrides.persisted ?? sourceSeq
   const sourceData = {
-    header: { id: 'session-old', cwd: 'C:/work/demo', agentPreset: 'standard' },
+    header: { id: overrides.sourceId ?? 'session-old', cwd: 'C:/work/demo', agentPreset: 'standard' },
     seq: sourceSeq,
     ...(persisted === undefined ? {} : { persistedEventCount: persisted }),
     inheritedEventCount: 0,
@@ -34,6 +35,7 @@ function makeHost(overrides = {}) {
       calls.push(['fork', id, options])
       if (overrides.forkError) throw overrides.forkError
       childId = id
+      childMode = options.meta.agentPreset
       const prefix = sourceEvents.slice(0, options.at + 1).map(event => ({ ...event }))
       childInherited = prefix.length
       storedEvents = [
@@ -99,10 +101,14 @@ function makeHost(overrides = {}) {
       }
       if (overrides.verifyError) throw overrides.verifyError
       return {
-        header: { id: overrides.storedId ?? id, isSeeded: true },
+        header: { id: overrides.storedId ?? id, isSeeded: true, agentPreset: overrides.storedMode ?? childMode },
         inheritedEventCount: childInherited,
         seq: storedEvents.length,
-        async readEvents() { return [...storedEvents] },
+        persistedEventCount: overrides.storedCount,
+        async readEvents(...range) {
+          overrides.onRead?.(range)
+          return storedEvents.slice(...range)
+        },
         async close() { calls.push(['verify.close']) },
       }
     },
@@ -277,6 +283,24 @@ test('keeps the source visible if the copy cannot be attached or storage returns
       assert.equal(result.attached, false)
       assert.equal(result.archiveSkipped, true)
     }
+  }
+})
+
+test('checks only the durable seed marker and never archives on identity, mode or prefix mismatches', async () => {
+  const input = { sessionId: 'session-old', mode: 'writer', archiveOld: true }
+  const reads = []
+  const good = makeHost({ storedCount: 4, onRead: range => reads.push(range) })
+  assert.equal((await copySessionToMode(good.ctx, input)).archived, true)
+  assert.deepEqual(reads, [[3, 4]])
+  for (const [options, code] of [
+    [{ sourceId: 'other' }, 'source-unreadable'],
+    [{ sourceSeq: 5 }, 'fork-failed'],
+    [{ storedMode: 'standard' }, 'verify-failed'],
+    [{ storedCount: 3 }, 'verify-failed'],
+  ]) {
+    const host = makeHost(options)
+    assert.equal((await copySessionToMode(host.ctx, input)).code, code)
+    assert.equal(host.calls.some(([name]) => name === 'archiveSession' || name === 'attachSession'), false)
   }
 })
 
