@@ -100,9 +100,21 @@ try {
   assert.ok(registry.inspectCompositions(retained.ctx)[0].modules.some(mod => mod.moduleName === bundled))
   assert.ok(registry.inspectCompositions(fresh.ctx)[0].modules.some(mod => mod.moduleName === base))
   await fresh.dispose()
-  await retained.dispose()
-  await check(base)
+  // The previously retained revision disappears while restart is in flight.
+  // Both before and after the restart there is exactly one active Kifu.
+  const standardFiber = loader.resolve('preset-standard').fiber
+  const restart = standardFiber.restart.bind(standardFiber)
+  let released = false
+  standardFiber.restart = async () => {
+    await restart()
+    if (!released) {
+      released = true
+      await retained.dispose()
+    }
+  }
   await save(['standard', 'ptc'], [])
+  delete standardFiber.restart
+  assert.equal(released, true)
   await check(bundled, bundled)
   await save(['ptc'], ['standard', 'ptc'])
   await check(base, bundled)
