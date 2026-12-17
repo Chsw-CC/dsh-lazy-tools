@@ -2361,6 +2361,32 @@ tests["CR25 closeoutNow 实际折叠完成后清除旧失败与部分完成标�
   t.eq(closeout.folded, 1);
   for (const key of ["partial", "foldError", "foldNote"]) t.eq(closeout[key], undefined, `成功后应清除 ${key}`);
 };
+tests["R2 单段收尾按新增折痕推进旧的尾缺口，保留未覆盖部分"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  for (const [start, end, expected] of [
+    [101, 140, undefined], [101, 120, { from: 121, end: 140, events: 20 }],
+    [121, 140, { from: 101, end: 120, events: 20 }], [141, 150, { from: 101, end: 140, events: 40 }],
+  ]) {
+    const dir = nodePath.join(graphDir, `r2-gap-${start}-${end}`);
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: dir, auto: false });
+    const session = await p22Session(ctx, `r2-gap-${start}-${end}`);
+    const graph = engine.graphs.get(session.id);
+    for (const node of Object.values(graph.nodes)) node.seq = 140;
+    graph.foldMarks = [{ seqStart: 1, seqEnd: 100, trigger: "pressure" }];
+    graph.closeout = { partial: true, offlineUncoveredTail: { from: 101, end: 140, events: 40 } };
+    engine.compactIfNeeded = async () => {
+      graph.foldMarks.push({ seqStart: start, seqEnd: end, trigger: "backfill" });
+      return { tier: "single" };
+    };
+    t.eq((await engine.closeoutNow({ session })).folded, true);
+    const saved = await readGraphReplayed(dir, session.id);
+    t.eq(saved.closeout.offlineUncoveredTail, expected);
+    t.eq(saved.closeout.partial, expected ? true : undefined);
+    t.eq(debtOfGraph(saved).due, !!expected);
+  }
+};
 tests["C216 归档收尾不会碰「启动前就已归档」的历史会话（没有会话对象 ⇒ 不白跑模型）"] = async () => {
   const { Engine, graphDir } = await load();
   const dir = nodePath.join(graphDir, "c216-history");
@@ -2976,6 +3002,34 @@ tests["C458 清洗接线：模型编出来的 id 在落库前就变成 n?/e?（�
   t.eq(text.includes("n999"), false, "n999 不许留在 checkpoint 里");
   t.eq(text.includes("e77"), false, "e77 同理");
 };
+tests["R2 折痕只统计模型块实际检查和替换的 ID，机械约束逐字保留"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const previous = globalThis.__D460_SUMMARY_TEXT__;
+  try {
+    for (const [text, checked, removed] of [["完成", 0, 0], ["见 n1 和 e7777", 2, 1]]) {
+      const ctx = makeCtx({ measureTotal: () => 300_000 });
+      const dir = nodePath.join(graphDir, `r2-sanitize-${checked}`);
+      const engine = new Engine(ctx, { graphDir: dir, auto: false, growthFloorTokens: 0, minFoldTokens: 0, retainRatio: 0.1 });
+      const session = await p22Session(ctx, `r2-sanitize-${checked}`);
+      const graph = engine.graphs.get(session.id);
+      graph.nodes.n1.constraints = ["必须保留 n9999"];
+      globalThis.__D460_SUMMARY_TEXT__ = text;
+      engine._chessActiveRange = { start: 1, end: 3 };
+      const out = await engine.summarize({ messages: [] }, { session, options: {} });
+      engine._chessActiveRange = null;
+      t.includes(out.summary.map(b => b.text).join("\n"), "必须保留 n9999");
+      t.eq(out.summary[0].text, text.replace("e7777", "e?"));
+      await engine.compactIfNeeded({ session, options: {} }, "pressure");
+      const mark = graph.foldMarks.at(-1);
+      t.eq(mark.sanitizedIds, removed);
+      t.eq(mark.sanitizeChecked, checked);
+      t.eq(mark.sanitizeRan, checked > 0);
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.__D460_SUMMARY_TEXT__;
+    else globalThis.__D460_SUMMARY_TEXT__ = previous;
+  }
+};
 tests["C487 规则摘要的失败行必须截断字段（31k 字符的降级摘要反而更贵）"] = async (t) => {
   const { Engine } = await load();
   const dir = nodePath.join(GRAPHS, "c487-rule-trim");
@@ -3199,7 +3253,8 @@ export async function runAutoBackfillTickFixture({
           edges: {},
           order: ["n1", "n2"],
           stateIndex: {},
-          foldMarks: [],
+          foldMarks: spec.foldMarks ?? [],
+          closeout: spec.closeout,
           createdAt: now,
           updatedAt: now,
         }),
@@ -3215,6 +3270,7 @@ export async function runAutoBackfillTickFixture({
     process.env.DSH_GOKIFU_AUTO_BACKFILL_BUDGET_SEC = String(budgetSec);
     const ctx = makeCtx();
     const calls = [];
+    const requestPrompts = [];
     const requestTargets = [];
     const requestOptions = [];
     const requestHasSessionId = [];
@@ -3226,6 +3282,7 @@ export async function runAutoBackfillTickFixture({
       const spec = [...specs].sort((a, b) => b.id.length - a.id.length).find((candidate) => prompt.includes(`goal-${candidate.id}`));
       if (!spec) throw new Error("fixture: 模型请求里没有可识别的会话");
       calls.push(spec.id);
+      requestPrompts.push(prompt);
       requestTargets.push({ provider: options.provider ?? null, model: options.model ?? null });
       requestOptions.push({ thinking: options.thinking ?? null, reasoningEffort: options.reasoning_effort ?? null });
       requestHasSessionId.push(Object.prototype.hasOwnProperty.call(options, "sessionId"));
@@ -3275,6 +3332,8 @@ export async function runAutoBackfillTickFixture({
           }
           return original(...args);
         };
+      } else if (typeof entry === "function") {
+        entry(engine, session);
       } else if (entry !== "null") {
         throw new Error(`unknown closeout entry fixture: ${entry}`);
       }
@@ -3285,7 +3344,7 @@ export async function runAutoBackfillTickFixture({
       spec.id,
       JSON.parse(nodeFs.readFileSync(nodePath.join(graphDir, "sessions", spec.id, "graph.json"), "utf8")),
     ]));
-    return { report, calls, requestTargets, requestOptions, requestHasSessionId, requestPurposes, maxActive, graphs };
+    return { report, calls, requestPrompts, requestTargets, requestOptions, requestHasSessionId, requestPurposes, maxActive, graphs };
   } finally {
     clearTimeout(engine?._autoBackfill?.first);
     clearInterval(engine?._autoBackfill?.timer);
@@ -3298,6 +3357,81 @@ export async function runAutoBackfillTickFixture({
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 }
+
+tests["R2 分段超时后宽限期内成功只记在线提交，确认取消才转离线"] = async (t) => {
+  for (const mode of ["commit", "cancel", "pending"]) {
+    const id = `r2-grace-${mode}`;
+    let aborted = false;
+    const { calls, graphs } = await runAutoBackfillTickFixture({
+      sessions: [{ id, events: 300, foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 100_000 }] }],
+      config: { closeoutMaxFoldTokens: 150_000, closeoutTimeoutMs: 20 },
+      entry(engine, session) {
+        session.surface.nodes = [101, 250, 251, 300];
+        const original = engine.compactRegion;
+        engine.compactRegion = async (start, end, agent, signal) => {
+          await new Promise(resolve => setTimeout(resolve, 70));
+          aborted = signal.aborted;
+          if (mode === "pending") await new Promise(resolve => setTimeout(resolve, 1600));
+          if (mode !== "commit") throw signal.reason;
+          return original(start, end, agent, signal);
+        };
+      },
+    });
+    t.eq(aborted, true, "必须真正经过取消信号");
+    t.eq(calls, mode === "cancel" ? [id] : []);
+    const graph = graphs[id];
+    t.eq(graph.foldMarks.filter(m => m.trigger === "archive-offline").length, mode === "cancel" ? 1 : 0);
+    if (mode === "pending") {
+      t.eq(graph.closeout.chunkedFolded, 0);
+      t.includes(graph.closeout.foldError, "host commit unconfirmed");
+    } else if (mode === "commit") {
+      t.eq(graph.closeout.chunkedFolded, 1);
+      t.eq(graph.closeout.chunkedThrough, 250);
+      t.eq(graph.closeout.partial, true);
+    }
+  }
+};
+
+tests["R2 单段超时后宽限期新增折痕即使达到保留上限也不转离线"] = async (t) => {
+  const id = "r2-grace-single";
+  const foldMarks = Array.from({ length: 20 }, (_, i) => ({ seqStart: i + 1, seqEnd: i + 1 }));
+  const { calls, graphs } = await runAutoBackfillTickFixture({
+    sessions: [{ id, events: 60, foldMarks }],
+    config: { closeoutTimeoutMs: 20 },
+    entry(engine) {
+      engine.compactIfNeeded = async (_, trigger, signal) => {
+        await new Promise(resolve => setTimeout(resolve, 70));
+        t.eq(signal.aborted, true);
+        const marks = engine.graphs.get(id).foldMarks;
+        marks.shift();
+        marks.push({ seqStart: 21, seqEnd: 60, trigger });
+        return { tier: "single" };
+      };
+    },
+  });
+  t.eq(calls, []);
+  t.eq(graphs[id].foldMarks.at(-1).trigger, "backfill");
+  t.eq(graphs[id].closeout.folded, 1);
+};
+
+tests["R2 自动离线续折跳过在线前缀，独立的小前段缺口单独补完"] = async (t) => {
+  for (const head of [false, true]) {
+    const id = `r2-offline-${head}`;
+    const closeout = { partial: true, chunkedThrough: 200, chunkedFolded: 1, folded: 1 };
+    if (head) closeout.offlineUncoveredHead = { from: 5, end: 9, events: 5 };
+    const { requestPrompts, graphs } = await runAutoBackfillTickFixture({
+      sessions: [{ id, events: 205, foldMarks: [{ seqStart: 10, seqEnd: 100 }], closeout }],
+      config: { closeoutMinEvents: 40 },
+    });
+    const expected = head ? [[5, 9], [201, 205]] : [[201, 205]];
+    const marks = graphs[id].foldMarks.filter(m => m.trigger === "archive-offline");
+    t.eq(marks.map(m => [m.seqStart, m.seqEnd]), expected);
+    t.eq(requestPrompts.map(p => [...p.matchAll(/第 (\d+) 步/g)].map(m => Number(m[1]))),
+      expected.map(([start, end]) => Array.from({ length: end - start + 1 }, (_, i) => start + i)));
+    t.eq(graphs[id].closeout.partial, undefined);
+    t.eq(graphs[id].closeout.chunkedThrough, undefined);
+  }
+};
 
 tests["C527 自动补账一次 tick 里连续推进（否则大会话要补好几天）"] = async (t) => {
   const { report, calls, maxActive, graphs } = await runAutoBackfillTickFixture({
