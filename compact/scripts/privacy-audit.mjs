@@ -310,7 +310,11 @@ export function auditChanged({ cwd = process.cwd(), exemptions = EXEMPTIONS } = 
 
 function parsePackList(stdout) {
   const parsed = JSON.parse(String(stdout ?? "").trim());
-  const first = Array.isArray(parsed) ? parsed[0] : parsed;
+  // npm 10 returns an array, npm 12 keys the manifest by package name.
+  // This audit covers one package. Reject ambiguous multi-package output.
+  const manifests = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.files) ? [parsed] : Object.values(parsed ?? {});
+  if (manifests.length !== 1) return [];
+  const [first] = manifests;
   if (!first || !Array.isArray(first.files) || first.files.length === 0) return [];
   return first.files.map((entry) => normalizePath(entry?.path)).filter(Boolean);
 }
