@@ -443,7 +443,7 @@ function stripYamlCommentForAnchor(line) {
  * 外部 `&anchor` 不会一起迁移；Psych 会以 AnchorNotDefined 拒绝整份文件。
  * 放在 yaml-block-scalar 让 foreign-presets 与 user-patch 共用同一实现（保持房间依赖面干净）。
  */
-export function hasExternalAnchorReference(blockText) {
+export function hasExternalAnchorReference(blockText, referenced = undefined) {
   const lines = String(blockText ?? "").replace(/\r\n/g, "\n").split("\n");
   const tracker = createBlockScalarTracker();
   const anchors = new Set();
@@ -529,6 +529,7 @@ export function hasExternalAnchorReference(blockText) {
           nodeStart = true;
           continue;
         }
+        if (allowAlias) referenced?.add(m[0]);
         if (allowAlias && !anchors.has(m[0])) {
           // 别名必须引用本块中**此前已经出现**的锚点；块外先前条目的锚点不会被复制。
           return true;

@@ -927,10 +927,11 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
       const separated = !/^[|>]/.test(plain);
       const headerIndex = separated ? i + 1 : i;
       if (headerIndex >= blockEnd) return { status: "error" };
-      const header = separated ? lines[headerIndex].trimStart() : plain;
-      if (separated && (!/^[|>]/.test(header) || lines[headerIndex].length - header.length <= lead)) return { status: "error" };
+      const rawHeader = lines[headerIndex].trimStart();
+      if (separated && (!/^[|>]/.test(rawHeader) || lines[headerIndex].length - rawHeader.length <= lead)) return { status: "error" };
+      const { value: header, comment: headerComment } = separated ? stripOuterComment(rawHeader) : { value: plain, comment: "" };
       if (!isLegacyBlockName(lines, headerIndex, header, lead, blockEnd)) return { status: "none" };
-      const note = plain.startsWith("#") ? ` ${plain}` : comment;
+      const note = (plain.startsWith("#") ? ` ${plain}` : comment) + headerComment;
       lines.splice(i, headerIndex + 2 - i, `${prefix.trimEnd()} '${PKG_NAME}/engine'${note}`);
       return { status: "changed" };
     }

@@ -68,10 +68,12 @@ function selfOwnerOf(homeText) {
 function parseRowScalar(rest) {
   let raw = rest.replace(/^[ \t]+/, "");
   const properties = new Set();
+  let anchor;
   let stringTag = true;
   while (raw.startsWith("&") || raw.startsWith("!")) {
     const token = /^(?:&[^\s,\[\]{}]+|!<[^<>\s]+>|![^<>\s,\[\]{}]*)[ \t]+/.exec(raw);
     if (!token || properties.has(raw[0])) return null;
+    if (raw[0] === "&") anchor = token[0].trim().slice(1);
     if (raw[0] === "!") stringTag = ["!", "!!str", "!<tag:yaml.org,2002:str>"].includes(token[0].trim());
     properties.add(raw[0]);
     raw = raw.slice(token[0].length);
@@ -92,7 +94,7 @@ function parseRowScalar(rest) {
   const value = token[0] === '"' ? decodeDoubleQuotedBody(token.slice(1, -1))
     : token[0] === "'" ? token.slice(1, -1).replace(/''/g, "'") : token;
   if (typeof value !== "string") return null;
-  return { value, stringTag, rawLength: raw.length, suffix };
+  return { value, stringTag, anchor, rawLength: raw.length, suffix };
 }
 
 function parsePresetRowId(rest) {
@@ -100,6 +102,49 @@ function parsePresetRowId(rest) {
   if (!scalar) return { id: null, presetLike: true };
   if (/^preset-[A-Za-z0-9._-]+$/.test(scalar.value)) return { id: scalar.value, presetLike: false };
   return { id: null, presetLike: scalar.value.startsWith("preset-") };
+}
+
+// 流式条目只读，不做逐行替换。只在最外层逗号处分字段，遇到不确定的布局停止规划。
+function inspectFlowId(text) {
+  const unknown = { flow: true, foundKey: true, id: null, presetLike: true };
+  const ends = ["}"];
+  let quote = "", field = "", result;
+  for (let i = 1; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      field += c;
+      if ((quote === '"' && c === "\\") || (quote === "'" && c === "'" && text[i + 1] === "'")) field += text[++i];
+      else if (quote === c) quote = "";
+      continue;
+    }
+    if (c === "#" && /\s/.test(text[i - 1])) {
+      i = text.indexOf("\n", i);
+      if (i < 0) return unknown;
+      field += " ";
+      continue;
+    }
+    if (ends.length === 1 && (c === "," || c === "}")) {
+      if (field.trim() || c === ",") {
+        const pair = parseYamlMappingKey(field.trim());
+        if (!pair || pair.invalidKey || pair.key === "<<") return unknown;
+        if (pair.key === "id") {
+          if (result || /\n/.test(pair.rest.trim())) return unknown;
+          result = { flow: true, foundKey: true, ...parsePresetRowId(pair.rest.trim()) };
+        }
+      }
+      field = "";
+      if (c === "}") {
+        if (!text.slice(i + 1).split("\n").every(line => /^\s*(?:#.*)?$/.test(line))) return unknown;
+        return result ?? { flow: true, foundKey: false, id: null, presetLike: false };
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    if (c === "[" || c === "{") ends.push(c === "[" ? "]" : "}");
+    if ((c === "]" || c === "}") && ends.pop() !== c) return unknown;
+    field += c;
+  }
+  return unknown;
 }
 
 /** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
@@ -123,6 +168,8 @@ function inspectPresetBlockId(blockLines) {
       if (lead !== keyIndent) continue;
       content = raw.slice(lead);
     }
+    const body = content.replace(/^(?:[!&]\S+[ \t]+)*/, "");
+    if (body.startsWith("{")) return inspectFlowId([body, ...blockLines.slice(i + 1)].join("\n"));
     const entry = parseYamlMappingKey(content);
     if (entry?.invalidKey) {
       return { foundKey: true, id: null, presetLike: true };
@@ -223,6 +270,7 @@ function memberField(line, key) {
   return {
     indent,
     value: scalar.value,
+    anchor: scalar.anchor,
     replace: (value) => line.slice(0, -scalar.rawLength) + value + scalar.suffix,
   };
 }
@@ -232,6 +280,7 @@ export function swapCompactionMemberWithReport(lines) {
   const next = [...lines];
   // 成员扫描器只认简单的根 ID。仅在扫描副本里展开已解码的 ID，避免退回片段模式误换示例。
   const root = inspectPresetBlockId(lines);
+  if (root.flow) return { lines: null, unreplaced: ["流式映射不支持逐行替换"], failed: true };
   if (root.id !== null) next[root.index] = `${lines[root.index].slice(0, root.keyIndent)}id: ${root.id}`;
   const found = findCompactionPluginMembers(next);
   if (root.id !== null) next[root.index] = lines[root.index];
@@ -240,6 +289,8 @@ export function swapCompactionMemberWithReport(lines) {
   }
   const unreplaced = [];
   const edits = [];
+  const referenced = new Set();
+  const external = hasExternalAnchorReference(lines.join("\n"), referenced);
   const inspectPair = (idIndex, nameIndex) => {
     const id = memberField(lines[idIndex], "id");
     if (!id && !found.structured) return;
@@ -251,6 +302,10 @@ export function swapCompactionMemberWithReport(lines) {
     const name = nameIndex === null ? null : memberField(lines[nameIndex], "name");
     if (name?.value !== "@deepseek-ai/dsh-compaction-basic" || name.indent !== id.indent) {
       unreplaced.push(`第 ${idIndex + 1} 行 compaction-basic 无法安全成对替换`);
+      return;
+    }
+    if ([id, name].some(field => field.anchor && (external || referenced.has(field.anchor)))) {
+      unreplaced.push(`第 ${idIndex + 1} 行的成员锚点可能被其它字段引用`);
       return;
     }
     edits.push([idIndex, id.replace("gokifu-compact")], [nameIndex, name.replace("'dsh-gokifu-compact/engine'")]);

@@ -277,6 +277,8 @@ tests["块标量迁移保留截尾、显式缩进和正文空白语义"] = (t) =
   const separated = (header) => `${start}# anchor\n    ${header}\n    ${old}${suffix}`;
   t.eq(rewriteEngineNamesDetailed(separated("|")).changed, false);
   t.eq(rewriteEngineNamesDetailed(separated("|-")).text, `${start}'${old}/engine' # anchor${suffix}`);
+  t.eq(rewriteEngineNamesDetailed(separated("|- # keep")).text, `${start}'${old}/engine' # anchor # keep${suffix}`);
+  t.eq(rewriteEngineNamesDetailed(separated("| # keep")).changed, false);
   t.eq(rewriteEngineNamesDetailed(`${start}|\n    ${old}`).text, `${start}'${old}/engine'`);
   t.eq(rewriteEngineNamesDetailed(`${start}|-\n    ${old}\n`).text, `${start}'${old}/engine'\n`);
 };
@@ -294,6 +296,12 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
       .replace("id: compaction-basic", "id: gokifu-compact").replaceAll("@deepseek-ai/dsh-compaction-basic", "dsh-gokifu-compact/engine"));
   }
   const prior = planHomePatch(base, "").next;
+  for (const alias of ["*basic", "*engine", "{ originalPackage: *engine }"]) {
+    const text = base + group("b", `id: &basic compaction-basic${name}`) + `  metadata: ${alias}\n`;
+    const plan = planHomePatch(text, prior);
+    t.eq(plan.selfHealFailures.map(item => item.id), ["preset-x"], alias);
+    t.eq(plan.next, prior);
+  }
   for (const fields of ["id: &basic compaction-basic", "id: &basic compaction-basic\n            name: other", `id: &basic |-\n              compaction-basic${name}`]) {
     const plan = planHomePatch(base + group("b", fields), prior);
     t.eq(plan.selfHealFailures.map((item) => item.id), ["preset-x"]);
@@ -302,6 +310,24 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
   const fragment = swapCompactionMemberWithReport(["- id: compaction-basic", "  name: '@deepseek-ai/dsh-compaction-basic'", "- id: &basic compaction-basic"]);
   t.eq(fragment.failed, true);
   t.eq(fragment.lines, null);
+};
+
+tests["流式预设只检查直接 id，无法解析则保留已有登记"] = (t) => {
+  withHome((home, writeProfile, patch) => {
+    for (const row of ['- {id: preset-x, name: "cordis:group", config: {plugins: []}}',
+      '- {metadata: {id: preset-z}, # comment\n  "id": "preset-x"}', '-\n  {"id":"preset-x"}']) {
+      writeProfile("b", row + "\n");
+      t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b"], row);
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "self-conflict");
+      t.eq(fs.existsSync(patch), false);
+    }
+    writeProfile("b", '- {metadata: {id: preset-x}, id: other}\n');
+    t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), []);
+    for (const row of ['- {id: *unknown}', '- {id: preset-x', '- {id: other, id: preset-x}']) {
+      writeProfile("b", row + "\n");
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "foreign-plan-failed", row);
+    }
+  });
 };
 
 tests["转义 id 键参与跨 profile 冲突检查，无法解码时保留共享文件"] = (t) => {
