@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildOverrideRows, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
-import { rewriteEngineNamesDetailed } from "../src/rooms/preset-format.mjs";
+import { parseEngineBlock, patchEngineBlockConfigRaw, rewriteEngineNamesDetailed } from "../src/rooms/preset-format.mjs";
 import { healHomePatch, otherProfilesDefiningPresetUnderHome, planHomePatch } from "../src/rooms/user-patch.mjs";
 
 export const tests = {};
@@ -30,6 +30,77 @@ function withHome(run) {
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
+
+tests["R25 先写 name 的引擎成员可新增及更新 config，仅改动成员直接字段"] = (t) => {
+  const prefix = "- id: preset-x\n  config:\n    plugins:\n";
+  const member = [
+    "      # keep",
+    "      -   name: 'dsh-gokifu-compact/engine'",
+    "          id: gokifu-compact",
+    "          metadata:",
+    "            config:",
+    "              maxTokens: 99",
+  ].join("\n");
+  const suffix = "\n      - id: keep-me\n";
+  const read = (raw) => parseEngineBlock((prefix + raw + suffix).replaceAll("\n", "\r\n"));
+  const added = patchEngineBlockConfigRaw(read(member), { maxTokens: 4096 });
+  t.eq(added.ok, true);
+  t.ok(added.raw?.startsWith(member + "\n          config:\n            maxTokens: 4096"));
+  const updated = patchEngineBlockConfigRaw(read(added.raw), { maxTokens: 8192 });
+  t.eq(updated.ok, true);
+  t.eq(read(updated.raw).config.maxTokens, 8192);
+  t.ok(updated.raw.startsWith(member));
+  t.eq(patchEngineBlockConfigRaw(read(member + "\n          config: &cfg"), { maxTokens: 1 }).ok, false);
+  t.eq(patchEngineBlockConfigRaw(read(member + '\n          "bad\\q": 1'), { maxTokens: 1 }).ok, false);
+  const next = read(member + "\n      -\n          id: neighbour\n          config:\n            maxTokens: 1");
+  t.eq(next.raw, member);
+  t.eq(patchEngineBlockConfigRaw(next, { maxTokens: 4096 }), added);
+  const configFirst = read("      - config: {}\n        id: gokifu-compact");
+  t.eq(patchEngineBlockConfigRaw(configFirst, { maxTokens: 1 }).ok, false);
+};
+
+tests["R25 预设 ID 带锚点、标签或两者时仍拒绝跨 profile 覆盖"] = (t) => {
+  withHome((home, writeProfile, patch) => {
+    for (const row of ["- id: &p preset-x", "- id: !!str 'preset-x'", '- id: &p !!str "preset-\\x78" # keep', "- name: demo\n  'id': !<tag:yaml.org,2002:str> &p preset-x"]) {
+      writeProfile("b", row + "\n");
+      t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b"], row);
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "self-conflict", row);
+      t.eq(fs.existsSync(patch), false);
+    }
+    writeProfile("b", "- id: &p keep-me\n");
+    t.eq(healHomePatch({ home, profile: "a" }).wrote, true);
+  });
+};
+
+tests["R25 带属性的 ID 无法确定时本地与跨 profile 规划均保留旧登记"] = (t) => {
+  withHome((home, writeProfile, patch) => {
+    const original = planHomePatch(native, "", { profile: "a" }).next;
+    fs.writeFileSync(patch, original);
+    for (const value of ["&p # next line\n    preset-x", "!!str &p |-\n    preset-x", "&p 'preset-x", '!!str "pre\\qset-x"', "&p *other"]) {
+      const text = `- id: ${value}\n`;
+      const plan = planHomePatch(text, original, { profile: "a" });
+      t.ok(plan.layoutError, value);
+      t.eq(plan.next, original);
+      const uncertainHome = original.replace("preset-x", value);
+      const retained = planHomePatch("", uncertainHome, { profile: "a" });
+      t.ok(retained.layoutError, value);
+      t.eq(retained.next, uncertainHome);
+      writeProfile("b", text);
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "foreign-plan-failed", value);
+      t.eq(fs.readFileSync(patch, "utf8"), original);
+    }
+  });
+};
+
+tests["R25 带锚点的预设仅替换 plugins 内的压缩成员，保留示例和 ID 原文"] = (t) => {
+  const example = native.slice(native.indexOf("      - id:"));
+  const row = native.replace("preset-x", "&p preset-x").replace("  config:", `  metadata:\n    examples:\n${example}  config:`);
+  const plan = planHomePatch(row, "");
+  t.eq(plan.ids, ["preset-x"]);
+  t.includes(plan.next, "- id: &p preset-x");
+  t.includes(plan.next, `    examples:\n${example}`);
+  t.includes(plan.next, "    plugins:\n      - id: gokifu-compact");
+};
 
 tests["R25 目录别名和普通 profile 均纳入冲突检查，失效别名中止规划"] = (t) => {
   withHome((home, writeProfile, patch) => {
