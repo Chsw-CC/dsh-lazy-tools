@@ -2762,15 +2762,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
         folded = resultFolded || beforeLastMark !== afterLastMark;
         foldWroteCloseout = JSON.stringify(g.closeout ?? null) !== beforeCloseout;
-        // ★ C572：分段折叠**不写 foldMark**（走 compactRegion），只靠 `chunkedFolded` 留证据；
-        //   这里把它一并写下来，否则"折了但没有证据"会被判成欠账、反复补。
-        if (result?.tier === "chunked") {
-          const n = Number(result.folded) || 0;
-          chunkedEvidence = { chunkedFolded: n, chunkedChunks: Number(result.chunks) || 0 };
-          if (typeof result.stopped === "string" && result.stopped !== "") chunkedEvidence.chunkStopped = result.stopped;
-        } else if (result?.tier === "offline") {
-          chunkedEvidence = { foldOffline: Number(result.folded) > 0 };
-        }
+        // 分段折叠不写 foldMark，必须保留已折范围和计划外的剩余区间一起结算。
+        if (result?.tier === "chunked") chunkedEvidence = result;
       } catch (error) {
         foldError = String(error?.message ?? error).slice(0, 200);
       }
@@ -2780,41 +2773,36 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   于是「折了但没有证据」→ `debtOfGraph` 判欠 → 同一段尾巴反复付钱；C519 的前段缺口也会丢。
     //   改成**合并写**，并且补上 `foldAttempted`（缺了它，`closeoutSettles` 会把 `folded:false`
     //   当成"老记录 ⇒ 结清"，于是一次失败的补账就把欠账从列表里抹掉）。
-    // ★ C575（第二轮复核 P1）：合并写会**沿用**上一次的 `partial` / `offlineUncoveredHead`，
-    //   而 chunked/single 成功路径从不清理它们 ⇒ `closeoutSettles` 说结清、`debtOfGraph` 说还欠，
-    //   两套口径打架，同一段缺口每轮从同一个 `gap.from` 重排 ⇒ 反复付钱。
-    //   ⇒ 折叠之后重新算一次欠账：**缺口真的没了就把过期字段删掉**；还在就保留（交给离线路径）。
-    const debtAfter = (() => {
-      try {
-        return debtOfGraph(g);
-      } catch {
-        return null;
-      }
-    })();
-    const stillGap = Number(debtAfter?.gapEvents ?? 0) > 0;
     const carried = { ...(g.closeout ?? {}) };
-    if (!foldWroteCloseout) {
-      // 本次未写新结局时清掉上次的 folded/错误/停止原因，不能把旧成功带成本次成功。
-      for (const key of ["folded", "foldAttempted", "chunkedFolded", "chunkedChunks", "chunkStopped", "foldError", "foldNote", "foldOffline", "partial", "offlineCovered"]) delete carried[key];
+    // 未尝试时只更新收尾元数据。失败时重置成功计数，保留未结清的依据。
+    // 离线已写回的结局和分段结局各自按真实覆盖区间处理，不能用 gapEvents 代替。
+    if (!attemptedFold && g.closeout == null && debtOfGraph(g).tail > 0) {
+      // 首次记录也不能因缺少 foldAttempted 而被当作已结清的历史记录。
+      carried.partial = true;
+      carried.folded = 0;
+    } else if (attemptedFold && !foldWroteCloseout) {
+      carried.folded = folded ? 1 : 0;
+      for (const key of ["chunkedFolded", "chunkedChunks", "foldOffline"]) delete carried[key];
+      if (folded && !chunkedEvidence) {
+        const debt = debtOfGraph(g);
+        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账。
+        if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0 || (carried.partial && debt.tail > 0)) {
+          carried.partial = true;
+        } else {
+          for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail"]) delete carried[key];
+        }
+      }
     }
-    if (!stillGap) {
-      delete carried.partial;
-      delete carried.offlineUncoveredHead;
-      delete carried.offlineUncoveredTail;
-    }
-    const thisFolded = foldWroteCloseout ? Math.max(0, Number(carried.folded ?? 0) || 0) : (folded ? 1 : 0);
     g.closeout = {
       ...carried,
       at: Date.now(),
       eventsSinceLastFold,
       folds: (g.foldMarks ?? []).length,
       source,
-      folded: thisFolded,
       ...(attemptedFold ? { foldAttempted: true } : {}),
       ...(folded === false && foldError !== null ? { foldError } : {}),
-      ...(chunkedEvidence && !foldWroteCloseout ? chunkedEvidence : {}),
     };
-    if (!stillGap) delete g.closeout.partial;
+    if (chunkedEvidence && !foldWroteCloseout) g.closeout = applyCloseoutOutcome(g.closeout, chunkedEvidence);
     this.closedOutAt.set(session.id, { at: Date.now(), source });
     let finalFlush = null;
     try {
@@ -3592,13 +3580,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const planned = planChunkedCloseout(graph, { maxTokens: configuredMax });
         const chunks = planned?.chunks ?? [];
         let chunkOfflineFallbackAllowed = true;
-        const debt = (() => {
-          try {
-            return debtOfGraph(graph);
-          } catch {
-            return null;
-          }
-        })();
         if (chunks.length === 0) {
           this.ctx.logger?.warn?.(
             `chess-context: 归档收尾跳过（尾巴约 ${Math.round(tooBig.est / 1000)}k tok，超过一次性折叠上限，且切不出可折叠的分段）`,
@@ -3722,20 +3703,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           );
         }
         // 说清"这次折到哪儿、还剩多少" —— 大到 6 段装不下的尾巴需要**再调一次**才能折完
-        const covered = chunks[chunks.length - 1]?.end ?? 0;
-        const totalEnd = (Number(debt?.lastFoldSeq ?? 0) || 0) + chunks.reduce((sum, c) => sum + (c.end - c.start), 0);
-        const remaining = Math.max(0, (tooBig.tail ?? 0) - chunks.reduce((sum, c) => sum + (c.end - c.start), 0));
+        const covered = chunks.slice(0, folded);
+        const remaining = planned.remaining;
+        const unplanned = remaining?.reduce((sum, range) => sum + range.events, 0) ?? "未知";
         this.ctx.logger?.info?.(
-          `chess-context: 分段收尾完成 ${folded}/${chunks.length} 段（覆盖到 seq ${covered} / 尾巴 ${tooBig.tail} 事件，` +
-            `还剩约 ${remaining} 事件；结束原因 ${stopped}${stopped === "deadline" ? `，已用满 ${limitMs}ms 预算` : ""} —— 装不下就再收一次）`,
+          `chess-context: 分段收尾完成 ${folded}/${chunks.length} 段（本次覆盖到 seq ${covered.at(-1)?.end ?? "无"}，` +
+            `另有约 ${unplanned} 事件未纳入计划；结束原因 ${stopped}${stopped === "deadline" ? `，已用满 ${limitMs}ms 预算` : ""}）`,
         );
-        void totalEnd;
         // ★ C479：**分段没折完也要说清为什么**。真机 c460d468：`chunkedChunks: 2 / chunkedFolded: 0`，
         //   而 closeout 里没有任何原因 —— 与 C474 修的"单段 null"是同一个洞，只是这条分支漏了。
         const chunkedResult = {
           tier: "chunked",
           folded,
           chunks: chunks.length,
+          covered,
+          remaining,
           stopped: outcome.stopped ?? null,
           error: outcome.error === null || outcome.error === undefined ? null : String(outcome.error).slice(0, 300),
         };
