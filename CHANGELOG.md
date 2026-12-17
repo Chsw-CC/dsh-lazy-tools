@@ -2,7 +2,7 @@
 
 ## 1.12.0
 
-- Copy a session with its history into a registered DSH 0.3 preset from the session menu or `/mode-copy`. Verify the copy before archiving the source.
+- Copy a session with its history into a registered DSH 0.3 preset from the session menu or `/mode-copy`. The default menu flow waits for the new history to load and rechecks the source before archiving it.
 - Add optional `kifuTools` discovery by group, signature and schema. The companion keeps a lookup hint in the index and replaces attributed tool instructions only in the summarizer's private request.
 - Repair incomplete checkpoint history from the same session's local log, retaining the original cutoff and retrying incomplete reads.
 - Merge the companion `dsh-gokifu-compact` plugin into `compact/` while keeping it independently installable and preserving its history.

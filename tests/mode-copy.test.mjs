@@ -177,8 +177,12 @@ test('lists usable presets and filters malformed rows', async () => {
     { id: 'writer', name: 'writer', description: '写作模式' },
     { id: 'broken', name: '坏模式', description: '', broken: '缺少依赖' },
   ])
-  assert.deepEqual(await listModes({ get: () => undefined }), [])
-  assert.deepEqual(await listModes({ get: () => ({ agentPresets: { list: async () => { throw new Error('offline') } } }) }), [])
+  await assert.rejects(listModes({ get: () => undefined }), /未提供模式列表/)
+  const host = makeHost({ listError: new Error('offline') })
+  await assert.rejects(listModes(host.ctx), /offline/)
+  assert.deepEqual(host.calls, [['presets.list']])
+  assert.equal((await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer' })).code, 'modes-failed')
+  await assert.rejects(listModes({ agentPresets: { list: () => new Promise(() => {}) } }, 5), /超时/)
 })
 
 test('copies through the official SessionData fork, verifies storage, then archives', async () => {
@@ -435,6 +439,33 @@ async function request(routes, path, method, body, { authorized = true, contentT
   await routes.get(path).handler(req, res)
   return { status, headers, body: JSON.parse(text) }
 }
+
+test('HTTP roster distinguishes a missing read from a successful empty list', async () => {
+  const failed = await request(routeHost({ listError: new Error('offline') }).routes, '/lazy-tools/api/modes', 'GET')
+  assert.equal(failed.status, 500)
+  assert.equal(failed.body.error.code, 'modes-failed')
+  const empty = await request(routeHost({ modes: [] }).routes, '/lazy-tools/api/modes', 'GET')
+  assert.deepEqual(empty.body, { ok: true, value: { items: [] } })
+})
+
+test('menu only archives after one authenticated acknowledgement of the correct copy', async () => {
+  for (const changed of [false, true]) {
+    const { host, routes } = routeHost()
+    const post = (input, options) => request(routes, '/lazy-tools/api/mode-copy', 'POST', input, options)
+    const sessionId = 'session-old'
+    const { body: { value } } = await post({ sessionId, mode: 'writer' })
+    assert.equal(value.archiveAfterOpen, true)
+    const ack = { sessionId, openedId: value.sessionId }
+    assert.equal((await post({ ...ack, sessionId: 'other' })).status, 409)
+    assert.equal((await post({ ...ack, openedId: 'wrong' })).status, 409)
+    assert.equal((await post(ack, { authorized: false })).status, 403)
+    assert.ok(!host.calls.some(([name]) => name === 'archiveSession'))
+    if (changed) host.sourceData.seq++
+    assert.equal((await post(ack)).body.value.archived, !changed)
+    assert.equal((await post(ack)).status, 409)
+    assert.equal(host.calls.filter(([name]) => name === 'archiveSession').length, changed ? 0 : 1)
+  }
+})
 
 test('mode routes use authenticated webServer handlers and the upstream-compatible envelope', async () => {
   const { routes } = routeHost({ config: { archiveOld: true, openNew: false } })

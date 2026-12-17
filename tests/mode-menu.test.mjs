@@ -4,10 +4,10 @@ import { test } from 'bun:test'
 
 const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
 
-function boot({ remote, fetchImpl }) {
+function boot({ remote, fetchImpl, openSession, sessions, timer = setTimeout }) {
   let spec
   const window = { __ModuleLoader__: { load: value => { spec = value } } }
-  new Function('window', 'fetch', source)(window, fetchImpl)
+  new Function('window', 'fetch', 'setTimeout', source)(window, fetchImpl, timer)
   const module = spec.factory(name => name === 'react'
     ? { createElement: () => null, useEffect: () => {}, useRef: value => ({ current: value }) }
     : {})
@@ -27,9 +27,10 @@ function boot({ remote, fetchImpl }) {
   }
   const services = {
     contextMenus: menus,
+    sessions,
     remote,
     locale: localeService,
-    uiWorkspace: { openSession: id => opened.push(id) },
+    uiWorkspace: { openSession: openSession ?? (id => opened.push(id)) },
   }
   const scope = {
     ...services,
@@ -254,6 +255,64 @@ test('copy failures are reported, and openNew:false suppresses navigation', asyn
   assert.equal(ui.notices.at(-1).success, false)
   assert.match(ui.notices.at(-1).text, /session-kept.*未挂回工作区/)
   assert.deepEqual(ui.opened, [])
+})
+
+test('menu confirms archival only after openSession succeeds', async () => {
+  const remote = { agentPresets: { list: async () => ({ ok: true, value: { presets: [{ id: 'writer' }] } }) } }
+  for (const outcome of [false, 'throws', 'failed-history', 'navigated-away', 'missing', true]) {
+    const events = []
+    let leases = 0
+    const sessions = {
+      retain(sessionId) {
+        leases++
+        const session = { openState: outcome === 'failed-history' ? 'error' : 'open' }
+        return { ready: Promise.resolve({ sessionId, session }), release() { leases-- } }
+      },
+      retainInfo: () => ({ getSnapshot: () => ({ retainedBy: { mainView: outcome === 'navigated-away' ? 0 : 1 } }) }),
+    }
+    const ui = boot({ remote, sessions: outcome === 'missing' ? undefined : sessions, openSession: async id => {
+      events.push(id)
+      if (outcome === 'throws') throw new Error('cannot open')
+      if (outcome === false) return false
+    }, fetchImpl: async (_, options) => {
+      const body = JSON.parse(options.body)
+      events.push(body)
+      return jsonResponse({ ok: true, value: body.openedId ? { archived: true } : {
+        sessionId: 'copy', attached: true, openNew: true, archiveAfterOpen: true, archiveSkipped: true,
+      } })
+    } })
+    ui.resolve()
+    await ui.flush()
+    await ui.resolve()[0].children[0].run()
+    const expected = [{ sessionId: 'session-1', mode: 'writer' }, 'copy']
+    if (outcome === true) expected.push({ sessionId: 'session-1', openedId: 'copy' })
+    assert.deepEqual(events, expected)
+    assert.equal(leases, 0)
+    assert.match(ui.notices.at(-1).text, outcome === true ? /已归档/ : /copy.*原会话保留/)
+  }
+})
+
+test('a stalled copy or body releases both menus without retrying or archiving', async () => {
+  const remote = { agentPresets: { list: async () => ({ ok: true, value: { presets: [{ id: 'writer' }] } }) } }
+  for (const atBody of [false, true]) {
+    let calls = 0, signal
+    const stalled = new Promise(() => {})
+    const ui = boot({ remote, timer: (fn, ms) => setTimeout(fn, ms === 30_000 ? 10 : ms),
+      fetchImpl: async (_, options) => {
+        calls++
+        signal = options.signal
+        return atBody ? { ok: true, json: () => stalled } : stalled
+      } })
+    ui.resolve()
+    await ui.flush()
+    await ui.resolve()[0].children[0].run()
+    assert.equal(calls, 1)
+    assert.equal(signal.aborted, true)
+    assert.match(ui.notices.at(-1).text, /结果未知/)
+    for (const target of ['session', 'sessionHeader']) {
+      assert.equal(typeof ui.contribution(target).resolve({ sessionId: 'other' })[0].children[0].run, 'function')
+    }
+  }
 })
 
 test('mode menu labels follow locale updates and leave the existing panel contract intact', async () => {
