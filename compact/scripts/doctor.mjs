@@ -50,7 +50,7 @@ import { extractForeignRows, planHomePatch, profileExistsUnderHome } from "../sr
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
 import { buildOverrideRow, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
-import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
+import { compareBuildId, compareBuildStamp, diskBuildForStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
 //   doctor 自己再写一遍"还欠多少"，迟早会和补账的口径打架。
@@ -332,21 +332,25 @@ add(
 /* ── 1.7 运行实例版本（C34）：磁盘更新了但进程还是旧代码时，必须一眼看出来 ── */
 {
   const stamp = readBuildStamp(nodePath.join(home, "chess-context"));
-  const cmp = compareBuildStamp(stamp, repoVersion());
+  const disk = diskBuildForStamp(stamp, nodePath.dirname(profilePatch));
+  const cmp = compareBuildStamp(stamp, disk?.version ?? "unknown");
   // ★ C53：semver 长期不变（1.17.1），只比版本号会把「运行实例是几小时前的代码」判成一致 ——
   //   构建标识（src 内容哈希）才能看出落后。
-  const diskBuild = repoBuildId();
+  const diskBuild = disk?.buildId ?? "unknown";
   const buildCmp = compareBuildId(stamp, diskBuild);
+  const comparable = disk !== null && cmp.running !== "unknown" && buildCmp.running !== "unknown";
   const started = Number.isFinite(cmp.startedAt) ? new Date(cmp.startedAt).toISOString().slice(11, 19) + "Z" : "?";
   const buildNote = `build ${buildCmp.running ?? "?"} vs 磁盘 ${diskBuild}`;
   add(
     "运行实例版本（build.json）",
-    cmp.state === "ok" && buildCmp.state === "ok" ? "ok" : "warn",
+    comparable && cmp.state === "ok" && buildCmp.state === "ok" ? "ok" : "warn",
     cmp.state === "missing"
       ? `未采集（还没有 build.json —— 旧版本或还没重启过；磁盘代码 v${cmp.disk} · build ${diskBuild}）`
-      : buildCmp.state === "stale" || cmp.state === "stale"
-        ? `运行实例 v${cmp.running} / **${buildNote}** —— 磁盘代码已变（新字段/新检查此时还不会出现），**重启 DSH 后才生效**`
-        : `运行实例 v${cmp.running}（启动于 ${started}，${buildNote}）与磁盘代码一致`,
+      : !comparable
+        ? `运行实例 v${cmp.running} 不可比较，无法定位对应安装或构建信息不完整`
+        : buildCmp.state === "stale" || cmp.state === "stale"
+          ? `运行实例 v${cmp.running} / **${buildNote}** —— 磁盘代码已变（新字段/新检查此时还不会出现），**重启 DSH 后才生效**`
+          : `运行实例 v${cmp.running}（启动于 ${started}，${buildNote}）与磁盘代码一致`,
   );
 }
 
