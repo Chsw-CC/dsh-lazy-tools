@@ -5,6 +5,23 @@ import { readGraph, runAutoBackfillTickFixture } from './engine-harness.test.mjs
 
 export const tests = {};
 
+tests['只补记旧折痕用量且无可用日志时，收尾不能报新增折叠'] = async () => {
+  const id = 'usage-only';
+  const { report, graphs } = await runAutoBackfillTickFixture({
+    sessions: [{ id, logId: 'other', events: 60, foldMarks: [{ seqStart: 1, seqEnd: 2, usagePending: true }] }],
+    entry(engine) {
+      engine.compactIfNeeded = async () => {
+        const mark = engine.graphs.get(id).foldMarks.at(-1);
+        mark.usage = { inputTokens: 12 };
+        delete mark.usagePending;
+        return { tier: 'single', skipped: 'no-op' };
+      };
+    },
+  });
+  assert.equal(graphs[id].foldMarks.at(-1).usage.inputTokens, 12);
+  assert.equal(report.folded, false);
+};
+
 for (const scenario of ['resident', 'evicted', 'replaced', 'unloaded', 'failed-write']) {
   tests[`离线重试超时后只补记原折痕的用量，保留首段正文和后续更新 (${scenario})`] = async () => {
     const { graphs } = await runAutoBackfillTickFixture({
