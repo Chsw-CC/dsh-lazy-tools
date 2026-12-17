@@ -42,7 +42,7 @@
 - **工作区规则**：用 `projects` 和 `noDefer` 为不同项目目录设置独立规则，进入对应目录自动生效。
 - **运行时识别**：运行时自动放行 UI、图片和上下文压缩工具，后装的同类插件无需等待本插件更新也能生效。
 - **技能与操作卡片兼容**：保留原生 `skill` 与 `propose_action` 路径，以及 MCP 加载器、条件工具和宿主路由工具。
-- **DSH 原生延迟加载搭配**：保留 on-demand MCP 的 loader 和目录；声明 `deferLoading: true` 的定义改由 `toolbox` 承接调用，避免部分 provider 直接隐藏定义。
+- **DSH 原生延迟加载搭配**。保留 on-demand MCP 的 loader 和目录。默认收窄视图时，`toolbox` 也可调用宿主标记为延迟加载的普通工具。
 - **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
 - **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
 
@@ -230,7 +230,7 @@ DSH 0.3 的会话条件工具和动态加载的 MCP 工具由宿主决定何时�
 DSH 0.3 有两套原生长尾加载机制。本插件不替代它们，而是补齐调用入口和统计口径：
 
 - **MCP `toolLoading: on-demand` 服务器**：`mcp__<server>__load_tools` 及其 `guidance` 目录始终直接可用，即使配置了 `eager: false` 或 `autoEager: false`。模型调用 loader 后，DSH 把选中的工具注册到当前 Agent 的 scope；插件在 DSH 0.3 只使用 deny 掩码隐藏静态收纳项，因此已加载工具继续可见并直接调用（PTC 模式下在下一个程序中成为 SDK 绑定）。它们不会重复出现在 `toolbox` 的目录里。原生 loader 调用不计入调用统计，加载后的工具调用正常统计。DSH 的 on-demand 工具位于调用者自己的 scope，不受 `tools.restrict()` allow/deny 过滤；要按名称禁止，使用宿主的 `tools.guard`。
-- **`deferLoading: true` 的工具定义**：这是工具作者/宿主向 LLM provider 发出的延迟加载请求。部分 provider 和路由可能不再把这类定义作为可直接调用的工具下发，而 DSH 0.3 也没有通用的激活入口。插件把这类工具从直接视图移到 `toolbox`，隐藏对应 `guidance` 段落，并由 `toolbox` 提供实际调用路径；即使 `eager`、`autoEager` 或分组成员规则命中了它也不会留在常驻视图。面板显示「DSH 延迟加载」，不可切换。宿主路由工具、条件工具、`run_code`、`skill`、`propose_action` 等协议入口仍直接可用。
+- **`deferLoading: true` 的工具定义**。部分 provider 和路由会隐藏这类定义。默认启用 `hideOthers: true` 时，插件将普通延迟工具交给 `toolbox` 调用，并隐藏对应的 `guidance`。分组、预设、工作区 `eager` 和 `noDefer` 都不能覆盖这一行为。面板显示「DSH 延迟加载」。宿主路由工具、条件工具、原生 MCP 加载器和 `run_code`、`skill`、`propose_action` 等协议入口继续由宿主直接管理。设置 `hideOthers: false` 后，插件只添加工具箱，保留宿主原有的工具视图和 `guidance`。
 
 ### 与 DSH 操作卡片配合
 
@@ -366,9 +366,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
-**图片类工具同样默认放行。** `toolbox` 只回文本，内容块里的图片会被压成 JSON——调用成功但图不显示。所以 `generate_image`、`generate_images`、`edit_image`、`view_canvas` 以及名字以 `_screenshot` 结尾的工具也归为运行时识别，直接放行。
+**图片类工具同样默认放行。** 经 `toolbox` 调用时，图片和说明会按原顺序保留在 `content` 中，`text` 只含文字。PTC 程序需要图片时应读取 `content`。
 
-**`autoEager: false`** 关闭上述自动识别和按名称放行的官方入口。宿主的条件工具、`run_code`、`skill`、`propose_action`、MCP 加载器、带 `guidance` 的工具及主机路由仍受保护；带 `deferLoading: true` 的定义始终由 `toolbox` 承接。
+**`autoEager: false`** 关闭上述自动识别和按名称放行的官方入口。启用 `hideOthers` 时，普通 `deferLoading: true` 工具仍由 `toolbox` 承接。条件工具、`run_code`、`skill`、`propose_action`、原生 MCP 加载器、未延迟的 `guidance` 工具及宿主路由工具保持直连。
 
 **其他工具按需调用。** 可用 `eager` 指定高频工具，旧拼写 `keep` 仍然有效。
 

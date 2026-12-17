@@ -2,7 +2,8 @@
 
 ## 1.12.0
 
-- Cooperate with DSH's native lazy tool mechanisms. Tools marked `deferLoading: true` are routed through `toolbox` even when `guidance`, `autoEager` or an eager rule would normally keep them direct; their guidance is withheld and the panel labels them as deferred by DSH. DSH's own on-demand MCP loaders and their guidance stay direct, loaded agent-scoped tools stay visible, and loader calls no longer inflate work-call statistics.
+- With `hideOthers` enabled, route ordinary `deferLoading: true` tools through `toolbox` after workspace rules and pins. Recheck replaced definitions in existing sessions. Protocol, conditional, host-routed and native MCP loader entries stay direct. Loader calls are excluded from work statistics. With `hideOthers: false`, the host retains control of declarations and guidance.
+- Preserve finalized image blocks and captions when calling a tool through `toolbox`.
 - Extend the real DSH registry integration test to cover a native on-demand MCP load/loaded-tool flow and a host-deferred tool in both native and PTC modes.
 
 ## 1.11.1

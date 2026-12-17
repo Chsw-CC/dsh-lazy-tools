@@ -19,7 +19,7 @@ const testHome = join(tmpdir(), 'lazy-registry-' + randomUUID())
 process.env.DSH_HOME = testHome
 writeSelection([], {}, {}, {}, undefined, {}, {
   analyst: { categories: { research: 'eager' } },
-}, { projects: { '/labs': { eager: ['weather'] } } })
+}, { projects: { '/labs': { eager: ['weather'] } }, noDefer: ['host_deferred'] })
 const signal = new AbortController().signal
 let sequence = 0
 function fixture(name, extra = {}) {
@@ -68,6 +68,8 @@ async function verify(mode) {
   try {
     await root.inject(['tools', 'systemPrompt'], async ctx => {
       const ptc = mode === 'ptc'
+      const imageBlocks = [{ type: 'text', text: 'image caption' },
+        { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mimeType: 'image/png' } }]
       // Use DSH's own SDK, admission, scheduler, guards and result projection.
       const runtime = {
         language: 'typescript', resolve: input => ({ ...input, timeoutMs: null }),
@@ -82,8 +84,11 @@ async function verify(mode) {
             const { value } = await sdk.mcp__docs__load_tools({ tools: ['search'] })
             return { output: [{ type: 'text', text: String(value) }] }
           }
-          const value = await sdk.toolbox(args)
-          return { output: [{ type: 'text', text: value.value.text }] }
+          const result = await sdk.toolbox(args)
+          // PTC wraps text-only results as inspectable values.
+          const value = result.value ?? result
+          if (args.tool === 'generate_image') assert.deepEqual(value.content, imageBlocks)
+          return { output: [{ type: 'text', text: value.text }] }
         },
       }
       const registry = ptc ? new PtcToolRegistry(ctx, { name: 'run_code', runtime, host: 'bound' }) : new NativeToolRegistry()
@@ -113,6 +118,11 @@ async function verify(mode) {
         deferLoading: true,
         guidance: { section: 'host:deferred', order: 'MCP_SERVERS', text: 'HOST DEFERRED GUIDANCE' },
         execute: async () => { deferredCalls++; return 'deferred-ok' },
+      }))
+      ctx.tools.register(fixture('generate_image', {
+        deferLoading: true,
+        guidance: { section: 'image:deferred', order: 'MCP_SERVERS', text: 'IMAGE GUIDANCE' },
+        output: { schema: { type: 'string' }, render: () => imageBlocks },
       }))
       const removeWeather = ctx.tools.register(fixture('weather', { execute: async (_, exec) => {
         assert.ok(exec.parent)
@@ -159,6 +169,7 @@ async function verify(mode) {
         const calls = [{ type: 'tool-call', id: 'probe-' + ++sequence, name: ptc ? 'run_code' : 'toolbox', arguments: JSON.stringify(input) }]
         const { results } = await ctx.tools.execute({ calls, agent, signal, toolStep })
         const { result } = results[0]
+        if (!ptc && args.tool === 'generate_image') assert.deepEqual(result.content, imageBlocks)
         return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
       }
       async function invokeDirect({ toolStep }, name, args) {
@@ -218,7 +229,11 @@ async function verify(mode) {
       assert.match((await invoke(initial, { action: 'list', query: 'host_deferred' })).text, /host_deferred/)
       assert.deepEqual(await invoke(initial, call('host_deferred')), { failed: false, text: 'deferred-ok' })
       assert.equal(deferredCalls, 1, 'the toolbox is the activation path for a host-deferred tool')
+      assert.ok(!initial.names.includes('generate_image'))
+      assert.doesNotMatch(renderPrompt(initial.prompt), /IMAGE GUIDANCE/)
+      assert.deepEqual(await invoke(initial, call('generate_image')), { failed: false, text: 'image caption' })
       const listed = async name => (await panel()).tools.find(row => row.name === name)
+      assert.equal((await listed('host_deferred')).mode, 'lazy')
       assert.equal((await listed('weather')).mode, 'lazy', 'our mask must not remove a deferred entry from the panel')
       assert.equal((await listed('conditional_fixture')).protected, true)
       assert.equal((await listed('conditional_fixture')).mode, 'eager')
