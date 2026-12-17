@@ -332,7 +332,7 @@ test('the 4 MiB UTF-16 budget is shared, inclusive and independent of agent coun
   policy.dispose()
 })
 
-test('reconfiguration invalidates unfinished work across next(), final observation and nested prints', async () => {
+test('enabled edits invalidate unfinished work but keep IDs already offered to DSH', async () => {
   for (const mode of ['threshold', 'exclusion', 'disable', 'dispose']) {
     const { policy, exec, emit } = fixture()
     const previous = ticket((await emit(exec(), result(tests))).text)
@@ -354,11 +354,14 @@ test('reconfiguration invalidates unfinished work across next(), final observati
     assert.equal(interrupted, accepted, mode)
     policy.observe(call, { ...result(tests), content: decision.content })
     policy.observe(child, result(tests))
-    assert.throws(() => policy.recall(call, id), /unavailable/, mode)
     for (const parent of [outer, nested]) assert.equal((await emit(parent, result(tests))).decision, accepted, mode)
-    assert.deepEqual(policy.snapshot().rows, before.rows)
-    if (mode === 'disable' || mode === 'dispose') assert.throws(() => policy.recall(call, previous), /unavailable/)
-    else assert.equal(policy.recall(call, previous).text, tests)
+    if (mode === 'disable' || mode === 'dispose') {
+      assert.deepEqual(policy.snapshot().rows, before.rows)
+      for (const key of [id, previous]) assert.throws(() => policy.recall(call, key), /unavailable/, mode)
+    } else {
+      assert.equal(policy.snapshot().rows[0].count, 2)
+      for (const key of [id, previous]) assert.equal(policy.recall(call, key).text, tests)
+    }
     assert.equal(Boolean(ticket((await emit(exec(), result(tests))).text)), mode !== 'dispose')
     policy.dispose()
   }
@@ -386,10 +389,11 @@ test('the same named registration cannot take over a dispatch or a pending foote
   policy.dispose()
 })
 
-test('only accessible, unchanged and successful results can commit originals or savings', async () => {
+test('accepted IDs remain bound to their original access and session, aborted or truncated results are dropped', async () => {
   const { policy, exec, agent, scope } = fixture()
   const bash = scope.get('bash'), toolbox = scope.get('toolbox')
-  for (const mode of ['source revoked', 'source replaced', 'toolbox revoked', 'toolbox replaced', 'finalizer', 'session', 'aborted', 'truncated']) {
+  let committed = 0
+  for (const mode of ['source revoked', 'source replaced', 'toolbox revoked', 'toolbox replaced', 'finalizer', 'session', 'excluded', 'aborted', 'truncated']) {
     const call = exec(), raw = result(tests)
     const decision = await policy.post(call, raw, async () => accepted)
     const id = ticket(decision.content[0].text)
@@ -399,20 +403,27 @@ test('only accessible, unchanged and successful results can commit originals or 
     if (mode === 'toolbox replaced') scope.set('toolbox', { name: 'toolbox' })
     if (mode === 'finalizer') bash.finalizeContent = () => []
     if (mode === 'session') agent.session.id = 'changed'
+    if (mode === 'excluded') policy.configure({ ...policy.snapshot(), exclude: ['bash'] })
     if (mode === 'aborted') call.signal = { aborted: true }
     if (mode === 'truncated') raw.value = { outputTruncated: true }
     policy.observe(call, { ...raw, content: decision.content })
+    assert.throws(() => policy.recall(exec(), id), /unavailable/, mode)
+    policy.configure(null)
     scope.set('bash', bash)
     scope.set('toolbox', toolbox)
     delete bash.finalizeContent
     agent.session.id = 's1'
-    assert.throws(() => policy.recall(exec(), id), /unavailable/, mode)
-    assert.deepEqual(policy.snapshot().rows, [], mode)
+    if (mode === 'aborted' || mode === 'truncated') assert.throws(() => policy.recall(exec(), id), /unavailable/, mode)
+    else {
+      assert.equal(policy.recall(exec(), id).text, tests, mode)
+      committed++
+    }
+    assert.equal(policy.snapshot().rows[0].count, committed, mode)
   }
   policy.dispose()
 })
 
-test('a revoked PTC source cannot commit alongside another still-admitted print', async () => {
+test('a temporary revocation blocks access without breaking accepted PTC footer IDs', async () => {
   const { policy, exec, emit, scope } = fixture()
   const outer = exec('run_code'), bash = scope.get('bash')
   const logs = [tests, tests.replaceAll('formats', 'checks')]
@@ -424,10 +435,11 @@ test('a revoked PTC source cannot commit alongside another still-admitted print'
   assert.equal(ids.length, 2)
   scope.delete('bash')
   policy.observe(outer, { ...input, content: proposal.content })
-  scope.set('bash', bash)
   assert.throws(() => policy.recall(outer, ids[0]), /unavailable/)
   assert.equal(policy.recall(outer, ids[1]).text, logs[1])
-  assert.deepEqual(policy.snapshot().rows.map(row => row.tool), ['run_tests'])
+  scope.set('bash', bash)
+  assert.equal(policy.recall(outer, ids[0]).text, logs[0])
+  assert.deepEqual(policy.snapshot().rows.map(row => row.tool), ['bash', 'run_tests'])
   policy.dispose()
 })
 
