@@ -1,0 +1,213 @@
+import { mock } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import {
+  applyOfflineFoldToGraph, buildGuardSource, guardOfflineFoldOutput,
+  offlineFoldOutcome, runOfflineFold, uncoveredFoldable,
+} from "../src/rooms/offline-fold.mjs";
+import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
+
+export const tests = {};
+
+const message = (seq) => ({ seq, type: "user/message", data: { content: "查构建结果" } });
+const stepEnd = (seq) => ({ seq, type: "step/end" });
+const fixture = () => ({ nodes: {}, edges: {}, foldMarks: [] });
+
+tests["完整日志末尾的 step/end 不产生尾债，折痕仍只覆盖到消息"] = async (t) => {
+  const graph = fixture();
+  graph.nodes.n1 = { id: "n1", seq: 101 };
+  const range = { rangeStart: 100, rangeEnd: 101 };
+  const result = await runOfflineFold({
+    graph, events: [message(100), stepEnd(101)], ...range,
+    callModel: async () => ({ text: "查构建结果", finish: "stop" }),
+  });
+  t.eq(result.coveredEnd, 100);
+  t.eq(result.uncoveredTail, 0);
+  t.eq(result.uncoveredTailStart, undefined);
+  t.eq(result.uncoveredTailEnd, undefined);
+  t.eq(offlineFoldOutcome(result, { ...range, maxSeq: 101 }).partial, false);
+  t.eq(offlineFoldOutcome(result, { ...range, maxSeq: 102 }).partial, true, "请求区间外仍有新增事件");
+  t.eq(applyOfflineFoldToGraph(graph, result, range).partial, false);
+  t.eq(graph.foldMarks[0].seqEnd, 100);
+  t.eq(graph.closeout.offlineUncoveredTail, undefined);
+  t.eq(debtOfGraph(graph, { minEvents: 1 }).due, false);
+};
+
+tests["日志在非消息事件之后确实缺尾时，只登记未验证的区间"] = async (t) => {
+  const range = { rangeStart: 100, rangeEnd: 105 };
+  const result = await runOfflineFold({
+    graph: fixture(), events: [message(100), stepEnd(101), { type: "session", seq: 105 }], ...range,
+    callModel: async () => ({ text: "查构建结果", finish: "stop" }),
+  });
+  const graph = fixture();
+  applyOfflineFoldToGraph(graph, result, range);
+  t.eq(graph.closeout.offlineUncoveredTail, { from: 102, end: 105, events: 4 });
+  t.eq(offlineFoldOutcome(result, range).uncoveredTail, 4);
+  t.eq(debtOfGraph(graph).due, true);
+};
+
+tests["日志结束于请求区间之前时，缺失范围不越过请求起点"] = (t) => {
+  const result = uncoveredFoldable([message(90)], {
+    rangeStart: 100, rangeEnd: 105, coveredStart: null, coveredEnd: null,
+  });
+  t.eq(result.uncoveredTailStart, 100);
+  t.eq(result.uncoveredTailEnd, 105);
+  t.eq(result.uncoveredTail, 6);
+};
+
+tests["已知未折消息与日志缺尾累加，不把日志内的非消息算入缺口"] = (t) => {
+  const events = [message(90), stepEnd(91), message(95), stepEnd(100)];
+  const range = { rangeStart: 90, rangeEnd: 120 };
+  const result = uncoveredFoldable(events, { ...range, coveredStart: 90, coveredEnd: 90 });
+  t.eq(result.uncoveredTail, 21);
+  t.eq(result.uncoveredTailStart, 95);
+  t.eq(result.uncoveredTailEnd, 120);
+  t.eq(result.totalFoldable, 2);
+  t.eq(uncoveredFoldable(events, { ...range, coveredStart: null, coveredEnd: null }).uncoveredTail, 22);
+};
+
+tests["日志完整但仍有可折消息时，保留真实起点与消息数"] = (t) => {
+  const result = uncoveredFoldable([message(100), stepEnd(101), message(103), stepEnd(105)], {
+    rangeStart: 100, rangeEnd: 105, coveredStart: 100, coveredEnd: 100,
+  });
+  t.eq(result.uncoveredTail, 1);
+  t.eq(result.uncoveredTailStart, 103);
+  t.eq(result.uncoveredTailEnd, 105);
+};
+
+tests["离线证据区分调用参数和工具返回值"] = (t) => {
+  const events = [
+    { seq: 1, type: "tool/call", data: { name: "lookup", arguments: { id: 7 } } },
+    { seq: 2, type: "tool/result", data: { content: "lookup 返回 7" } },
+  ];
+  t.eq(buildGuardSource(events).events.map((e) => e.eventType), ["tool/call", "tool/result"]);
+  const fact = { kind: "value", subject: "tool", claim: "lookup 返回 7" };
+  const { facts } = guardOfflineFoldOutput(JSON.stringify({
+    facts: [
+      { ...fact, id: "f1", evidenceSeq: 1, quote: "→ lookup(id=7)" },
+      { ...fact, id: "f2", evidenceSeq: 2, quote: "lookup 返回 7" },
+    ],
+    narratives: [],
+  }), { events });
+  t.eq(facts[0].verdict, "REJECTED");
+  t.eq(facts[0].reasons[0]?.code, "ARGUMENT_AS_RESULT");
+  t.eq(facts[1].verdict, "SUPPORTED");
+};
+
+async function timedRetry(onAbort) {
+  const deadline = Date.now() + 800;
+  let timer;
+  try {
+    const result = await Promise.race([
+      runOfflineFold({
+        graph: fixture(), events: [message(1)], rangeStart: 1, rangeEnd: 1, deadline,
+        callModel: async (_, { signal }) => {
+          if (!signal) return { text: "首轮", finish: "length", usage: { inputTokens: 10, outputTokens: 3 } };
+          return new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () => setTimeout(() => onAbort(resolve, reject), 5), { once: true });
+          });
+        },
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("外层截止前未保住首轮摘要")), deadline - Date.now());
+      }),
+    ]);
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+tests["重试取消后异步抛错，合并失败用量并保留首轮摘要"] = async (t) => {
+  const result = await timedRetry((_, reject) => reject(Object.assign(new Error("cancelled"), {
+    offlineSummaryBilledUsage: { prompt_tokens: 20, completion_tokens: 5 }, offlineSummaryBilledCalls: 2,
+  })));
+  const [chunk] = result.chunks;
+  t.eq(chunk.text, "首轮");
+  t.eq(chunk.truncated, true);
+  t.eq(chunk.usage.outputTokens, 3);
+  t.eq(chunk.billedCalls, 3);
+  const graph = fixture();
+  t.eq(applyOfflineFoldToGraph(graph, result).pendingUsage, undefined);
+  t.eq(graph.foldMarks[0].usage.totalTokens, 38);
+};
+
+tests["重试取消后才返回的成功结果只计费用，不替换正文"] = async (t) => {
+  const result = await timedRetry((resolve) => resolve({ text: "迟到", finish: "stop", usage: { outputTokens: 4 } }));
+  const [chunk] = result.chunks;
+  t.eq(chunk.text, "首轮");
+  t.eq(chunk.truncated, true);
+  t.eq(chunk.billedUsage?.outputTokens, 7);
+};
+
+tests["派发的重试没有用量时仍计次，采用第二轮正文也不丢首轮账单"] = async (t) => {
+  for (const mode of ["throw", "null", "accepted"]) {
+    const result = await runOfflineFold({
+      graph: fixture(), events: [message(1)], rangeStart: 1, rangeEnd: 1,
+      callModel: (_, { signal }) => {
+        if (!signal) return { text: "首轮", finish: "length", usage: { inputTokens: 10, outputTokens: 3 } };
+        if (mode === "throw") throw new Error("missing usage");
+        if (mode === "null") return null;
+        return { text: "二轮完整摘要".repeat(100), finish: "stop" };
+      },
+    });
+    const graph = fixture();
+    const applied = applyOfflineFoldToGraph(graph, result);
+    t.eq(applied.pendingUsage, undefined);
+    t.eq(result.chunks[0].truncated, mode !== "accepted");
+    t.eq(graph.foldMarks[0].billedCalls, 2);
+    t.eq(graph.foldMarks[0].usage.totalTokens, 13);
+  }
+};
+
+tests["重试无视取消时仍在外层截止前保住首轮"] = async (t) => {
+  const result = await timedRetry(() => {});
+  t.eq(result.chunks[0].text, "首轮");
+  t.eq(result.chunks[0].truncated, true);
+  t.eq(result.chunks[0].billedCalls, 2);
+  t.eq(result.chunks[0].usagePending, true);
+};
+
+tests["宽限期外的成功和失败都交回绝对累计账单，未知用量不估算，不覆盖首轮"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    const ids = new Set();
+    for (const mode of ["success", "error", "unknown"]) {
+      const retry = Promise.withResolvers();
+      const fold = runOfflineFold({
+        graph: fixture(), events: [message(1)], rangeStart: 1, rangeEnd: 1, deadline: Date.now() + 5000,
+        callModel: (_, { signal }) => signal ? retry.promise : {
+          text: "首轮", finish: "length", usage: { inputTokens: 10, outputTokens: 3 },
+          billedCalls: 2, billedUsage: { inputTokens: 20, outputTokens: 6 },
+        },
+      });
+      await nextTurn();
+      mock.timers.tick(3000);
+      await nextTurn();
+      mock.timers.tick(1000);
+      const result = await Promise.race([fold, nextTurn()]);
+      t.ok(result, "宽限期结束后必须返回");
+      const graph = fixture();
+      const applied = applyOfflineFoldToGraph(graph, result, { now: 3 });
+      const mark = JSON.parse(JSON.stringify(graph)).foldMarks[0];
+      t.eq(mark.usagePending, true);
+      t.eq(mark.billedCalls, 3);
+      t.eq(mark.usage.totalTokens, 26);
+      t.ok(mark.billingId && !ids.has(mark.billingId), "相同时间和区间也要区分不同账单");
+      ids.add(mark.billingId);
+      const usage = { prompt_tokens: 20, completion_tokens: 5 };
+      if (mode === "success") retry.resolve({ text: "迟到", usage: { outputTokens: 1 }, billedUsage: usage, billedCalls: 2 });
+      if (mode === "error") retry.reject(Object.assign(new Error("late"), { offlineSummaryBilledUsage: usage, offlineSummaryBilledCalls: 2 }));
+      if (mode === "unknown") retry.reject(new Error("no usage"));
+      const receipts = await Promise.race([applied.pendingUsage, nextTurn()]);
+      t.eq(receipts, mode === "unknown" ? [] : [{
+        billingId: mark.billingId, billedCalls: 4,
+        usage: { inputTokens: 40, outputTokens: 11, totalTokens: 51, cacheReadTokens: null, reasoningTokens: null },
+      }]);
+      t.eq(graph.foldMarks[0], mark, "只交回账单，由持久化方核对当前图再写回");
+      t.eq(graph.lastOfflineSummary.text, "首轮");
+      t.eq(result.chunks[0].usage.outputTokens, 3);
+    }
+  } finally {
+    mock.timers.reset();
+  }
+};

@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1']
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -42,18 +42,29 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Pin the legacy host in the test checkout
-        if: matrix.dsh == '0.2.2-rc.5'
+      - name: Pin the host in the test checkout
+        if: matrix.dsh != '0.3.0-rc.4'
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
-          npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native devDependencies.@deepseek-ai/dsh-tool-registry-ptc
-          npm pkg set devDependencies.@deepseek-ai/cordis=4.1.0 \
-            "devDependencies.@deepseek-ai/dsh-action-cards=$DSH_VERSION" \
-            "devDependencies.@deepseek-ai/dsh-scope=$DSH_VERSION" \
-            "devDependencies.@deepseek-ai/dsh-system-prompt=$DSH_VERSION" \
-            "devDependencies.@deepseek-ai/dsh-tool-skill=$DSH_VERSION" \
-            "devDependencies.@deepseek-ai/dsh-tools=$DSH_VERSION"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          const manifest = JSON.parse(fs.readFileSync('package.json'))
+          const deps = manifest.devDependencies
+          const version = process.env.DSH_VERSION
+          if (version.startsWith('0.2.')) {
+            deps['@deepseek-ai/cordis'] = '4.1.0'
+            delete deps['@deepseek-ai/dsh-tool-registry-native']
+            delete deps['@deepseek-ai/dsh-tool-registry-ptc']
+          }
+          if (version !== '0.3.0-rc.3') {
+            delete deps['@deepseek-ai/cordis-plugin-loader']
+            for (const key of ['agent-preset', 'agent-preset-registry', 'compaction', 'compaction-basic', 'llm']) delete deps['@deepseek-ai/dsh-' + key]
+          }
+          delete deps['@deepseek-ai/dsh-tool-bash']
+          for (const key of Object.keys(deps)) if (key.startsWith('@deepseek-ai/dsh-')) deps[key] = version
+          fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2))
+          JS
 
       - name: Install test dependencies
         run: npm install --no-package-lock --ignore-scripts
@@ -74,7 +85,7 @@ jobs:
         run: bun run test:discovery
 
       - name: DSH Native and PTC registry integration
-        if: matrix.dsh == '0.3.0-rc.1'
+        if: startsWith(matrix.dsh, '0.3.')
         run: bun run test:registry
 
       - name: DSH output compression and recall
@@ -82,6 +93,18 @@ jobs:
 
       - name: DSH action card integration
         run: bun run test:cards
+
+      - name: Check Bash schema, replay and recall
+        if: matrix.dsh == '0.3.0-rc.4'
+        run: node scripts/check-bash.mjs
+
+      - name: Verify bundled Kifu from the packed artifact
+        if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4'
+        run: |
+          mkdir -p .verify
+          tar -xzf "$(npm pack --silent --ignore-scripts)" -C .verify
+          cp scripts/check-kifu.mjs .verify/package/
+          node .verify/package/check-kifu.mjs
 
       - name: First-call cost (informational)
         run: node scripts/measure-first-call.mjs

@@ -51,6 +51,16 @@ reviews:
 
   path_filters:
     - "!node_modules/**"
+    # GOkifu 以整包快照并入 compact/（含 2600+ 测试、证据、文档与脚本），
+    # 该子包在上游仓库已由独立 CodeRabbit 全量审查；这里聚焦其运行时代码
+    # 与根仓库协作契约，避免超过 CodeRabbit 单 PR 文件上限。
+    - "!compact/test/**"
+    - "!compact/scripts/**"
+    - "!compact/docs/**"
+    - "!compact/evidence/**"
+    - "!compact/design/**"
+    - "!compact/tmp/**"
+    - "!compact/**/*.md"
 
   path_instructions:
     - path: "lib/**"
