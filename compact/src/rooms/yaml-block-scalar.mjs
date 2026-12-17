@@ -203,6 +203,35 @@ export function isBlockScalarPropertyLine(line) {
 }
 
 
+/** 单行双引号键和值共享的转义解码。输入不含外层引号，无法解码时返回 null。 */
+export function decodeDoubleQuotedBody(raw) {
+  let out = "";
+  const simple = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch !== "\\") { out += ch; continue; }
+    const esc = raw[i + 1];
+    if (Object.prototype.hasOwnProperty.call(simple, esc)) { out += simple[esc]; i += 1; continue; }
+    const width = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
+    const hex = raw.slice(i + 2, i + 2 + width);
+    if (hex.length !== width || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+    const code = Number.parseInt(hex, 16);
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+    out += String.fromCodePoint(code);
+    i += width + 1;
+  }
+  return out;
+}
+
+/** 区分不匹配的行和无法解码的引号键，后者不能当作不存在。 */
+export function parseYamlMappingKey(content) {
+  const body = content.replace(/^(?:[!&]\S+[ \t]+)*/, "");
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")[ \t]*:/.exec(body);
+  if (m === null) return /^["']/.test(body) ? { invalidKey: true } : null;
+  const key = m[1] ?? m[2]?.replace(/''/g, "'") ?? decodeDoubleQuotedBody(m[3]);
+  return key === null ? { invalidKey: true } : { key, rest: body.slice(m[0].length) };
+}
+
 /**
  * 按 YAML 层级定位 preset 块里真正的 `config.plugins` 序列成员（只返回成员里 `- id:` 行及其
  * 紧邻同级 `name:` 行的行号，不解析值）。`config.metadata.examples`、`persona.suffix` 块标量
@@ -222,39 +251,10 @@ export function findCompactionPluginMembers(inputLines) {
   const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
   const contentOf = (line) => line.replace(/^\s+/, "");
   let keyUncertain = false;
-  const decodeDoubleKey = (raw) => {
-    let out = "";
-    for (let i = 0; i < raw.length; i += 1) {
-      const ch = raw[i];
-      if (ch !== "\\") { out += ch; continue; }
-      const esc = raw[i + 1];
-      if (esc === undefined) return null;
-      const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\" };
-      if (Object.prototype.hasOwnProperty.call(simple, esc)) { out += simple[esc]; i += 1; continue; }
-      const width = esc === "x" ? 2 : esc === "u" ? 4 : esc === "U" ? 8 : 0;
-      const hex = width > 0 ? raw.slice(i + 2, i + 2 + width) : "";
-      if (width === 0 || hex.length !== width || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
-      const code = Number.parseInt(hex, 16);
-      if (code > 0x10ffff) return null;
-      out += String.fromCodePoint(code);
-      i += width + 1;
-    }
-    return out;
-  };
   const parseKey = (content) => {
-    const source = String(content ?? "");
-    const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(source);
-    const body = source.slice(propMatch === null ? 0 : propMatch[0].length);
-    const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)")\s*:/.exec(body);
-    if (m === null) return null;
-    let key;
-    if (m[1] !== undefined) key = m[1];
-    else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
-    else {
-      key = decodeDoubleKey(m[3]);
-      if (key === null) { keyUncertain = true; return null; }
-    }
-    return { key, rest: body.slice(m[0].length) };
+    const entry = parseYamlMappingKey(content);
+    if (entry?.invalidKey) { keyUncertain = true; return null; }
+    return entry;
   };
   const nextVisible = (from, upper = lines.length) => {
     for (let i = from; i < upper; i += 1) {

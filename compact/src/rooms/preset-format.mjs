@@ -816,6 +816,27 @@ function decodeYamlQuotedValue(quote, raw) {
   return out;
 }
 
+/** 旧包名不含空白。无论 | 还是 >，多行非空正文之间至少保留一个换行或空格。 */
+function isLegacyBlockName(lines, headerIndex, header, keyIndent, blockEnd) {
+  if (!/^[|>](?:[+-][1-9]?|[1-9][+-]?)?$/.test(header)) return false;
+  const first = headerIndex + 1;
+  if (first >= blockEnd) return false;
+  // 默认 clip 和 keep 都保留正文的物理行尾。文件末尾无换行时没有可保留的行尾。
+  if (!header.includes("-") && first + 1 < lines.length) return false;
+  const digit = header.match(/[1-9]/)?.[0];
+  const indent = digit ? keyIndent + Number(digit) : /^ */.exec(lines[first])[0].length;
+  if (indent <= keyIndent || lines[first] !== " ".repeat(indent) + PKG_NAME) return false;
+  for (let j = first + 1; j < blockEnd; j += 1) {
+    const line = lines[j];
+    const spaces = /^ */.exec(line)[0].length;
+    // 只有缩进以内的空行能被 strip 去掉。额外空格、制表符和正文内的 # 都是值的一部分。
+    if (spaces === line.length && spaces <= indent) continue;
+    if (spaces <= keyIndent || (spaces < indent && line[spaces] === "#")) break;
+    return false;
+  }
+  return true;
+}
+
 /** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */
 function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = () => false) {
   let fieldIndent = null;
@@ -840,7 +861,7 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
     const rest = body.slice(keyMatch[0].length);
     const gap = (/^[ \t]*/.exec(rest) ?? [""])[0];
     const afterGap = rest.slice(gap.length);
-    const valuePropMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(afterGap);
+    const valuePropMatch = /^(?:(?:[!&]\S+)(?:[ \t]+|$))*/.exec(afterGap);
     const valueProps = valuePropMatch === null ? "" : valuePropMatch[0];
     const valueTail = afterGap.slice(valueProps.length);
     const prefix = `${" ".repeat(lead)}${propPrefix}${keyMatch[0]}${gap}${valueProps}`;
@@ -901,36 +922,16 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
     const { value, comment } = stripOuterComment(valueTail);
     const plain = value.trim();
     if (/^[\[{]/.test(plain)) return { status: "error" };
-    if (/^[|>]/.test(plain)) {
-      let end = i + 1;
-      while (end < blockEnd) {
-        const next = lines[end];
-        if (next.trim() === "") { end += 1; continue; }
-        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
-        end += 1;
-      }
-      let endTrim = end;
-      while (endTrim > i + 1 && lines[endTrim - 1].trim() === "") endTrim -= 1;
-      const contentLines = lines.slice(i + 1, endTrim).map((line) => line.replace(/^[ \t]+/, ""));
-      const blockValue = contentLines.join(plain.startsWith(">") ? " " : "\n").trimEnd();
-      if (blockValue !== PKG_NAME) return { status: "none" };
-      lines.splice(i, end - i, `${prefix}'${PKG_NAME}/engine'${comment}`);
-      return { status: "changed" };
-    }
-    if (plain === "") {
-      // 只有值节点属性（&anchor/!tag）单独留在键行、值在下一缩进行时才可按属性行替换；
-      // 裸 `name:` 后接更深缩进映射/序列无法确认标量值边界，返回错误让调用方保留实时文件。
-      if (valueProps.trim() === "") return { status: "error" };
-      let end = i + 1;
-      while (end < blockEnd) {
-        const next = lines[end];
-        if (next.trim() === "") { end += 1; continue; }
-        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
-        end += 1;
-      }
-      if (end === i + 1) return { status: "error" };
-      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
-      lines.splice(i, end - i, `${prefix.trimEnd()} '${PKG_NAME}/engine'${comment}`);
+    if (/^[|>]/.test(plain) || plain === "" || plain.startsWith("#")) {
+      // 节点属性可以与块头分行。只接受能确认实际值的块头，不吞掉未知子树或行间注释。
+      const separated = !/^[|>]/.test(plain);
+      const headerIndex = separated ? i + 1 : i;
+      if (headerIndex >= blockEnd) return { status: "error" };
+      const header = separated ? lines[headerIndex].trimStart() : plain;
+      if (separated && (!/^[|>]/.test(header) || lines[headerIndex].length - header.length <= lead)) return { status: "error" };
+      if (!isLegacyBlockName(lines, headerIndex, header, lead, blockEnd)) return { status: "none" };
+      const note = plain.startsWith("#") ? ` ${plain}` : comment;
+      lines.splice(i, headerIndex + 2 - i, `${prefix.trimEnd()} '${PKG_NAME}/engine'${note}`);
       return { status: "changed" };
     }
     // 普通标量后若还有更深缩进行，无法确认值边界：让安装器保留实时文件。

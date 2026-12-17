@@ -22,7 +22,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import { isSafeProfileName } from "./profile-io.mjs";
-import { createBlockScalarTracker, findCompactionPluginMembers, hasExternalAnchorReference, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
+import { createBlockScalarTracker, decodeDoubleQuotedBody, findCompactionPluginMembers, hasExternalAnchorReference, isBlockScalarHeader, parseYamlMappingKey } from "./yaml-block-scalar.mjs";
 
 /**
  * 是不是测试运行时（`node test/run.mjs …` / `*.test.mjs`）。
@@ -64,60 +64,42 @@ function selfOwnerOf(homeText) {
   return ownerLineOf(homeText, SELF_OWNER_PREFIX);
 }
 
-/** 解码单行 ID，无法确认的别名、集合及多行标量交给调用方拒绝。 */
-function decodeRowIdScalar(raw) {
-  if (raw === "" || /^[#*|>\[{]/.test(raw)) return null;
-  let value;
-  const quote = raw[0];
-  if (quote === '"' || quote === "'") {
-    let i = 1;
-    value = "";
-    for (; i < raw.length; i += 1) {
-      const ch = raw[i];
-      if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
-        value += "'";
-        i += 1;
-        continue;
-      }
-      if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
-        const rest = raw.slice(i + 1);
-        const simple = { "0": "\0", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", '"': '"', "/": "/", "\\": "\\" };
-        if (simple[rest[0]] !== undefined) { value += simple[rest[0]]; i += 1; continue; }
-        const width = rest[0] === "x" ? 2 : rest[0] === "u" ? 4 : rest[0] === "U" ? 8 : 0;
-        const hex = width > 0 ? rest.slice(1, 1 + width) : "";
-        if (width === 0 || !new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) return null;
-        const code = Number.parseInt(hex, 16);
-        if (code > 0x10ffff) return null;
-        value += String.fromCodePoint(code);
-        i += width + 1;
-        continue;
-      }
-      if (ch === quote) break;
-      value += ch;
-    }
-    if (i >= raw.length || !/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
-  } else {
-    const hash = raw.search(/[ \t]#/);
-    value = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
-  }
-  return value;
-}
-
-/** YAML 标量前的锚点和标签各允许一个，顺序任意，必须与后续 token 分隔。 */
-function parsePresetRowId(rest) {
+/** 解码单行字段，同时记住标量边界。锚点与标签各允许一个，顺序任意。 */
+function parseRowScalar(rest) {
   let raw = rest.replace(/^[ \t]+/, "");
   const properties = new Set();
+  let stringTag = true;
   while (raw.startsWith("&") || raw.startsWith("!")) {
     const token = /^(?:&[^\s,\[\]{}]+|!<[^<>\s]+>|![^<>\s,\[\]{}]*)[ \t]+/.exec(raw);
-    if (!token || properties.has(raw[0])) return { id: null, presetLike: true };
+    if (!token || properties.has(raw[0])) return null;
+    if (raw[0] === "!") stringTag = ["!", "!!str", "!<tag:yaml.org,2002:str>"].includes(token[0].trim());
     properties.add(raw[0]);
     raw = raw.slice(token[0].length);
   }
-  const value = decodeRowIdScalar(raw);
-  if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) return { id: value, presetLike: false };
-  // 普通插件 ID 不影响规划。带属性但正文不明时，不能断言它与待登记预设无关。
-  const presetLike = value === null ? properties.size > 0 || /^["']?preset-/.test(raw) : value.startsWith("preset-");
-  return { id: null, presetLike };
+  if (raw === "" || /^[#*|>\[{]/.test(raw)) return null;
+  let token;
+  if (/^["']/.test(raw)) {
+    token = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')/.exec(raw)?.[0];
+  } else {
+    let end = raw.search(/[ \t]#/);
+    if (end === -1) end = raw.length;
+    while (end > 0 && /[ \t]/.test(raw[end - 1])) end -= 1;
+    token = raw.slice(0, end);
+  }
+  if (!token) return null;
+  const suffix = raw.slice(token.length);
+  if (!/^(?:[ \t]+(?:#.*)?)?$/.test(suffix)) return null;
+  const value = token[0] === '"' ? decodeDoubleQuotedBody(token.slice(1, -1))
+    : token[0] === "'" ? token.slice(1, -1).replace(/''/g, "'") : token;
+  if (typeof value !== "string") return null;
+  return { value, stringTag, rawLength: raw.length, suffix };
+}
+
+function parsePresetRowId(rest) {
+  const scalar = parseRowScalar(rest);
+  if (!scalar) return { id: null, presetLike: true };
+  if (/^preset-[A-Za-z0-9._-]+$/.test(scalar.value)) return { id: scalar.value, presetLike: false };
+  return { id: null, presetLike: scalar.value.startsWith("preset-") };
 }
 
 /** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
@@ -141,9 +123,12 @@ function inspectPresetBlockId(blockLines) {
       if (lead !== keyIndent) continue;
       content = raw.slice(lead);
     }
-    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(content);
-    if (m === null) continue;
-    return { foundKey: true, index: i, keyIndent, ...parsePresetRowId(m[1]) };
+    const entry = parseYamlMappingKey(content);
+    if (entry?.invalidKey) {
+      return { foundKey: true, id: null, presetLike: true };
+    }
+    if (entry?.key !== "id") continue;
+    return { foundKey: true, index: i, keyIndent, ...parsePresetRowId(entry.rest) };
   }
   return { foundKey: false, id: null, presetLike: false };
 }
@@ -229,6 +214,19 @@ export function swapCompactionMember(lines) {
   return swapCompactionMemberWithReport(lines).lines;
 }
 
+function memberField(line, key) {
+  const indent = /^[ \t]*(?:-[ \t]+)?/.exec(line)[0].length;
+  const entry = parseYamlMappingKey(line.slice(indent));
+  if (entry?.key !== key) return null;
+  const scalar = parseRowScalar(entry.rest);
+  if (!scalar?.stringTag) return { indent, value: null };
+  return {
+    indent,
+    value: scalar.value,
+    replace: (value) => line.slice(0, -scalar.rawLength) + value + scalar.suffix,
+  };
+}
+
 /** 同 swapCompactionMember，同时报告无法安全替换的原生压缩成员（结构化 preset 任一失败即拒绝整条）。 */
 export function swapCompactionMemberWithReport(lines) {
   const next = [...lines];
@@ -237,59 +235,42 @@ export function swapCompactionMemberWithReport(lines) {
   if (root.id !== null) next[root.index] = `${lines[root.index].slice(0, root.keyIndent)}id: ${root.id}`;
   const found = findCompactionPluginMembers(next);
   if (root.id !== null) next[root.index] = lines[root.index];
-  const unreplaced = [];
-  const nativeIdRe = /^\s*(?:-\s+)?(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
-  const idFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
-  const nameFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:name|'name'|"name")[ \t]*:[ \t]*(?:'@deepseek-ai\/dsh-compaction-basic'|"@deepseek-ai\/dsh-compaction-basic"|@deepseek-ai\/dsh-compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
-  const trySwapPair = (idIndex, nameIndex, requireAdjacent) => {
-    if (requireAdjacent && idIndex !== nameIndex - 1) return false;
-    const idLine = idFieldRe.exec(next[idIndex]);
-    const nameLine = nameFieldRe.exec(next[nameIndex]);
-    if (idLine === null || nameLine === null) return false;
-    if (nameLine[1].length !== idLine[1].length) return false;
-    const idComment = idLine[2].trim() === "" ? "" : ` ${idLine[2].trim()}`;
-    const nameComment = nameLine[2].trim() === "" ? "" : ` ${nameLine[2].trim()}`;
-    next[idIndex] = `${idLine[1]}id: gokifu-compact${idComment}`;
-    next[nameIndex] = `${nameLine[1]}name: 'dsh-gokifu-compact/engine'${nameComment}`;
-    return true;
-  };
   if (found.uncertain === true) {
     return { lines: null, unreplaced: ["结构化 preset 成员定位不确定，拒绝自愈替换"], failed: true };
   }
-  if (found.structured) {
-    let swapped = false;
-    for (const member of found.members) {
-      const native = nativeIdRe.test(next[member.idIndex] ?? "");
-      if (!native) continue;
-      if (member.nameIndex === null) {
-        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 缺少 name 字段）`);
-        continue;
-      }
-      if (!trySwapPair(member.idIndex, member.nameIndex, false)) {
-        unreplaced.push(`成员 ${member.startIndex + 1}（compaction-basic 的 name 不匹配或字段列不一致）`);
-        continue;
-      }
-      swapped = true;
+  const unreplaced = [];
+  const edits = [];
+  const inspectPair = (idIndex, nameIndex) => {
+    const id = memberField(lines[idIndex], "id");
+    if (!id && !found.structured) return;
+    if (id?.value == null) {
+      unreplaced.push(`第 ${idIndex + 1} 行无法可靠解析成员 ID`);
+      return;
     }
-    // 不允许提交只换了一部分原生压缩成员的 preset：任一成员无法安全替换就整条拒绝。
-    if (unreplaced.length > 0) return { lines: null, unreplaced, failed: true };
-    return { lines: swapped ? next : null, unreplaced: [], failed: false };
-  }
-  const tracker = createBlockScalarTracker();
-  const inBlockScalar = next.map((line) => tracker.skipLineKind(line).blockScalar);
-  let swapped = false;
-  for (let i = 0; i < next.length - 1; i += 1) {
-    if (inBlockScalar[i] || inBlockScalar[i + 1]) continue;
-    if (trySwapPair(i, i + 1, true)) swapped = true;
-  }
-  // 片段模式：仍有未被替换的 compaction-basic 原生成员时视为失败（不能只换一部分或静默跳过）。
-  for (let i = 0; i < next.length; i += 1) {
-    if (inBlockScalar[i]) continue;
-    if (!nativeIdRe.test(next[i] ?? "")) continue;
-    if (!/gokifu-compact/.test(next[i] ?? "")) unreplaced.push(`第 ${i + 1} 行 compaction-basic 无法安全成对替换`);
+    if (id.value !== "compaction-basic") return;
+    const name = nameIndex === null ? null : memberField(lines[nameIndex], "name");
+    if (name?.value !== "@deepseek-ai/dsh-compaction-basic" || name.indent !== id.indent) {
+      unreplaced.push(`第 ${idIndex + 1} 行 compaction-basic 无法安全成对替换`);
+      return;
+    }
+    edits.push([idIndex, id.replace("gokifu-compact")], [nameIndex, name.replace("'dsh-gokifu-compact/engine'")]);
+  };
+  if (found.structured) {
+    for (const member of found.members) inspectPair(member.idIndex, member.nameIndex);
+  } else {
+    // 片段模式只接受相邻的 id/name 对，块标量正文里的示例不参与替换。
+    const tracker = createBlockScalarTracker();
+    const body = lines.map((line) => {
+      const kind = tracker.skipLineKind(line);
+      return kind.blockScalar && !kind.propertyLine;
+    });
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!body[i]) inspectPair(i, i + 1 < lines.length && !body[i + 1] ? i + 1 : null);
+    }
   }
   if (unreplaced.length > 0) return { lines: null, unreplaced, failed: true };
-  return { lines: swapped ? next : null, unreplaced: [], failed: false };
+  for (const [index, replacement] of edits) next[index] = replacement;
+  return { lines: edits.length > 0 ? next : null, unreplaced: [], failed: false };
 }
 
 /** 去掉 home 层里我们托管的那一段（标记行之后、到文件末尾；我们总是把它放在最后）。 */
