@@ -168,6 +168,28 @@ export function touchedPaths(tool, args) {
   return out;
 }
 
+// 只持久化文件工具的显式路径。其他工具的 target/destination 可能是地址或正文，
+// 工具输出里的候选路径也只在本次运行使用。拒绝异常值，不截成另一个文件名。
+const FILE_PATH_TOOLS = new Set(["read", "read_file", "write", "write_file", "edit", "edit_file", "multi_edit", "apply_patch"]);
+function isFilePath(value) {
+  return typeof value === "string" && value.length <= 4096 && value.trim() !== "" &&
+    !/[\0\r\n]/.test(value) && !/^[a-z][a-z\d+.-]+:\/\//i.test(value);
+}
+
+/** 重启只对没有结构化路径的旧写入边解析展示文本，空数组也代表已检查。 */
+export function edgeTouchedPaths(edge) {
+  if (Object.hasOwn(edge, "touchedPaths")) {
+    return Array.isArray(edge.touchedPaths) ? edge.touchedPaths.slice(0, 2).filter(isFilePath) : [];
+  }
+  const match = /^(?:write|edit)(?:_file)?\((?:file_path|path)=([\s\S]*)\)$/.exec(edge.action ?? "");
+  if (!match) return [];
+  // actionSummary 用空格分隔 key=value。逗号、括号和普通空格都可能属于路径。
+  const body = match[1].trim();
+  const quoted = /^(["'])(.*?)\1(?=\s+[\w-]+=|$)/.exec(body);
+  const value = quoted ? quoted[2] : body.split(/\s+[\w-]+=/, 1)[0].trim();
+  return isFilePath(value) ? [value] : [];
+}
+
 /** 从工具结果里找「被写入/修改的文件」提示（部分工具只回文本）。 */
 export function writtenPathsFromResult(text) {
   const body = String(text ?? "");
@@ -495,6 +517,10 @@ export function observeEvent(g, event, state) {
           sig: actionSignature(block.name, args),
           evidence: { start: event.seq, end: event.seq },
         });
+        // addEdge 已标记整条边为 dirty，快照和增量都会带上这两个字段里的原始路径。
+        if (FILE_PATH_TOOLS.has(block.name)) {
+          g.edges[edgeId].touchedPaths = [args?.file_path, args?.path].filter(isFilePath);
+        }
         // 历史尚不完整时实时流建立的边，其起点可能只是临时边界（例如首个实时事件
         // 只有工具结果/调用时接到错误的历史游标）。标记它，补齐历史后只重绑这些边，
         // 不碰合法置换产生的正常实时前驱。
