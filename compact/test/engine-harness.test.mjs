@@ -2207,6 +2207,37 @@ tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后�
     if ((engine.compactCalls?.length ?? 0) !== Number(expected)) throw new Error("归档模型调用次数有误");
   }
 };
+tests["手动收尾超时后独立归档等待取消，迟到提交、撤销或卸载不重折"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  for (const action of ["cancel", "commit", "unarchive", "dispose", "rc4"]) {
+    const id = `manual-archive-${action}`;
+    const ctx = makeCtx({ measureTotal: () => 300_000 });
+    const engine = new Engine(ctx, { graphDir: nodePath.join(graphDir, id), auto: false, closeoutMinEvents: 5, closeoutTimeoutMs: 10 });
+    const session = await p22Session(ctx, id);
+    await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+    const host = Promise.withResolvers();
+    const calls = [];
+    engine.compactIfNeeded = async (_, source) => {
+      calls.push(source);
+      return calls.length === 1 ? host.promise : { folded: true };
+    };
+    const keepAlive = setTimeout(() => host.resolve(null), 10_000);
+    try {
+      const result = await engine.closeoutNow({ session });
+      t.eq(result.hostUnconfirmed, true);
+      const change = ids => ctx.emitRaw("domain/changed", { domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: ids } });
+      await change([id]);
+      await change([id]);
+      if (action === "unarchive") await change([]);
+      if (action === "dispose") engine.acceptLateUsage = false;
+      t.eq(calls, ["backfill"]);
+      host.resolve(action === "rc4" ? { shadowedSeqs: [1, 2] } : action === "commit" ? { folded: true } : null);
+      await result.hostCompletion;
+      t.eq(calls, action === "cancel" ? ["backfill", "archive"] : ["backfill"]);
+      t.eq(engine.manualCloseouts.has(id), false);
+    } finally { clearTimeout(keepAlive); }
+  }
+};
 tests["C216 GUI 归档不发 session/disposed：必须认 workspace 域的 durable 写入（domain/changed）"] = async () => {
   const { Engine, graphDir } = await load();
   const dir = nodePath.join(graphDir, "c216-archive");
@@ -3630,7 +3661,8 @@ tests["C529 补账互斥：同一会话不许被自动与面板同时补（两�
 };
 tests["C530 已结清且没有新增事件的会话，不许再收尾一次（真机 3 小时 61 次）"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
-  const fn = src.slice(src.indexOf("#closeout(session, source = \"disposed\")"), src.indexOf("#closeout(session, source = \"disposed\")") + 2000);
+  const start = src.indexOf('#closeout(session, source = "disposed"');
+  const fn = src.slice(start, start + 2400);
   t.includes(fn, "prevCloseout", "要看上一次的收尾记录");
   t.includes(fn, "closeoutSettles(prevCloseout)", "结清与否要按统一判据");
   t.includes(fn, "Number(prevCloseout.eventsSinceLastFold) === eventsSinceLastFold", "事件数没变才跳过（有新增必须重新收尾）");

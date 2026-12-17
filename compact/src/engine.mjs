@@ -593,7 +593,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.archivedIds = new Set();
     this.archiveDecisions = new WeakSet();
     this.waitingArchives = new Map();
-    this.manualCloseouts = new Set();
+    this.manualCloseouts = new Map();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -2678,6 +2678,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const baselineKnown = this.archivedBaselineKnown;
     const previous = this.archivedIds;
     this.archivedIds = new Set(current);
+    for (const [id, job] of this.manualCloseouts) {
+      if (!this.archivedIds.has(id)) job.archive = null;
+    }
     for (const id of this.waitingArchives.keys()) {
       if (!this.archivedIds.has(id)) this.waitingArchives.delete(id);
     }
@@ -2751,11 +2754,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   unpin 放在 finally：异常路径漏一个 pin，这张图就永远回收不掉了。
     if (this.manualCloseouts.has(session.id)) return { ok: false, error: "收尾仍在进行" };
     const unpin = this.#pinGraph(session.id, `closeout-now:${source}`);
-    this.manualCloseouts.add(session.id);
-    const release = () => { this.manualCloseouts.delete(session.id); unpin(); };
+    const job = { archive: null };
+    this.manualCloseouts.set(session.id, job);
+    let receipt;
+    const release = (host) => {
+      this.manualCloseouts.delete(session.id);
+      try {
+        // Only replay an independent, still-current archive after the host has stopped.
+        const archived = job.archive;
+        if (!archived || !this.acceptLateUsage || !this.archivedIds.has(session.id) || this.activeSessions.has(session.id)) return;
+        if (this.sessionRefs.get(session.id) !== archived || archived !== session) return;
+        if (receipt?.folded || Number(host?.value?.folded) > 0 || host?.value?.shadowedSeqs?.length) return;
+        const graph = this.graphs.get(session.id);
+        if (!graph || foldMarkKey(graph.foldMarks?.at(-1)) !== job.mark) return;
+        this.#closeout(archived, "archive", { deferred: true });
+      } catch (error) {
+        this.ctx.logger?.warn?.(`chess-context: 延后归档收尾失败：${String(error)}`);
+      } finally { unpin(); }
+    };
     let pendingHost;
     try {
-      const receipt = await this.#closeoutNowBody(agent, session, source, work => { pendingHost = work; });
+      job.mark = foldMarkKey(this.#graph(session).foldMarks?.at(-1));
+      receipt = await this.#closeoutNowBody(agent, session, source, work => { pendingHost = work; });
       if (pendingHost) {
         // Keep the public timeout bounded. Only the local backfill coordinator
         // needs this completion handle, never HTTP clients or persisted graphs.
@@ -2946,16 +2966,20 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  #closeout(session, source = "disposed") {
+  #closeout(session, source = "disposed", { deferred = false } = {}) {
     if (!session || typeof session.id !== "string") return;
     const closeoutId = session.id;
-    if (this.manualCloseouts.has(closeoutId)) return;
+    const manual = this.manualCloseouts.get(closeoutId);
+    if (manual) {
+      if (source === "archive") manual.archive = session;
+      return;
+    }
     // ★ C216：同一次归档可能引来两个信号（workspace 域的 durable 写入 + 宿主顺手销毁了该会话），
     //   两者都能到 ⇒ 只让**先到的那个**做收尾，另一个在 10s 窗口内直接放行掉。
     //   注意只压「不同来源」的撞车：同一个来源再报一次（取消归档后再归档）仍然照做。
     const now = Date.now();
     const prev = this.closedOutAt.get(session.id);
-    if (prev && prev.source !== source && now - prev.at < 10_000) return;
+    if (!deferred && prev && prev.source !== source && now - prev.at < 10_000) return;
     this.closedOutAt.set(session.id, { at: now, source });
     // ★ C656：收尾（含下面那次**异步**折叠）期间把图钉住 —— 回收闸门不许在中途把它抽走，
     //   否则折叠会对着一个即将丢弃的对象记账：钱花了，盘上什么都没有。
