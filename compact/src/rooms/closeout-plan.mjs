@@ -81,7 +81,8 @@ export function closeoutTargets(debt, closeout) {
   // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
   const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;
   // 完整日志核实的纯步骤尾段不会新增折痕，续折也应越过它。
-  const from = Math.max(debt.lastFoldSeq ?? 0, through, Number(closeout?.offlineVerifiedThrough) || 0) + 1;
+  const tailThrough = Math.max(debt.lastFoldSeq ?? 0, through, Number(closeout?.offlineVerifiedThrough) || 0);
+  const from = tailThrough + 1;
   if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1 });
   const targets = [];
   for (const range of ranges.sort((a, b) => a.from - b.from)) {
@@ -96,7 +97,7 @@ export function closeoutTargets(debt, closeout) {
   }
   const events = targets.reduce((sum, r) => sum + r.events, 0);
   const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
-  return { targets, tail: events, est, resume: through > 0 };
+  return { targets, tail: events, est, resume: through > 0, tailThrough };
 }
 
 // 按实际覆盖终点扣除本段。窗口内已记下的未折消息保留其真实条数和坐标，
@@ -129,7 +130,7 @@ export function retainOfflineTargets(next, targets, coveredEnd) {
  * 预检 + 切分合成一条链：给一张图，直接算出要折成哪几段。
  * @param {object} graph
  * @param {{maxTokens?:number, maxChunks?:number}} [options]
- * @returns {{est:number|null, tail:number, chunks:Array<{start:number,end:number,estTokens:number}>, remaining:Array<{from:number,end:number,events:number}>}|null}
+ * @returns {{est:number|null, tail:number, tailThrough:number, chunks:Array<{start:number,end:number,estTokens:number}>, remaining:Array<{from:number,end:number,events:number}>}|null}
  *          null = 不需要分段（或估不出来）
  */
 export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKENS, maxChunks = 6 } = {}) {
@@ -144,7 +145,7 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
   //   这类会话永远补不了（真机 session-example：尾巴 0 事件、缺口 1,043k tok、0 段）。
   if (!debt) return null;
   const gap = debt.gap;
-  const { targets, tail, est, resume } = closeoutTargets(debt, graph?.closeout);
+  const { targets, tail, est, resume, tailThrough } = closeoutTargets(debt, graph?.closeout);
   if (!tail || (!gap && !resume && !(est > maxTokens))) return null;
   const per = debt.tokensPerEvent;
   const chunkEvents = per > 0 ? Math.floor(maxTokens / per) : Infinity;
@@ -166,7 +167,7 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
     }
     if (planned < events) remaining.push({ from: start, end, events: events - planned });
   }
-  return { est, tail, chunks, remaining, ...(gap ? { gap } : {}) };
+  return { est, tail, tailThrough, chunks, remaining, ...(gap ? { gap } : {}) };
 }
 
 /**
@@ -293,7 +294,7 @@ export function advanceGap(next, key, covered, complete) {
  *   · 抛错/超时 ⇒ `folded = 0` + `foldError`（doctor 直接显示）。
  *
  * @param {object|null} closeout 现有 closeout（可为空）
- * @param {{tier?:string, folded?:number, chunks?:number, covered?:Array<object>, remaining?:Array<object>}|null} result
+ * @param {{tier?:string, folded?:number, chunks?:number, tailThrough?:number, covered?:Array<object>, remaining?:Array<object>}|null} result
  * @param {unknown} [error]
  * @param {number} [at]
  * @returns {object}
@@ -337,7 +338,17 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       delete next.foldNote;
     } else if (folded < chunks || result.remaining?.length > 0 || hasGap) {
       next.partial = true;
-      if (covered.length) next.chunkedThrough = covered.at(-1).end;
+      if (covered.length) {
+        // 头缺口单独扣减。只有接上原尾段的成功区间才能推进游标，不能回退或跳过未覆盖段。
+        const prior = base.partial === true ? Number(base.chunkedThrough) || 0 : 0;
+        // 旧分段结果不带规划起点，优先沿用旧游标，否则从首个成功段开始。
+        const plannedThrough = result.tailThrough ?? (prior || covered[0].start - 1);
+        let through = Math.max(prior, plannedThrough);
+        for (const { start, end } of covered) {
+          if (Number.isFinite(start) && Number.isFinite(end) && start <= through + 1 && end > through) through = end;
+        }
+        if (through > 0) next.chunkedThrough = through;
+      }
     }
     // ★ C479：分段没折完必须留原因（deadline / error / 其它），否则 closeout 只剩一句 folded:0
     if (typeof result.stopped === "string" && result.stopped !== "") next.chunkStopped = result.stopped;

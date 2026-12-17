@@ -55,7 +55,7 @@ import { createFsPort, createPersistStore, graphRoot, sessionPaths } from "./roo
 import { writeUserRoute } from "./rooms/user-route.mjs";
 import { decideInjection } from "./rooms/hot-inject.mjs";
 import { loopStreak, shouldFoldForLoop } from "./rooms/loop-guard.mjs";
-import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, collectMessages } from "./rooms/offline-fold.mjs";
+import { runOfflineFold, readDefaultModel, shouldTryOfflineFold, offlineFoldOutcome, applyOfflineFoldToGraph, roundsWithinBudget, sumFoldUsage, collectMessages, offlineEventText } from "./rooms/offline-fold.mjs";
 import { findSessionLog, findSessionLogExact, findSessionLogExactCandidates, sessionLogMatchesId, streamSessionEvents, streamSessionEventsFromBuffer, streamSessionReadErrorStats, buildSessionLogIndexDetailed, sessionDirNameKeys } from "./rooms/zstd-log.mjs";
 import { afterTailBucket } from "./rooms/hot-inject.mjs";
 import { touchedFilesBlock } from "./rooms/touched-files.mjs";
@@ -3749,6 +3749,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           tier: "chunked",
           folded,
           chunks: chunks.length,
+          tailThrough: planned.tailThrough,
           covered,
           remaining,
           stopped: outcome.stopped ?? null,
@@ -4680,7 +4681,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let events = [];
       let chosenCoversRange = false;
       let prefixFallback = null;
-      let verifiedEmpty = false;
+      let hasFullTailSequence = false;
+      let sawTailInput = false;
       let sawRangeIncomplete = false;
       let sawCorrupt = false;
       let sawReadError = false;
@@ -4748,14 +4750,18 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             const seen = new Set();
             for (const event of foldableEvents) {
               const seq = Number(event.seq);
-              if (Number.isInteger(seq) && seq >= rangeStart && seq <= rangeEnd && event.type) seen.add(seq);
+              if (seq < rangeStart || seq > rangeEnd) continue;
+              // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
+              if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
+              if (Number.isInteger(seq) && event.type) seen.add(seq);
             }
-            if (coversRange && seen.size === rangeEnd - rangeStart + 1) verifiedEmpty = true;
+            if (coversRange && seen.size === rangeEnd - rangeStart + 1) hasFullTailSequence = true;
             else sawRangeIncomplete = true;
           } else sawHeaderOnly = true;
           logStats = stats;
           continue;
         }
+        if (checkingTail) sawTailInput = true;
         // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
         // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
         // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
@@ -4782,7 +4788,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         events = prefixFallback.events;
         chosenCoversRange = false;
       }
-      if (logFile === null && verifiedEmpty) {
+      if (logFile === null && hasFullTailSequence && !sawTailInput) {
         const empty = { tier: "offline", folded: 0, chunks: 0, usage: null };
         if (this.activeSessions?.has?.(id)) return { ...empty, stopped: "session-active", partial: true };
         const previous = graph.closeout;
@@ -4819,6 +4825,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：候选日志不能覆盖完整欠账区间`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
         }
+        if (sawTailInput) return { tier: "offline", folded: 0, chunks: 0, stopped: "input-budget", partial: true };
         if (sawHeaderOnly) {
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };

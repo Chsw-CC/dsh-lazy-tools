@@ -485,8 +485,19 @@ export function toolDigestLine(data, maxArgChars = 80) {
   }
   const raw = String(args ?? "").replace(/\s+/g, " ").trim();
   const cut = raw.length > maxArgChars;
-  const body = cut ? `${raw.slice(0, maxArgChars)}…` : raw;
+  const body = cut ? ellipsize(raw, maxArgChars) : raw;
   return `→ ${name}(${body})`;
+}
+
+function ellipsize(text, keep) {
+  return `${text.slice(0, keep).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
+// 与尾缺口核销共用预算生效前的正文判据。
+export function offlineEventText(event) {
+  if (event.type === "tool/call") return toolDigestLine(event.data);
+  if (event.type !== "user/message" && event.type !== "assistant/message") return "";
+  return plainText(event.data?.message?.content ?? event.data?.content, { reasoning: "conclude", hostRole: "strip" });
 }
 
 export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
@@ -532,7 +543,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     //   真机每段 2,000+ 字符的 workspace 指令与技能目录，与「这个区间发生了什么」无关；
     //   而且它们是**回灌的载体之一**（`scripts/prompt-bleed-audit.mjs` ④：prompt 25,429 字符里
     //   4,015 是这两类注入）。判据与误伤边界见 `HOST_ROLE_SPANS` / `stripHostRoleText`。
-    const text = plainText(e.data?.message?.content ?? e.data?.content, { reasoning: "conclude", hostRole: "strip" });
+    const text = offlineEventText(e);
     if (text.trim() === "") continue;
     picked.push({ role: e.type === "user/message" ? "user" : "assistant", text: withId(e.seq, text), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
@@ -543,7 +554,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
     if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
-    const line = toolDigestLine(e.data);
+    const line = offlineEventText(e);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
   const merged = [...picked, ...toolLines].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
@@ -599,7 +610,8 @@ ${plan.keepTail > 0 ? m.text.slice(-plan.keepTail) : ""}`;
     //       60,000 → 120,000 = +12,243 token/段 ≈ +$0.36/日（低峰）/ +$0.71/日（高峰）。
     const perCap = m.role === "tool" ? 120 : Math.max(500, Number(perMessageChars) || 2000);
     if (item.text.length > perCap) {
-      const cut = truncateFor(m, perCap);
+      // 正文截断至少需要 500 字符。工具行连同节点前缀单独截到 120 字符。
+      const cut = m.role === "tool" ? { ...m, text: ellipsize(m.text, perCap - 1), truncated: true } : truncateFor(m, perCap);
       if (cut === null) return false;
       item = cut;
     }
