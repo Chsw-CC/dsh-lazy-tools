@@ -731,7 +731,7 @@ tests["C702 坏图降级后：备份逐字节 + 坏文件被挪走 + 下次 flus
   });
 };
 
-tests["C702 毒 delta 帧必须被挪走（否则它永久挡住其后的好帧）"] = (t) => {
+tests["C702 首帧有毒时备份原件并将活动 delta 原子替换为空前缀"] = (t) => {
   withTmp((root) => {
     const p = sessionPaths(root, "s1");
     nodeFs.mkdirSync(p.dir, { recursive: true });
@@ -740,13 +740,15 @@ tests["C702 毒 delta 帧必须被挪走（否则它永久挡住其后的好帧�
     const text = JSON.stringify(g, null, 1);
     nodeFs.writeFileSync(p.graphFile, text, "utf8");
     const base = sha(text).slice(0, 16);
-    nodeFs.writeFileSync(p.deltaFile, encodeDeltaFrame(base, { v: 99 }) + "\n", "utf8");
+    const original = encodeDeltaFrame(base, { v: 99 }) + "\n";
+    nodeFs.writeFileSync(p.deltaFile, original, "utf8");
     const store = createPersistStore({ port: makePort().port, root });
     const r1 = store.load({ id: "s1", cwd: "D:/tmp/proj" });
     t.eq(Object.keys(r1.graph.nodes).length, 1, "基线节点保留");
     t.ok(typeof r1.deltaDropped === "string", "必须报出 delta 被丢的原因");
-    t.eq(nodeFs.existsSync(p.deltaFile), false, "毒帧文件必须被挪走（留着头帧永远挡住后面的好帧）");
-    t.eq(nodeFs.readdirSync(p.dir).some((n) => n.includes(".bad-")), true, "挪走的文件要留在目录里（不静默丢证据）");
+    t.eq(nodeFs.readFileSync(p.deltaFile, "utf8"), "", "首帧即失败，活动文件必须为空");
+    const backup = nodeFs.readdirSync(p.dir).find((n) => n.includes(".bad-"));
+    t.eq(nodeFs.readFileSync(nodePath.join(p.dir, backup), "utf8"), original, "完整保留原件");
   });
 };
 
