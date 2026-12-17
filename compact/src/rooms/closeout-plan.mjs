@@ -15,7 +15,7 @@ import { debtOfGraph } from "./closeout-backfill.mjs";
 export const CLOSEOUT_MAX_FOLD_TOKENS = 150_000;
 
 /**
- * 收尾尾巴要不要分段：估得出来且超过单段上限才算。
+ * 超出上限或上次分段尚未完成时，按明确区间规划。最后一个小缺口也要沿用续折游标。
  * @param {object} graph
  * @param {number} [maxTokens]
  * @returns {{est:number, tail:number}|null}
@@ -28,9 +28,10 @@ export function closeoutExceedsLimit(graph, maxTokens = CLOSEOUT_MAX_FOLD_TOKENS
   } catch {
     return null;
   }
-  const est = Number(debt?.estTokens);
-  if (!Number.isFinite(est) || est <= maxTokens) return null;
-  return { est, tail: Number(debt.tail) };
+  if (!(debt.tokensPerEvent > 0)) return null;
+  const { est, tail, resume } = closeoutTargets(debt, graph.closeout);
+  if (!tail || (!resume && est <= maxTokens)) return null;
+  return { est, tail };
 }
 
 /**
@@ -51,11 +52,12 @@ export function planCloseoutChunks({
   if (!Number.isFinite(start0) || start0 < 0) return [];
   if (!Number.isFinite(total) || total <= 0) return [];
   if (!Number.isFinite(per) || per <= 0) return [];
-  const chunkEvents = Math.max(1, Math.floor(maxTokens / per));
+  const chunkEvents = Math.floor(maxTokens / per);
+  if (!(chunkEvents >= 1)) return [];
   const chunks = [];
   let cursor = start0;
   const end0 = start0 + total;
-  while (cursor < end0 && chunks.length < Math.max(1, maxChunks)) {
+  while (cursor < end0 && chunks.length < Math.floor(maxChunks)) {
     const end = Math.min(end0, cursor + chunkEvents);
     chunks.push({ start: cursor, end, estTokens: Math.round((end - cursor) * per) });
     cursor = end;
@@ -63,11 +65,44 @@ export function planCloseoutChunks({
   return chunks;
 }
 
+// 宿主区间首尾都包含。先取并集再分段，独立的前段缺口和尾段不合并。
+function closeoutTargets(debt, closeout) {
+  const ranges = [];
+  const addGap = (gap) => {
+    const from = Number(gap?.from ?? gap?.start);
+    const events = Number(gap?.events);
+    const end = Number(gap?.end ?? gap?.to ?? (from + events - 1));
+    if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) ranges.push({ from, end, events });
+  };
+  addGap(debt.gap);
+  // 同时有头尾缺口时，debt.gap 只给出前者。
+  const tail = closeout?.offlineUncoveredTail;
+  if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
+  // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
+  const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;
+  const from = Math.max(debt.lastFoldSeq ?? 0, through) + 1;
+  if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1 });
+  const targets = [];
+  for (const range of ranges.sort((a, b) => a.from - b.from)) {
+    const prev = targets.at(-1);
+    if (!prev || range.from > prev.end) {
+      targets.push(range);
+      continue;
+    }
+    const overlap = Math.min(prev.end, range.end) - range.from + 1;
+    prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
+    prev.end = Math.max(prev.end, range.end);
+  }
+  const events = targets.reduce((sum, r) => sum + r.events, 0);
+  const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
+  return { targets, tail: events, est, resume: through > 0 };
+}
+
 /**
  * 预检 + 切分合成一条链：给一张图，直接算出要折成哪几段。
  * @param {object} graph
  * @param {{maxTokens?:number, maxChunks?:number}} [options]
- * @returns {{est:number, tail:number, chunks:Array<{start:number,end:number,estTokens:number}>}|null}
+ * @returns {{est:number|null, tail:number, chunks:Array<{start:number,end:number,estTokens:number}>, remaining:Array<{from:number,end:number,events:number}>}|null}
  *          null = 不需要分段（或估不出来）
  */
 export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKENS, maxChunks = 6 } = {}) {
@@ -80,41 +115,31 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
   // ★ C520：**有前段缺口时，要压的是那个洞**（C519 之后 `tail` 可能已经是 0）。
   //   不处理的话：`closeoutExceedsLimit` 看到 tail=0 直接返回 null ⇒ 分段计划 0 段 ⇒
   //   这类会话永远补不了（真机 session-example：尾巴 0 事件、缺口 1,043k tok、0 段）。
-  const gap = debt?.gap ?? null;
-  const gapEvents = Math.max(0, Number(gap?.events ?? 0));
-  const tailEvents = Math.max(0, Number(debt?.tail ?? 0));
-  const tooBig = closeoutExceedsLimit(graph, maxTokens);
-  if (tooBig === null && gapEvents === 0) return null;
-  const per = Number(debt?.tokensPerEvent);
-  const chunkEvents = Number.isFinite(per) && per > 0 ? Math.max(1, Math.floor(maxTokens / per)) : Infinity;
-  const maxParts = Math.max(1, Number(maxChunks) || 1);
+  if (!debt) return null;
+  const gap = debt.gap;
+  const { targets, tail, est, resume } = closeoutTargets(debt, graph?.closeout);
+  if (!tail || (!gap && !resume && !(est > maxTokens))) return null;
+  const per = debt.tokensPerEvent;
+  const chunkEvents = per > 0 ? Math.floor(maxTokens / per) : Infinity;
+  const maxParts = Math.floor(maxChunks);
   const chunks = [];
-  // 头部缺口优先：有真实 end 坐标时必须按坐标切，不能用事件条数推算终点。
-  if (gapEvents > 0) {
-    const gapFrom = Math.max(1, Number(gap?.from ?? 1));
-    const gapEndRaw = Number(gap?.end ?? gap?.to);
-    if (Number.isFinite(gapEndRaw) && gapEndRaw >= gapFrom) {
-      const span = Math.max(1, gapEndRaw - gapFrom + 1);
-      const parts = Math.min(maxParts, Math.max(1, Math.ceil(gapEvents / chunkEvents)));
-      for (let i = 0; i < parts; i += 1) {
-        const start = Math.round(gapFrom + (span * i) / parts);
-        const end = i === parts - 1 ? gapEndRaw : Math.round(gapFrom + (span * (i + 1)) / parts) - 1;
-        const events = Math.max(1, Math.round((gapEvents * (end - start + 1)) / span));
-        chunks.push({ start, end, estTokens: Number.isFinite(per) ? Math.round(events * per) : 0 });
-      }
-    } else {
-      chunks.push(...planCloseoutChunks({ fromSeq: gapFrom, tail: gapEvents, tokensPerEvent: per, maxTokens, maxChunks: Math.max(1, maxParts - chunks.length) }));
+  const remaining = [];
+  for (const { from, end, events } of targets) {
+    // 稀疏缺口：按事件预算切分，再按比例映射到真实 seq 跨度。段数上限只截断，不扩大单段。
+    const span = end - from + 1;
+    let start = from;
+    let planned = 0;
+    while (planned < events && chunkEvents > 0 && chunks.length < maxParts) {
+      const count = Math.min(chunkEvents, events - planned);
+      const stop = from + Math.floor(span * (planned + count) / events) - 1;
+      if (stop < start) break;
+      chunks.push({ start, end: stop, events: count, estTokens: Math.round(count * per) });
+      planned += count;
+      start = stop + 1;
     }
+    if (planned < events) remaining.push({ from: start, end, events: events - planned });
   }
-  // 尾巴与缺口分开规划：起点是 lastFoldSeq 的下一个；预算只用于下一段，不超过 maxChunks。
-  const remainingParts = Math.max(0, maxParts - chunks.length);
-  if (tailEvents > 0 && remainingParts > 0) {
-    const tailFrom = Math.max(1, Number(debt?.lastFoldSeq ?? 0) + 1);
-    chunks.push(...planCloseoutChunks({ fromSeq: tailFrom, tail: tailEvents, tokensPerEvent: per, maxTokens, maxChunks: remainingParts }));
-  }
-  const totalEvents = gapEvents + tailEvents;
-  const est = tooBig?.est ?? (!Number.isFinite(per) ? null : Math.round(totalEvents * per));
-  return { est, tail: totalEvents, chunks, ...(gapEvents > 0 ? { gap: { from: gap?.from, events: gapEvents, ...(Number.isFinite(Number(gap?.end)) ? { end: Number(gap.end) } : {}) } } : {}) };
+  return { est, tail, chunks, remaining, ...(gap ? { gap } : {}) };
 }
 
 /**
@@ -198,6 +223,30 @@ export function recentFoldP90(marks, window = 20) {
   return foldDurationStats(list.map((m) => m?.ms)).p90;
 }
 
+// 只扣掉连续覆盖缺口起点的成功段，避免跨过未折的部分。老尾债没有坐标，只能按全部完成结算。
+function advanceGap(next, key, covered, complete) {
+  const gap = next[key];
+  if (!(gap?.events > 0)) return;
+  const from = Number(gap.from ?? gap.start ?? (key === "offlineUncoveredHead" ? 1 : NaN));
+  if (!Number.isFinite(from)) {
+    if (complete) delete next[key];
+    return;
+  }
+  const end = Number(gap.end ?? gap.to ?? (from + Number(gap.events) - 1));
+  let cursor = from;
+  let events = Number(gap.events);
+  for (const chunk of covered) {
+    if (chunk.start > cursor || chunk.end < cursor) continue;
+    if (chunk.end >= end) {
+      delete next[key];
+      return;
+    }
+    events -= Math.min(chunk.events ?? Infinity, chunk.end - cursor + 1);
+    cursor = chunk.end + 1;
+  }
+  if (cursor > from) next[key] = { from: cursor, end, events: Math.max(1, events) };
+}
+
 /**
  * ★ C466：收尾折叠的**结局**怎么写回 `closeout`（纯函数，好测）。
  *
@@ -210,7 +259,7 @@ export function recentFoldP90(marks, window = 20) {
  *   · 抛错/超时 ⇒ `folded = 0` + `foldError`（doctor 直接显示）。
  *
  * @param {object|null} closeout 现有 closeout（可为空）
- * @param {{tier?:string, folded?:number, chunks?:number}|null} result
+ * @param {{tier?:string, folded?:number, chunks?:number, covered?:Array<object>, remaining?:Array<object>}|null} result
  * @param {unknown} [error]
  * @param {number} [at]
  * @returns {object}
@@ -241,9 +290,21 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     next.folded = folded;
     next.chunkedFolded = folded;
     next.chunkedChunks = chunks;
-    // 只有成功段覆盖全部目标范围才算结清；部分成功必须保留 partial 欠账，不能凭 folded>0 结清。
-    if (folded < chunks) next.partial = true;
-    else if (folded > 0) delete next.partial;
+    // 计划可能被 maxChunks 截断。旧结果没有 remaining，不能借此清掉已有的 partial。
+    const covered = Array.isArray(result.covered) ? result.covered.slice(0, folded) : [];
+    const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0;
+    advanceGap(next, "offlineUncoveredHead", covered, complete);
+    advanceGap(next, "offlineUncoveredTail", covered, complete);
+    const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0;
+    if (complete && !hasGap) {
+      delete next.partial;
+      delete next.chunkedThrough;
+      delete next.foldError;
+      delete next.foldNote;
+    } else if (folded < chunks || result.remaining?.length > 0 || hasGap) {
+      next.partial = true;
+      if (covered.length) next.chunkedThrough = covered.at(-1).end;
+    }
     // ★ C479：分段没折完必须留原因（deadline / error / 其它），否则 closeout 只剩一句 folded:0
     if (typeof result.stopped === "string" && result.stopped !== "") next.chunkStopped = result.stopped;
     if (typeof result.error === "string" && result.error !== "") next.foldError = result.error.slice(0, 300);
@@ -261,7 +322,7 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   而 `offlineFoldOutcome` 只按 head/tail 算 partial、不看"上一轮留下的缺口还剩多少"
     //   ⇒ 一份"还有 300 事件缺口"的 closeout 会被删成"已结清"，与 `debtOfGraph` 相反。
     if (result.partial === true) next.partial = true;
-    else if ("partial" in next && folded > 0 && Number(next.offlineUncoveredHead?.events ?? 0) === 0) delete next.partial;
+    else if ("partial" in next && folded > 0 && !next.offlineUncoveredHead?.events && !next.offlineUncoveredTail?.events) delete next.partial;
     if (typeof result.coveredStart === "number") next.offlineCovered = { start: result.coveredStart, end: result.coveredEnd };
     if (typeof result.error === "string" && result.error !== "") next.foldError = result.error.slice(0, 300);
     if (folded > 0) next.foldOffline = true;
