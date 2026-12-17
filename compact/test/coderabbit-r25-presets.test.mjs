@@ -36,20 +36,27 @@ tests["R25 目录别名和普通 profile 均纳入冲突检查，失效别名中
     const target = path.join(home, "linked-profile");
     fs.mkdirSync(target);
     fs.writeFileSync(path.join(target, "cordis.patch.yml"), "- name: demo\n  id: preset-x\n");
-    fs.symlinkSync(target, path.join(home, "profiles", "b"), process.platform === "win32" ? "junction" : "dir");
+    const alias = path.join(home, "profiles", "b");
+    fs.symlinkSync(target, alias, process.platform === "win32" ? "junction" : "dir");
     writeProfile("c", native);
     t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b", "c"]);
     writeProfile("c", "[]\n");
     t.eq(healHomePatch({ home, profile: "a" }).reason, "self-conflict");
     t.eq(fs.existsSync(patch), false);
     fs.renameSync(target, `${target}-moved`);
-    fs.writeFileSync(patch, "# keep\n[]\n");
-    t.eq(healHomePatch({ home, profile: "a" }).reason, "foreign-plan-failed");
-    t.eq(fs.readFileSync(patch, "utf8"), "# keep\n[]\n");
-    const owned = planHomePatch(native, "", { profile: "b" }).next;
-    fs.writeFileSync(patch, owned);
-    t.eq(healHomePatch({ home, profile: "c" }).reason, "foreign-plan-failed");
-    t.eq(fs.readFileSync(patch, "utf8"), owned, "失效别名不能直接判为孤儿归属");
+    try {
+      fs.writeFileSync(patch, "# keep\n[]\n");
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "foreign-plan-failed");
+      t.eq(fs.readFileSync(patch, "utf8"), "# keep\n[]\n");
+      const owned = planHomePatch(native, "", { profile: "b" }).next;
+      fs.writeFileSync(patch, owned);
+      t.eq(healHomePatch({ home, profile: "c" }).reason, "foreign-plan-failed");
+      t.eq(fs.readFileSync(patch, "utf8"), owned, "失效别名不能直接判为孤儿归属");
+    } finally {
+      // 不让递归清理跟随或遗漏失效的目录联接。
+      if (process.platform === "win32") fs.rmdirSync(alias);
+      else fs.unlinkSync(alias);
+    }
   });
 };
 

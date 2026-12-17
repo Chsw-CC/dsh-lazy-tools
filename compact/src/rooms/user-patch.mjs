@@ -419,9 +419,17 @@ export function profileExistsUnderHome(home, name) {
   }
   const profilePath = nodePath.join(home, "profiles", name);
   try {
-    const entry = nodeFs.lstatSync(profilePath, { throwIfNoEntry: false });
-    return entry !== undefined && isProfileDirectory(entry, profilePath);
+    // Windows 上部分 Node 22 环境的 lstat 会跟随 junction，目标失效时也返回不存在。
+    // 父目录仍有登记时必须核实目标，不能按已移除的 profile 清理。
+    const target = nodeFs.statSync(profilePath, { throwIfNoEntry: false });
+    if (target) return target.isDirectory();
+    const entries = nodeFs.readdirSync(nodePath.dirname(profilePath));
+    if (entries.some((item) => item === name || (process.platform === "win32" && item.toLowerCase() === name.toLowerCase()))) {
+      throw new Error("目录项存在但无法访问其目标");
+    }
+    return false;
   } catch (error) {
+    if (error?.code === "ENOENT") return false;
     throw new Error(`无法确认 profile ${name} 是否存在：${String(error?.message ?? error)}`);
   }
 }
