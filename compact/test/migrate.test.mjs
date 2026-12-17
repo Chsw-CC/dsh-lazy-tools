@@ -499,6 +499,98 @@ Object.assign(tests, {
     });
   },
 
+  "verify 缺失 sidecar 时旧记录按归档计数判断，新记录以 ID 集合为准"(t) {
+    withMigrationFixture(({ root, dir, sessionId, sidecar, opts }) => {
+      const { id } = appendAttempt(dir);
+      const summary = apply(root, opts);
+      const report = nodePath.join(summary.backupDir, "APPLY.json");
+      const check = () => {
+        nodeFs.writeFileSync(report, JSON.stringify(summary));
+        return verify(root, { now: NOW, backupDir: summary.backupDir });
+      };
+      const record = summary.perSession[0];
+      t.eq(record.archived, 1);
+      delete record.archivedIds;
+      t.eq(check().ok, true, "旧记录的归档仍完整");
+      nodeFs.rmSync(sidecar);
+      const missing = check();
+      t.eq(missing.ok, false);
+      t.ok(missing.problems.some((p) => p.includes(sessionId) && p.includes("sidecar 丢失")));
+      record.archivedIds = [];
+      t.eq(check().ok, true, "有 ID 数组时不用旧计数兜底");
+      delete record.archivedIds;
+      record.archived = 0;
+      t.eq(check().ok, true, "只看本会话计数，不用全局归档数");
+      record.archivedIds = [id];
+      t.eq(check().ok, false, "有归档 ID 时计数为零也不能放过丢失的 sidecar");
+    });
+  },
+
+  "没有新边的回灌预演不访问索引，也不清理旧帧"(t) {
+    withMigrationFixture(({ root, dir, index, delta, opts }) => {
+      const { frame } = appendAttempt(dir);
+      apply(root, opts);
+      mergeSidecar(dir, { ...opts, apply: true });
+      nodeFs.writeFileSync(delta, frame);
+      nodeFs.writeFileSync(index, "old index");
+      const before = hashTree(root);
+      const { existsSync, readFileSync } = nodeFs;
+      const accesses = [];
+      try {
+        for (const method of ["existsSync", "readFileSync"]) {
+          const original = nodeFs[method];
+          nodeFs[method] = (file, ...args) => {
+            if (file === index) accesses.push(method);
+            return original(file, ...args);
+          };
+        }
+        const preview = mergeSidecar(dir, opts);
+        t.ok(preview.ok && preview.dryRun && preview.merged === 0 && preview.skipped === 1);
+        t.eq(preview.backupDir, "");
+        t.eq(preview.indexRebuilt, false);
+      } finally {
+        Object.assign(nodeFs, { existsSync, readFileSync });
+      }
+      t.eq(accesses, []);
+      t.eq(hashTree(root), before);
+    });
+  },
+
+  "回灌遇到不可读索引时保留图和 delta，继续处理后续会话"(t) {
+    withMigrationFixture(({ root, dir, sessionId, delta, index, opts }) => {
+      const { frame } = appendAttempt(dir);
+      const pending = makeSessionDir(root, "pending", () => createGraph({ sessionId: "pending" }));
+      const healthy = makeSessionDir(root, "z-ok", () => createGraph({ sessionId: "z-ok" }));
+      appendAttempt(pending.dir);
+      const { id } = appendAttempt(healthy.dir);
+      apply(root, opts);
+      mergeSidecar(dir, { ...opts, apply: true, stamp: new Date(NOW) });
+      nodeFs.writeFileSync(delta, frame); // 无新边，旧帧待清理。
+      appendAttempt(pending.dir); // 有新边，仍有需要重放的增量。
+      for (const file of [index, nodePath.join(pending.dir, "index.md")]) {
+        nodeFs.rmSync(file);
+        nodeFs.mkdirSync(file);
+      }
+      const missingIndex = nodePath.join(healthy.dir, "index.md");
+      nodeFs.rmSync(missingIndex);
+      const before = [dir, pending.dir].map(hashTree);
+      const batch = mergeMany(root, { ...opts, apply: true, stamp: new Date(NOW + 1) });
+      t.eq(batch.ok, false);
+      t.eq(batch.merged, 1, "只统计成功写盘的边");
+      for (const sid of [sessionId, "pending"]) {
+        const failed = batch.perSession.find((r) => r.session === sid);
+        t.eq(failed.ok, false);
+        t.eq(failed.backupDir, "");
+        t.ok(batch.errors.some((e) => e.startsWith(`${sid}:`) && e.includes("index.md")));
+      }
+      t.eq([dir, pending.dir].map(hashTree), before);
+      t.ok(batch.perSession.find((r) => r.session === "z-ok").ok);
+      const merged = fromJSON(nodeFs.readFileSync(nodePath.join(healthy.dir, "graph.json"), "utf8"));
+      t.ok(merged.edges[id]);
+      t.eq(nodeFs.readFileSync(missingIndex, "utf8"), renderIndexMd(merged), "后续会话缺失的索引应正常重建");
+    });
+  },
+
   "归档及回灌保留合法工具入口，健康索引无需修复，过期索引仍须重建"(t) {
     withMigrationFixture(({ root, dir, index, graph, opts }) => {
       const hint = 'agent.tools:tree-2({action:"tree"}) → tree(query=group) → schema(tools=[name]).';

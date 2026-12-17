@@ -381,10 +381,18 @@ export function rollback(backupDir) {
 
 /* ───────────────────────────── apply ───────────────────────────── */
 
+function readMaintenanceIndex(file) {
+  try {
+    return nodeFs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null; // 缺失可重建，其他读取错误不能当作空索引。
+    throw error;
+  }
+}
+
 // 离线维护没有会话权限上下文。只从本会话索引头部沿用符合引擎约定的单行入口，
 // 不扫描正文（节点文本可能包含相同的 Markdown），也不从静态配置推断工具名。
-function maintenanceIndex(file, g) {
-  const existing = nodeFs.existsSync(file) ? nodeFs.readFileSync(file, "utf8") : null;
+function maintenanceIndex(existing, g) {
   const title = `# 棋谱 ${g.sessionId}\n\n`;
   const header = existing?.startsWith(title) ? existing.slice(title.length) : "";
   const hint = /^> 节点 [^\r\n]*\n\n## 工具树（以当前会话权限为准）\n\n`([\w.:-]{1,128}\(\{action:"tree"\}\) → tree\(query=group\) → schema\(tools=\[name\]\)\.)`\n\n/.exec(header)?.[1] ?? "";
@@ -433,7 +441,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     // 重试若只看 residue 会直接跳过，留下与主图不一致的旧索引。
     const plan = planSession(g, { now });
     if (plan.residue.length === 0) {
-      const index = maintenanceIndex(indexFile, g);
+      const index = maintenanceIndex(readMaintenanceIndex(indexFile), g);
       cleanStaleDelta(loaded);
       if (index.stale) {
         writeFileAtomic(indexFile, index.text);
@@ -462,7 +470,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     }
     const n = removeEdges(g, plan.residue.map((e) => e.id));
     const next = toJSON(g);
-    const index = maintenanceIndex(indexFile, g);
+    const index = maintenanceIndex(readMaintenanceIndex(indexFile), g);
     writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     writeFileAtomic(graphFile, next);
     if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
@@ -625,7 +633,18 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
   const { g, text, deltaFile } = loaded;
   result.graphBytesBefore = Buffer.byteLength(text);
+  result.graphBytesAfter = result.graphBytesBefore;
   const indexFile = nodePath.join(dir, "index.md");
+  // 预演只计算边和图大小。实写先确认索引可读，失败时不把未落盘的边计入批量结果。
+  let existingIndex;
+  if (apply) {
+    try {
+      existingIndex = readMaintenanceIndex(indexFile);
+    } catch (error) {
+      result.errors.push(`index.md 读不出（${String(error?.message ?? error)}）`);
+      return result;
+    }
+  }
 
   const seen = new Set();
   for (const edge of read.edges) {
@@ -643,12 +662,22 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     result.merged += 1;
   }
 
+  let next;
+  if (result.merged > 0) {
+    g.updatedAt = now;
+    next = toJSON(g);
+    result.graphBytesAfter = Buffer.byteLength(next);
+  }
+  if (!apply) {
+    result.ok = true;
+    return result;
+  }
+
+  const index = maintenanceIndex(existingIndex, g);
   if (result.merged === 0) {
     // 幂等：没有新边、旧帧且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
     // 但若上次在写主图后、重建 index.md 前中断，重试仍必须修复派生索引。
-    result.graphBytesAfter = result.graphBytesBefore;
-    const index = maintenanceIndex(indexFile, g);
-    if (apply && (loaded.retainedDelta !== undefined || index.stale)) {
+    if (loaded.retainedDelta !== undefined || index.stale) {
       result.backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
       cleanStaleDelta(loaded);
       if (index.stale) {
@@ -660,17 +689,7 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     return result;
   }
 
-  g.updatedAt = now;
-  const next = toJSON(g);
-  result.graphBytesAfter = Buffer.byteLength(next);
-
-  if (!apply) {
-    result.ok = true;
-    return result;
-  }
-
   // 基线和原始增量都备份成功后再提交新基线。
-  const index = maintenanceIndex(indexFile, g);
   const backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
   result.backupDir = backupDir;
   writeFileAtomic(graphFile, next);
@@ -812,7 +831,8 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       }
     }
     if (!sidecarExists) {
-      if (expectedIds.size || oldEdges.size) problems.push(`${sid}: 归档记录含已删除边，但 sidecar 丢失`);
+      const archivedThisBatch = hasArchiveIds ? expectedIds.size > 0 : applyRecord?.archived > 0;
+      if (archivedThisBatch || oldEdges.size) problems.push(`${sid}: 归档记录含已删除边，但 sidecar 丢失`);
       continue;
     }
     checkedSessions += 1;
