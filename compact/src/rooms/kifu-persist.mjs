@@ -241,9 +241,17 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const clearHistoryIncompleteMarker = (id) => {
     try { port.rmSync(sessionPaths(root, id).historyIncompleteFile, { force: true }); } catch { /* 标记清理失败不阻断提交 */ }
   };
-  const hasHistoryIncompleteMarker = (p) => {
-    try { return port.existsSync(p.historyIncompleteFile); } catch { return false; }
-  };
+  // 清理回执在基线 rename 前写入。只有读到对应的基线，且回放未发现新损坏，才能清理。
+  function historyMarkerState(p, base) {
+    try {
+      if (!port.existsSync(p.historyIncompleteFile)) return "absent";
+      if (base) {
+        const marker = JSON.parse(port.readFileSync(p.historyIncompleteFile, "utf8"));
+        if (marker?.pendingCleanup === true && marker.baseHash === base) return "cleanup";
+      }
+    } catch { /* 旧版、损坏或不可读的标记均保留保护 */ }
+    return "incomplete";
+  }
 
   const scalarSnapshot = (graph) => {
     const snapshot = new Map();
@@ -364,23 +372,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let deltaDropped = null;
     let graphUnreadable = false;
     let graphUnreadableReason = null;
-    const markerPresent = hasHistoryIncompleteMarker(p);
-    let historyTruncated = markerPresent;
-    // 修复基线已提交但 .history-incomplete 删除失败时，标记里写入 pendingCleanup + 基线哈希；
-    // 重载后只有当前基线与待清理基线一致才把它当作“清理待办”，而不是历史缺失保护。
-    let pendingCleanupBase = null;
-    if (markerPresent) {
-      try {
-        const markerText = port.readFileSync(p.historyIncompleteFile, "utf8");
-        const parsed = JSON.parse(markerText);
-        if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "") {
-          pendingCleanupBase = parsed.baseHash;
-        }
-      } catch {
-        /* 非法/旧版标记按历史不完整处理 */
-      }
-    }
-    let cleanupMarkerMatches = false;
     let staleBaseSeen = false;
     let deltaDamagedThisLoad = false;
     let deltaCleanupFailed = false;
@@ -398,10 +389,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       else historyPendingOnDisk.delete(key);
       const base = base16(text);
       baseHash.set(key, base);
-      if (pendingCleanupBase !== null) {
-        cleanupMarkerMatches = pendingCleanupBase === base;
-        historyTruncated = !cleanupMarkerMatches;
-      }
+      const marker = historyMarkerState(p, base);
+      let historyTruncated = marker === "incomplete";
       let dtext = null;
       let deltaReadFailed = false;
       try {
@@ -516,7 +505,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         needsFullRewrite.add(graph);
       }
       // 本次加载若发现新的坏尾/坏 delta 隔离/读取失败，旧 cleanup 回执不能删除刚写下的不完整标记。
-      if (cleanupMarkerMatches && !deltaDamagedThisLoad) {
+      if (marker === "cleanup" && !deltaDamagedThisLoad) {
         // 上一轮基线已提交且 delta 已清空，只剩历史标记删除失败；重载后直接重试删除，
         // 删除仍失败则登记清理待办，让下一次 flush 的修复基线提交继续重试。
         try {
@@ -539,7 +528,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const freshGraph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
         // 坏图隔离时已写过 .history-incomplete，但进程可能在首次写新基线前退出：
         // 重载看到基线 ENOENT 仍必须保留历史截断保护，不能当完全干净的新会话。
-        if (markerPresent && pendingCleanupBase === null) {
+        const historyTruncated = historyMarkerState(p) === "incomplete";
+        if (historyTruncated) {
           incompleteGraphs.add(freshGraph);
           historyTruncatedGraphs.add(freshGraph);
           needsFullRewrite.add(freshGraph);
@@ -551,7 +541,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           repaired: false,
           repairedReason: null,
           truncatedFrames,
-          incomplete: truncatedFrames > 0 || (markerPresent && pendingCleanupBase === null),
+          incomplete: truncatedFrames > 0 || historyTruncated,
           deltaDropped,
           deltaUnreadable: false,
           fresh: true,
@@ -638,14 +628,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    */
   function recoverUnreadableDelta(key, graph, p) {
     try {
-      const activeIncompleteMarker = () => {
-        if (!hasHistoryIncompleteMarker(p)) return false;
-        try {
-          const parsed = JSON.parse(port.readFileSync(p.historyIncompleteFile, "utf8"));
-          if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash !== "") return false;
-        } catch { /* 非法标记仍视为有效的不完整保护 */ }
-        return true;
-      };
       let baseText;
       try {
         baseText = port.readFileSync(p.graphFile, "utf8");
@@ -669,10 +651,12 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       let frames = [];
       // 上一次恢复已经把坏 delta 隔离成功并写过标记时，重试读不到 delta 并不是“干净”。
       // 磁盘标记与常驻图保护共同决定 incomplete，避免 ENOENT 重试意外解除保护。
+      const base = base16(baseText);
+      const activeIncompleteMarker = () => historyMarkerState(p, base) === "incomplete";
       let incomplete = activeIncompleteMarker();
       let replayError = null;
       try {
-        const decoded = decodeDeltaFrames(deltaText, base16(baseText));
+        const decoded = decodeDeltaFrames(deltaText, base);
         frames = decoded.frames ?? [];
         // staleBase 只是基线重写后没来得及清的旧帧，不丢历史，不算 incomplete；
         // 但本次坏尾状态必须与磁盘上已有的不完整标记合并，不能覆盖解除保护。
@@ -990,20 +974,20 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // delta 恢复成功后，重新核对磁盘上 pendingCleanup 回执是否对应当前基线；只有恢复未发现
       // 新损坏且哈希匹配时才能清理。新损坏会生成新的不完整标记，绝不能被旧回执清掉。
       let cleanupCleared = false;
-      if (!incomplete) {
+      const marker = historyMarkerState(p, base);
+      if (incomplete || marker === "incomplete") {
+        incomplete = true;
+        pendingHistoryMarkerClear.delete(graph);
+      } else if (marker === "cleanup") {
         try {
-          const rawMarker = port.readFileSync(p.historyIncompleteFile, "utf8");
-          const parsed = JSON.parse(rawMarker);
-          if (parsed && parsed.pendingCleanup === true && typeof parsed.baseHash === "string" && parsed.baseHash === base16(baseText)) {
-            port.rmSync(p.historyIncompleteFile, { force: true });
-            pendingHistoryMarkerClear.delete(graph);
-            historyTruncatedGraphs.delete(graph);
-            incompleteGraphs.delete(graph);
-            cleanupCleared = true;
-          }
+          port.rmSync(p.historyIncompleteFile, { force: true });
+          pendingHistoryMarkerClear.delete(graph);
+          historyTruncatedGraphs.delete(graph);
+          incompleteGraphs.delete(graph);
+          cleanupCleared = true;
         } catch (error) {
           if (error?.code !== "ENOENT") {
-            // 回执存在但无法核对/删除：保留待办，下一次提交重试。
+            // 回执已核对但无法删除：保留待办，下一次提交重试。
             pendingHistoryMarkerClear.add(graph);
             needsFullRewrite.add(graph);
           }

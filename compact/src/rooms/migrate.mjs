@@ -381,6 +381,17 @@ export function rollback(backupDir) {
 
 /* ───────────────────────────── apply ───────────────────────────── */
 
+// 离线维护没有会话权限上下文。只从本会话索引头部沿用符合引擎约定的单行入口，
+// 不扫描正文（节点文本可能包含相同的 Markdown），也不从静态配置推断工具名。
+function maintenanceIndex(file, g) {
+  const existing = nodeFs.existsSync(file) ? nodeFs.readFileSync(file, "utf8") : null;
+  const title = `# 棋谱 ${g.sessionId}\n\n`;
+  const header = existing?.startsWith(title) ? existing.slice(title.length) : "";
+  const hint = /^> 节点 [^\r\n]*\n\n## 工具树（以当前会话权限为准）\n\n`([\w.:-]{1,128}\(\{action:"tree"\}\) → tree\(query=group\) → schema\(tools=\[name\]\)\.)`\n\n/.exec(header)?.[1] ?? "";
+  const text = renderIndexMd(g, hint);
+  return { text, stale: existing !== text };
+}
+
 /**
  * 真执行：新鲜度守卫 → 整目录备份 → 逐会话写 sidecar + 删 residue + 重建 index.md。
  * @throws 有「最近 120s 内被写过」的会话时拒绝执行（插件可能正在跑）
@@ -420,14 +431,12 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     const indexFile = nodePath.join(dir, "index.md");
     // 即使主图已没有可归档边，也必须核对派生索引：上次可能在替换 graph.json 后、写 index.md 前中断，
     // 重试若只看 residue 会直接跳过，留下与主图不一致的旧索引。
-    const expectedIndex = renderIndexMd(g);
-    const existingIndex = nodeFs.existsSync(indexFile) ? nodeFs.readFileSync(indexFile, "utf8") : null;
-    const indexStale = existingIndex !== expectedIndex;
     const plan = planSession(g, { now });
     if (plan.residue.length === 0) {
+      const index = maintenanceIndex(indexFile, g);
       cleanStaleDelta(loaded);
-      if (indexStale) {
-        writeFileAtomic(indexFile, expectedIndex);
+      if (index.stale) {
+        writeFileAtomic(indexFile, index.text);
         indexesRepaired.push(nodePath.basename(dir));
       }
       continue;
@@ -451,12 +460,13 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
       const batches = Array.isArray(old.batches) ? old.batches : [{ at: old.generatedAt ?? null, edges: old.edges.map((e) => e.id) }];
       sidecar.batches = [...batches, { at: sidecar.generatedAt, edges: plan.residue.map((e) => e.id) }];
     }
-    writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     const n = removeEdges(g, plan.residue.map((e) => e.id));
     const next = toJSON(g);
+    const index = maintenanceIndex(indexFile, g);
+    writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     writeFileAtomic(graphFile, next);
     if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
-    writeFileAtomic(indexFile, renderIndexMd(g));
+    writeFileAtomic(indexFile, index.text);
     archived += plan.residue.length;
     deleted += n;
     bytesBefore += before;
@@ -637,13 +647,12 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     // 幂等：没有新边、旧帧且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
     // 但若上次在写主图后、重建 index.md 前中断，重试仍必须修复派生索引。
     result.graphBytesAfter = result.graphBytesBefore;
-    const expectedIndex = renderIndexMd(g);
-    const existingIndex = nodeFs.existsSync(indexFile) ? nodeFs.readFileSync(indexFile, "utf8") : null;
-    if (apply && (loaded.retainedDelta !== undefined || existingIndex !== expectedIndex)) {
+    const index = maintenanceIndex(indexFile, g);
+    if (apply && (loaded.retainedDelta !== undefined || index.stale)) {
       result.backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
       cleanStaleDelta(loaded);
-      if (existingIndex !== expectedIndex) {
-        writeFileAtomic(indexFile, expectedIndex);
+      if (index.stale) {
+        writeFileAtomic(indexFile, index.text);
         result.indexRebuilt = true;
       }
     }
@@ -661,11 +670,12 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
 
   // 基线和原始增量都备份成功后再提交新基线。
+  const index = maintenanceIndex(indexFile, g);
   const backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
   result.backupDir = backupDir;
   writeFileAtomic(graphFile, next);
   if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
-  writeFileAtomic(indexFile, renderIndexMd(g));
+  writeFileAtomic(indexFile, index.text);
   result.indexRebuilt = true;
   writeFileAtomic(
     nodePath.join(backupDir, "MERGE.json"),
@@ -756,14 +766,15 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   const badGraphs = [];
   const comparisons = [];
   let applyInfoParsed = null;
-  const applyRecords = new Map();
+  const selected = only?.length ? new Set(only) : null;
+  const pendingRecords = new Map();
   if (backupDir && nodeFs.existsSync(backupDir)) {
     const applyFileEarly = nodePath.join(backupDir, "APPLY.json");
     if (nodeFs.existsSync(applyFileEarly)) {
       try {
         applyInfoParsed = JSON.parse(nodeFs.readFileSync(applyFileEarly, "utf8"));
         for (const rec of Array.isArray(applyInfoParsed?.perSession) ? applyInfoParsed.perSession : []) {
-          if (rec && typeof rec.session === "string") applyRecords.set(rec.session, rec);
+          if (typeof rec?.session === "string" && (!selected || selected.has(rec.session))) pendingRecords.set(rec.session, rec);
         }
       } catch (err) {
         problems.push(`APPLY.json 读不出（${err.message}）`);
@@ -772,6 +783,8 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   }
   for (const dir of sessions) {
     const sid = nodePath.basename(dir);
+    const applyRecord = pendingRecords.get(sid);
+    pendingRecords.delete(sid); // 访问过的坏图由 badGraphs 报告，缺失的目录和主图留在表中。
     let g;
     try {
       g = loadGraphWithDelta(dir).g;
@@ -786,7 +799,6 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     const sidecarFile = nodePath.join(dir, SIDECAR_NAME);
     const sidecarExists = nodeFs.existsSync(sidecarFile);
     // 根据 APPLY.json 的逐会话删除记录，缺少 sidecar 也必须报错并核对边 ID。
-    const applyRecord = applyRecords.get(sid);
     const hasArchiveIds = Array.isArray(applyRecord?.archivedIds);
     const expectedIds = new Set(hasArchiveIds ? applyRecord.archivedIds : []);
     const oldEdges = new Map();
@@ -841,6 +853,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       comparisons.push({ session: sid, edge: edge.id, identical });
     }
   }
+  for (const sid of pendingRecords.keys()) problems.push(`${sid}: APPLY.json 中的归档会话未找到，缺少目录或 graph.json`);
   if (applyInfoParsed) {
     if (applyInfoParsed.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfoParsed.fromBroken}，现在 ${fromBroken}`);
     if (typeof applyInfoParsed.candidates === "number" && applyInfoParsed.candidates !== candidates) {
