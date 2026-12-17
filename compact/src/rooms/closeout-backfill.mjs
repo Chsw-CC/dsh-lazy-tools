@@ -279,15 +279,16 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
 /**
  * ★ C518：把「图上写的结局」翻译成补账记录里的字段。
  *
- * 为什么需要：`closeout()` 返回的是**调用结果**，而账本在图上。两者不一致时，
- * 界面上"成功了"会掩盖真实失败（真机 c460d468 就是这样）。这里以图为准。
+ * 图上失败可以否决调用成功（C518）。反过来，只更新收尾时间也会沿用历史成功计数，
+ * 因而必须同时有本轮 closeoutNow 的折叠回执才能报成功。
  *
  * @param {(sessionId: string) => object|null} readGraph
  * @param {string} sessionId
  * @param {number} budgetMs 最多等多久让异步落盘落定
+ * @param {{beforeAt?: number|null, receipt?: object}} options 收尾前时间戳及本次调用回执
  * @returns {Promise<{folded:boolean, foldNote?:string, foldError?:string, partial?:boolean, fromGraph:true}|null>}
  */
-async function outcomeFromGraph(readGraph, sessionId, budgetMs, { beforeAt = null } = {}) {
+async function outcomeFromGraph(readGraph, sessionId, budgetMs, { beforeAt = null, receipt } = {}) {
   const deadline = Date.now() + Math.max(0, Number(budgetMs) || 0);
   const requireFresh = beforeAt !== null && beforeAt !== undefined && Number.isFinite(Number(beforeAt));
   let closeout = null;
@@ -310,7 +311,7 @@ async function outcomeFromGraph(readGraph, sessionId, budgetMs, { beforeAt = nul
   }
   if (closeout === null || closeout === undefined) return null;
   if (requireFresh && !(Number.isFinite(Number(closeout.at)) && Number(closeout.at) !== Number(beforeAt))) return null;
-  const folded = Number(closeout.folded) > 0 || Number(closeout.chunkedFolded) > 0;
+  const folded = Number(receipt?.folded) > 0 && (Number(closeout.folded) > 0 || Number(closeout.chunkedFolded) > 0);
   return {
     fromGraph: true,
     folded,
@@ -329,7 +330,7 @@ export async function runBackfill({
    * ★ C518：**读回图上的真实结局**。`closeout()` 的返回值是"调用成功"，
    * 不等于"真的折了" —— 真机（2026-11-04 c460d468）面板报 `folded:1`，图上写的是
    * `folded:0 / foldError:"start seq 496 not found in surface"`。
-   * 给了这个函数就以图为准；不给就退回旧行为（调用方自己负责诚实）。
+   * 给了这个函数就用图复核本次折叠回执；不给就退回旧行为。
    * @type {((sessionId: string) => object|null) | undefined}
    */
   readGraph,
@@ -380,9 +381,11 @@ export async function runBackfill({
       if (!agent?.session) throw new Error("resume 没有拿到 live agent");
       const outcome = await beforeDeadline(() => closeout(agent), itemDeadline, `${sessionId}（收尾）`);
       record = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
-      // ★ C518：以**图上的结局**为准（最多等 1.5s，让 C514 的异步落盘落定）
+      // ★ C518：用图上的结局复核回执（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
-        const truth = await outcomeFromGraph(readGraph, sessionId, Math.min(1500, itemDeadline - Date.now()), { beforeAt: beforeCloseoutAt });
+        const truth = await outcomeFromGraph(readGraph, sessionId, Math.min(1500, itemDeadline - Date.now()), {
+          beforeAt: beforeCloseoutAt, receipt: outcome,
+        });
         if (truth !== null) Object.assign(record, truth);
       }
     } catch (error) {
@@ -428,13 +431,14 @@ export async function runBackfill({
  *       宿主的 workspace registry（`ctx.get("workspaceRegistry")`）
  * @param {Function} options.resolveAgent
  * @param {Function} options.closeout
+ * @param {Function} [options.readGraph]
  * @param {boolean} [options.dryRun]
  * @param {number} [options.perItemMs]
  * @param {(progress: object) => void} [options.onProgress]
  * @returns {Promise<object>} 与 {@link runBackfill} 同形，另加 `restored`（按时确认归档的条数）。
  *   逐项 `archiveStatus` 为 unarchive-pending、restored、restore-pending 或 restore-failed，独立于折叠结果。
  */
-export async function backfillArchivedSessions({ items = [], registry, resolveAgent, closeout, dryRun = false, perItemMs = DEFAULT_PER_ITEM_MS, onProgress = () => {} } = {}) {
+export async function backfillArchivedSessions({ items = [], registry, resolveAgent, closeout, readGraph, dryRun = false, perItemMs = DEFAULT_PER_ITEM_MS, onProgress = () => {} } = {}) {
   const canCycle = Boolean(registry && typeof registry.unarchiveSession === "function" && typeof registry.archiveSession === "function");
   if (canCycle && !archiveCycles.has(registry)) archiveCycles.set(registry, new Set());
   const inFlight = archiveCycles.get(registry);
@@ -468,7 +472,7 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
       }
     };
   };
-  const report = await runBackfill({ items, prepareSession, resolveAgent, closeout, dryRun, perItemMs: itemLimit, onProgress });
+  const report = await runBackfill({ items, prepareSession, resolveAgent, closeout, readGraph, dryRun, perItemMs: itemLimit, onProgress });
   const restored = report.results.filter(row => row.archiveStatus === "restored").length;
   return { ...report, restored, canCycle };
 }

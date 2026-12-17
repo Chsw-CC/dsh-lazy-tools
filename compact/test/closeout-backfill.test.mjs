@@ -496,6 +496,41 @@ tests["C518 补账以图上的结局为准：调用成功 ≠ 真的折了"] = a
   t.eq(report.folded, 0, "汇总也不能虚报成功");
 };
 
+tests["收尾只更新时戳时，历史计数不能推翻本轮回执或替代缺失的回执"] = async (t) => {
+  for (const receipt of [{ folded: false }, { folded: 0 }, {}]) {
+    const graph = { closeout: { at: 1, folded: 2, chunkedFolded: 3, foldAttempted: true } };
+    const report = await runBackfill({
+      items: [{ sessionId: "a" }],
+      resolveAgent: id => ({ session: { id } }),
+      closeout() {
+        graph.closeout.at = 2;
+        return { ok: true, ...receipt, recordedAt: 2 };
+      },
+      readGraph: () => graph,
+    });
+    t.eq(report.folded, 0);
+    t.eq(report.results[0].folded, false);
+    t.eq(graph.closeout, { at: 2, folded: 2, chunkedFolded: 3, foldAttempted: true });
+  }
+};
+
+tests["归档补账透传图回读，图上失败仍能否决调用成功"] = async (t) => {
+  let closeout;
+  const report = await backfillArchivedSessions({
+    items: [{ sessionId: "a" }],
+    registry: { archivedSessionIds: ["a"], unarchiveSession() {}, archiveSession() {} },
+    resolveAgent: id => ({ session: { id } }),
+    closeout() {
+      closeout = { at: 5, folded: 0, foldError: "失败" };
+      return { ok: true, folded: true, recordedAt: 5 };
+    },
+    readGraph: () => ({ closeout }),
+  });
+  t.eq(report.folded, 0);
+  t.eq(report.results[0].foldError, "失败");
+  t.eq(report.restored, 1);
+};
+
 tests["C518 图上真折成了 ⇒ folded=true，并带 foldNote/partial"] = async (t) => {
   const report = await runBackfill({
     items: [{ sessionId: "s2", tail: 100 }],
