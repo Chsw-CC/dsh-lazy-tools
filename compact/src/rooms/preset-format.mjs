@@ -470,18 +470,14 @@ export function parseEngineBlock(text) {
   // 往上吞掉同缩进的注释行（它们属于这一块）
   let first = start;
   while (first > 0 && /^\s*#/.test(lines[first - 1]) && /^(\s*)/.exec(lines[first - 1])[1].length === indent.length) first -= 1;
-  // 往下找块尾：同缩进的下一个条目，或更浅的层级
+  // 同列可能是下一个独占一行的短横，或无额外缩进序列之后的父级字段。
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.trim().length === 0) continue;
     if (/^\s*#/.test(line)) continue;
     const lead = /^(\s*)/.exec(line)[1].length;
-    if (lead <= indent.length && /^-\s/.test(line.trim())) {
-      end = i;
-      break;
-    }
-    if (lead < indent.length) {
+    if (lead <= indent.length) {
       end = i;
       break;
     }
@@ -498,12 +494,14 @@ export function parseEngineBlock(text) {
   let configIndent = -1;
   let fieldIndent = -1;
   let configError = null;
-  for (let i = start + 1; i < end; i += 1) {
+  for (let i = start; i < end; i += 1) {
     const propCandidate = kinds[i]?.propertyLine === true && !isBlockScalarHeader(lines[i].slice((/^[ \t]*/.exec(lines[i]) ?? [""])[0].length));
     if (skip[i] && !propCandidate) continue;
     const line = lines[i];
     if (line.trim().length === 0) continue;
-    const lead = /^(\s*)/.exec(line)[1].length;
+    // config 也可能是序列项的首键，不能在这种成员末尾再次追加 config。
+    if (i === start && /^-[ \t]*(?:#.*)?$/.test(line.trimStart())) continue;
+    const lead = i === start ? directFieldIndent : /^(\s*)/.exec(line)[1].length;
     const content = line.slice(lead);
     if (content.startsWith("#")) continue;
     if (configIndent < 0) {
@@ -602,6 +600,13 @@ export function parseEngineBlock(text) {
       configFieldOffsets,
       directFieldIndent,
       memberMissingConfig: configError === null && configHeaderLine < 0,
+      // 独立片段可能以 name 开头，还可能含有形似引擎的嵌套示例。放回原文后校验同一成员。
+      reparse(raw) {
+        const doc = [...lines.slice(0, first), raw, ...lines.slice(end)].join("\n");
+        const updated = parseEngineBlock(doc);
+        return updated?.rawStartLine === first && updated.raw === raw && updated.rawMeta.directFieldIndent === directFieldIndent
+          ? updated : null;
+      },
     },
     enumerable: false,
   });
@@ -613,7 +618,7 @@ export function parseEngineBlock(text) {
  * 注释与缩进）逐字保留。无法确认值边界时返回 { ok:false, error }，调用方应拒绝暂存。
  */
 export function patchEngineBlockConfigRaw(parsed, patch) {
-  if (!parsed || typeof parsed.raw !== "string" || !parsed.rawMeta) {
+  if (!parsed || typeof parsed.raw !== "string" || typeof parsed.rawMeta?.reparse !== "function") {
     return { ok: false, error: "缺少引擎块原文元数据，无法只替换编辑字段" };
   }
   const meta = parsed.rawMeta;
@@ -633,7 +638,7 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
     }
     entryLines.push(`${keyIndent}config:`, ...addedFields);
     const addedRaw = entryLines.join("\n");
-    const reparsedAdded = parseEngineBlock(addedRaw);
+    const reparsedAdded = meta.reparse(addedRaw);
     if (reparsedAdded === null || reparsedAdded.configError) {
       return { ok: false, error: `新增引擎 config 块后无法重新解析：${reparsedAdded?.configError ?? "块丢失"}` };
     }
@@ -716,7 +721,7 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
   }
   // 上面的 replacements 仅记录插入；字段替换已直接写入 lines。最后按解析结果核对每个被编辑字段。
   const newRaw = lines.join("\n");
-  const reparsed = parseEngineBlock(newRaw);
+  const reparsed = meta.reparse(newRaw);
   if (reparsed === null || reparsed.configError) {
     return { ok: false, error: `更新后的引擎块无法重新解析：${reparsed?.configError ?? "块丢失"}` };
   }

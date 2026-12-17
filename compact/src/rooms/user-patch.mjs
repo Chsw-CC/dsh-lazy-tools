@@ -64,12 +64,9 @@ function selfOwnerOf(homeText) {
   return ownerLineOf(homeText, SELF_OWNER_PREFIX);
 }
 
-/** 解析顶层 `- id: preset-*` 的 YAML 标量值（允许引号与行尾注释）；解析不可靠时返回 null。 */
-function parsePresetRowId(line) {
-  const m = /^-\s+(?:id|'id'|"id")\s*:(.*)$/.exec(String(line ?? ""));
-  if (m === null) return null;
-  const raw = m[1].replace(/^[ \t]+/, "");
-  if (raw === "" || raw.startsWith("#")) return null;
+/** 解码单行 ID，无法确认的别名、集合及多行标量交给调用方拒绝。 */
+function decodeRowIdScalar(raw) {
+  if (raw === "" || /^[#*|>\[{]/.test(raw)) return null;
   let value;
   const quote = raw[0];
   if (quote === '"' || quote === "'") {
@@ -103,9 +100,25 @@ function parsePresetRowId(line) {
     const hash = raw.search(/[ \t]#/);
     value = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
   }
-  return /^preset-[A-Za-z0-9._-]+$/.test(value) ? value : null;
+  return value;
 }
 
+/** YAML 标量前的锚点和标签各允许一个，顺序任意，必须与后续 token 分隔。 */
+function parsePresetRowId(rest) {
+  let raw = rest.replace(/^[ \t]+/, "");
+  const properties = new Set();
+  while (raw.startsWith("&") || raw.startsWith("!")) {
+    const token = /^(?:&[^\s,\[\]{}]+|!<[^<>\s]+>|![^<>\s,\[\]{}]*)[ \t]+/.exec(raw);
+    if (!token || properties.has(raw[0])) return { id: null, presetLike: true };
+    properties.add(raw[0]);
+    raw = raw.slice(token[0].length);
+  }
+  const value = decodeRowIdScalar(raw);
+  if (value !== null && /^preset-[A-Za-z0-9._-]+$/.test(value)) return { id: value, presetLike: false };
+  // 普通插件 ID 不影响规划。带属性但正文不明时，不能断言它与待登记预设无关。
+  const presetLike = value === null ? properties.size > 0 || /^["']?preset-/.test(raw) : value.startsWith("preset-");
+  return { id: null, presetLike };
+}
 
 /** 扫描条目的直接映射字段 id（允许 id 不在首行）；返回 {foundKey, id}。 */
 function inspectPresetBlockId(blockLines) {
@@ -126,10 +139,7 @@ function inspectPresetBlockId(blockLines) {
     }
     const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(content);
     if (m === null) continue;
-    const id = parsePresetRowId(`- id:${m[1]}`);
-    // 只有看起来确实在声明 preset-* 却无法可靠解码时才视为不确定；普通 patch 条目（id: gokifu-compact/keep-me）忽略。
-    const presetLike = id === null && /^[ \t]*["']?preset-/.test(m[1]);
-    return { foundKey: true, id, presetLike };
+    return { foundKey: true, index: i, keyIndent, ...parsePresetRowId(m[1]) };
   }
   return { foundKey: false, id: null, presetLike: false };
 }
@@ -218,7 +228,11 @@ export function swapCompactionMember(lines) {
 /** 同 swapCompactionMember，同时报告无法安全替换的原生压缩成员（结构化 preset 任一失败即拒绝整条）。 */
 export function swapCompactionMemberWithReport(lines) {
   const next = [...lines];
+  // 成员扫描器只认简单的根 ID。仅在扫描副本里展开已解码的 ID，避免退回片段模式误换示例。
+  const root = inspectPresetBlockId(lines);
+  if (root.id !== null) next[root.index] = `${lines[root.index].slice(0, root.keyIndent)}id: ${root.id}`;
   const found = findCompactionPluginMembers(next);
+  if (root.id !== null) next[root.index] = lines[root.index];
   const unreplaced = [];
   const nativeIdRe = /^\s*(?:-\s+)?(?:id|'id'|"id")\s*:\s*(?:'compaction-basic'|"compaction-basic"|compaction-basic)\s*(?:#.*)?$/;
   const idFieldRe = /^([ \t]*(?:-[ \t]+)?)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'compaction-basic'|"compaction-basic"|compaction-basic)[ \t]*([ \t]*(?:#.*)?)$/;
@@ -349,7 +363,8 @@ function rowsInSection(text, marker, stopMarker = null) {
   if (body.endsWith("\n")) body = body.slice(0, -1);
   const rows = [];
   for (const block of splitTopLevelBlocks(body).blocks) {
-    const id = parsePresetBlockId(block.lines);
+    const { id, presetLike } = inspectPresetBlockId(block.lines);
+    if (presetLike) Object.defineProperty(rows, "unresolvedPreset", { value: true, enumerable: false });
     if (id === null) continue;
     // 自愈行原样复制自用户层，保留末尾空行与注释，避免其它 profile 退出时改写归属方的登记。
     if (marker === MANAGED_MARKER) {
@@ -401,9 +416,13 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
       if (error?.code === "ENOENT") continue;
       throw error;
     }
+    let defines = false;
     for (const block of splitTopLevelBlocks(text).blocks) {
-      if (parsePresetBlockId(block.lines) === id) { names.push(entry.name); break; }
+      const inspected = inspectPresetBlockId(block.lines);
+      if (inspected.presetLike) throw new Error(`profile ${entry.name} 的 patch 含无法可靠解析的预设 ID`);
+      if (inspected.id === id) defines = true;
     }
+    if (defines) names.push(entry.name);
   }
   return names.sort();
 }
@@ -443,14 +462,16 @@ export function profileExistsUnderHome(home, name) {
  */
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
-  if (rows.unresolvedPreset === true) {
-    // 用户层存在无法可靠解析 ID 的条目：无法证明不会与已有托管行/新覆盖同 ID 冲突，
+  const existingForeignRows = extractForeignRows(homePatchText);
+  const existingSelfRows = extractSelfRows(homePatchText);
+  if (rows.unresolvedPreset || existingForeignRows.unresolvedPreset || existingSelfRows.unresolvedPreset) {
+    // 存在无法可靠解析 ID 的条目：无法证明不会与已有托管行/新覆盖同 ID 冲突，
     // 不生成新计划、保留原机器级 patch（含已有托管段）。
     return {
       needed: false,
       next: homePatchText ?? "",
       ids: [],
-      layoutError: "用户层 patch 含无法可靠解析 ID 的条目，拒绝重写机器级覆盖并保留原有托管行",
+      layoutError: `${rows.unresolvedPreset ? "用户层" : "机器级托管段"} patch 含无法可靠解析 ID 的条目，拒绝重写机器级覆盖并保留原有托管行`,
       selfHealFailures: Array.isArray(rows.failures) ? rows.failures : [],
     };
   }
@@ -463,7 +484,6 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     if (id !== null) userIds.add(id);
   }
   const requestedForeignBase = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
-  const existingForeignRows = extractForeignRows(homePatchText);
   const existingOwner = foreignOwnerOf(homePatchText);
   // 归属 profile 被移除/改名后，记录里的名字只是孤儿标记：其它 profile 正常退出时可回收旧覆盖段；
   // 未提供 profileExists 检查（纯函数/旧调用）时默认保守保留。
@@ -478,7 +498,6 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   // 归属 profile 被移除/改名后，允许其它 profile 回收旧段。无归属标记的旧托管段按旧行为归当前调用者。
   const selfHealFailures = Array.isArray(rows.failures) ? rows.failures : [];
   const failedSelfIds = new Set(selfHealFailures.map((failure) => failure.id));
-  const existingSelfRows = extractSelfRows(homePatchText);
   const existingSelfOwner = selfOwnerOf(homePatchText);
   const selfOwnerStillExists =
     existingSelfOwner === null ||
