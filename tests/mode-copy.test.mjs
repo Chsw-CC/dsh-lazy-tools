@@ -145,7 +145,6 @@ function makeHost(overrides = {}) {
     },
     async unarchiveSession(id) {
       calls.push(['unarchiveSession', id])
-      if (overrides.undoError) throw overrides.undoError
       registry.archivedSessionIds = []
     },
   }
@@ -363,28 +362,24 @@ test('an unchanged history cannot confirm an archive that another operation reve
   }
 })
 
-test('embedded closeout waits for the final archive decision, including failed undo', async () => {
-  for (const scenario of ['success', 'changed', 'undo', 'undo-after-write', 'write']) {
+test('embedded closeout only follows a verified archive', async () => {
+  for (const scenario of ['success', 'changed', 'write']) {
     let decision
     const host = makeHost({ duringArchive(data) {
       decision = pendingArchive('session-old')
       if (scenario === 'write') throw new Error('write failed')
       if (scenario !== 'success') data.seq++
     } })
-    if (scenario.startsWith('undo')) host.registry.unarchiveSession = async () => {
-      host.registry.archivedSessionIds = scenario === 'undo' ? ['session-old'] : []
-      throw new Error('undo failed')
-    }
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
-    assert.equal(await decision, scenario === 'success' || scenario === 'undo', scenario)
+    assert.equal(await decision, scenario === 'success', scenario)
     assert.equal(result.archived, scenario === 'success')
     assert.equal(pendingArchive('session-old'), undefined)
   }
 })
 
-test('direct archive refuses a changed source, prior archive or missing rollback', async () => {
+test('direct archive refuses a changed source, prior archive or missing archive service', async () => {
   for (const setup of [host => { host.registry.pinSession = async () => { host.sourceData.seq++ } },
-    host => { host.registry.archivedSessionIds = ['session-old'] }, host => { delete host.registry.unarchiveSession }]) {
+    host => { host.registry.archivedSessionIds = ['session-old'] }, host => { delete host.registry.archiveSession }]) {
     const host = makeHost()
     setup(host)
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
@@ -393,21 +388,23 @@ test('direct archive refuses a changed source, prior archive or missing rollback
   }
 })
 
-test('restore the original on an archive race or unreadable tail and surface a rollback failure', async () => {
-  for (const scenario of ['changed', 'unreadable', 'undo']) {
+test('do not overwrite a newer archive or pin on a race or unreadable tail', async () => {
+  for (const scenario of ['changed', 'unreadable']) {
     const host = makeHost({
       duringArchive(data) {
+        host.registry.archivedSessionIds = []
+        host.registry.archivedSessionIds = ['session-old']
         if (scenario === 'unreadable') host.services.sessionQuery.observeSession = async () => { throw new Error('offline') }
         else data.seq++
       },
-      undoError: scenario === 'undo' ? new Error('refused') : undefined,
     })
     host.registry.pinnedSessionIds = ['session-old']
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
     assert.ok(result.ok && !result.archived)
-    assert.match(result.archiveReason, scenario === 'undo' ? /撤销归档失败.*refused/ : /已撤销归档/)
-    assert.equal(host.calls.filter(([name]) => name === 'unarchiveSession').length, 1)
-    assert.equal(host.calls.some(([name, id]) => name === 'pinSession' && id === 'session-old'), scenario !== 'undo')
+    assert.match(result.archiveReason, /检查归档列表/)
+    assert.deepEqual(host.registry.archivedSessionIds, ['session-old'])
+    assert.ok(!host.calls.some(([name]) => name === 'unarchiveSession'))
+    assert.ok(!host.calls.some(([name, id]) => name === 'pinSession' && id === 'session-old'))
   }
 })
 
@@ -536,7 +533,7 @@ test('menu keeps the original by default and cannot authorize archive via client
   }
 })
 
-test('menu ignores prepared read repairs and rolls back concurrent writes', async () => {
+test('menu ignores prepared read repairs and never reverses concurrent writes', async () => {
   for (const prepared of [true, false]) {
     const { host, routes } = routeHost(prepared ? { prepared, sourceSeq: 5, persisted: 3 } : { duringArchive(data) { data.seq++ } })
     if (prepared) delete host.sourceData.persistedEventCount
@@ -545,17 +542,17 @@ test('menu ignores prepared read repairs and rolls back concurrent writes', asyn
     const { body: { value } } = await post({ sessionId, mode: 'writer' })
     assert.equal(value.copiedEventCount, 3)
     assert.equal((await post({ sessionId, openedId: value.sessionId })).body.value.archived, prepared)
-    assert.equal(host.calls.some(([name]) => name === 'unarchiveSession'), !prepared)
+    assert.ok(!host.calls.some(([name]) => name === 'unarchiveSession'))
   }
 })
 
-test('a direct copy waits for menu rollback and pin restoration only on the same source', async () => {
+test('a direct copy waits for menu verification only on the same source', async () => {
   const { host, routes } = routeHost()
   const post = input => request(routes, '/lazy-tools/api/mode-copy', 'POST', input)
   const sessionId = 'session-old'
   const { body: { value } } = await post({ sessionId, mode: 'writer' })
-  const undoStarted = Promise.withResolvers()
-  const allowUndo = Promise.withResolvers()
+  const checking = Promise.withResolvers()
+  const resume = Promise.withResolvers()
   const order = []
   host.registry.pinnedSessionIds = [sessionId]
   const observe = host.services.sessionQuery.observeSession
@@ -563,6 +560,9 @@ test('a direct copy waits for menu rollback and pin restoration only on the same
   host.services.sessionQuery.observeSession = async (...args) => {
     if (failPostCheck) {
       failPostCheck = false
+      checking.resolve()
+      await resume.promise
+      order.push('verified')
       throw new Error('post-check interrupted')
     }
     return observe(...args)
@@ -572,15 +572,8 @@ test('a direct copy waits for menu rollback and pin restoration only on the same
     failPostCheck = order.length === 0
     order.push('archive')
   }
-  host.registry.unarchiveSession = async () => {
-    undoStarted.resolve()
-    await allowUndo.promise
-    host.registry.archivedSessionIds = []
-    order.push('undo')
-  }
-  host.registry.pinSession = async id => { if (id === sessionId) order.push('repin') }
   const first = post({ sessionId, openedId: value.sessionId })
-  await undoStarted.promise
+  await checking.promise
   const second = copySessionToMode(host.ctx, { sessionId, mode: 'ptc', archiveOld: true })
   try {
     const other = makeHost({ sourceId: 'session-other' })
@@ -588,11 +581,11 @@ test('a direct copy waits for menu rollback and pin restoration only on the same
     assert.equal(result.archived, true)
     assert.deepEqual(order, ['archive'])
   } finally {
-    allowUndo.resolve()
+    resume.resolve()
   }
   assert.equal((await first).body.value.archived, false)
-  assert.equal((await second).archived, true)
-  assert.deepEqual(order, ['archive', 'undo', 'repin', 'archive'])
+  assert.match((await second).archiveReason, /此前已归档/)
+  assert.deepEqual(order, ['archive', 'verified'])
 })
 
 test('menu only archives after one authenticated acknowledgement of the correct copy', async () => {
