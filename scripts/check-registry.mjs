@@ -291,6 +291,22 @@ async function verify(mode) {
       assert.doesNotMatch(renderPrompt(noBox.prompt), /For other capabilities use toolbox/)
       await restoreBox()
 
+      if (!ptc) {
+        // rc.3 Chat exposes only web tools. A host allow-list without toolbox
+        // must suppress our guidance and release the previous presentation mask.
+        const removeSearch = ctx.tools.register(fixture('web_search'))
+        const removeFetch = ctx.tools.register(fixture('web_fetch'))
+        const leaveChat = agent.ctx.tools.restrict({ allow: ['web_search', 'web_fetch'] })
+        const chat = await step()
+        assert.deepEqual(chat.names.sort(), ['web_fetch', 'web_search'])
+        assert.doesNotMatch(renderPrompt(chat.prompt), /For other capabilities use toolbox/)
+        assert.doesNotMatch(renderContextSnapshot(chat.prompt), /weather|toolbox/)
+        await leaveChat()
+        await removeSearch()
+        await removeFetch()
+        assert.ok((await step()).names.includes('toolbox'))
+      }
+
       const stopRouting = ctx.tools.setHosts(switchHost())
       const hosted = await step()
       assert.match(renderPrompt(hosted.prompt), /For other capabilities use toolbox/)

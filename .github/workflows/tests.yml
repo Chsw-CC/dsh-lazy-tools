@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1']
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3']
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -42,13 +42,19 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Pin the legacy host in the test checkout
-        if: matrix.dsh == '0.2.2-rc.5'
+      - name: Pin the host in the test checkout
+        if: matrix.dsh != '0.3.0-rc.3'
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
-          npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native devDependencies.@deepseek-ai/dsh-tool-registry-ptc
-          npm pkg set devDependencies.@deepseek-ai/cordis=4.1.0 \
+          if [[ "$DSH_VERSION" == 0.2.* ]]; then
+            npm pkg delete devDependencies.@deepseek-ai/dsh-tool-registry-native devDependencies.@deepseek-ai/dsh-tool-registry-ptc
+            npm pkg set devDependencies.@deepseek-ai/cordis=4.1.0
+          else
+            npm pkg set "devDependencies.@deepseek-ai/dsh-tool-registry-native=$DSH_VERSION" \
+              "devDependencies.@deepseek-ai/dsh-tool-registry-ptc=$DSH_VERSION"
+          fi
+          npm pkg set \
             "devDependencies.@deepseek-ai/dsh-action-cards=$DSH_VERSION" \
             "devDependencies.@deepseek-ai/dsh-scope=$DSH_VERSION" \
             "devDependencies.@deepseek-ai/dsh-system-prompt=$DSH_VERSION" \
@@ -74,7 +80,7 @@ jobs:
         run: bun run test:discovery
 
       - name: DSH Native and PTC registry integration
-        if: matrix.dsh == '0.3.0-rc.1'
+        if: startsWith(matrix.dsh, '0.3.')
         run: bun run test:registry
 
       - name: DSH output compression and recall

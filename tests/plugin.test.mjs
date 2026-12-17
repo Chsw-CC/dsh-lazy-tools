@@ -816,14 +816,14 @@ test('a plugin selected in Settings keeps its tools eager by name roots', () => 
   loaderEntries = []
 })
 
-test('the default OPS shell and file reader stay direct unless the core list is replaced', () => {
+test('PowerShell, the OPS shell and file reader stay direct unless the core list is replaced', () => {
   for (const options of [{}, { eager: false }]) {
     mount(options)
-    definitions.push({ name: 'ops_bash' }, { name: 'ops_inspect_local_file' }, { name: 'ops_batch' })
+    definitions.push({ name: 'pwsh' }, { name: 'ops_bash' }, { name: 'ops_inspect_local_file' }, { name: 'ops_batch' })
     handlers.get('tools/change')()
     step(makeAgent())
     const { allow } = restricted.at(-1)
-    for (const name of ['ops_bash', 'ops_inspect_local_file']) assert.equal(allow.includes(name), options.eager !== false, name)
+    for (const name of ['pwsh', 'ops_bash', 'ops_inspect_local_file']) assert.equal(allow.includes(name), options.eager !== false, name)
     assert.ok(!allow.includes('ops_batch'))
   }
 })
@@ -943,6 +943,58 @@ test('the view is installed once, so the prompt prefix cannot churn', () => {
   step(agent)
   step(agent)
   assert.equal(restricted.length, 1, 'a second step must not re-restrict')
+})
+
+test('a failing scope disposer cannot prevent other agents from unloading', () => {
+  const ctx = makeContext()
+  const cleanups = new Map()
+  ctx.effect = (factory, name) => cleanups.set(name, factory())
+  definitions = liveDefinitions()
+  apply(ctx, {})
+  const disposed = []
+  for (const id of ['first', 'second']) {
+    const agent = makeAgent(id)
+    agent.ctx.tools.restrict = () => () => {
+      disposed.push(id)
+      if (id === 'first') throw new Error('already detached')
+    }
+    step(agent)
+  }
+  cleanups.get('lazy-tools: agent masks')()
+  assert.deepEqual(disposed, ['first', 'second'])
+})
+
+test('a registry event allows recovery after bounded restriction failures', () => {
+  const agent = makeAgent()
+  mount()
+  let attempts = 0
+  agent.ctx.tools.restrict = filter => {
+    if (++attempts <= 3) throw new Error('scope rebuilding')
+    restricted.push(filter)
+    return () => {}
+  }
+  for (let i = 0; i < 6; i++) step(agent)
+  assert.equal(attempts, 3)
+  handlers.get('tools/change')()
+  step(agent)
+  assert.deepEqual(restricted, [{ allow: ['toolbox', 'read', 'bash'] }])
+})
+
+test('transient registry read failures do not cache an empty view', () => {
+  const ctx = makeContext()
+  let reads = 0
+  ctx.tools.definitions = () => {
+    if (!reads++) throw new Error('temporarily unavailable')
+    return definitions
+  }
+  definitions = liveDefinitions()
+  restricted.length = 0
+  apply(ctx, {})
+  const agent = makeAgent()
+  step(agent)
+  assert.equal(restricted.length, 0)
+  step(agent)
+  assert.equal(restricted.length, 1)
 })
 
 test('eager: [] defers everything to the toolbox', () => {
@@ -1426,6 +1478,24 @@ test('project overrides follow committed roots, freeze choices and keep global p
     else process.env.DSH_HOME = previous
     mount()
   }
+})
+
+test('full listings are scoped to one view and never reused for queries or older steps', async () => {
+  const { createToolCatalog } = await import('../lib/tool-catalog.js')
+  const catalog = createToolCatalog({}, { toolName: 'toolbox', summaryChars: 80, catalogTokenBudget: 500 })
+  const foo = { name: 'foo', description: 'First', parameters: {} }
+  const bar = { name: 'bar', description: 'Second', parameters: {} }
+  const prior = new Map([['foo', foo]])
+  const current = new Map([...prior, ['bar', bar]])
+  const full = catalog.listing(current, current, undefined, () => [foo, bar])
+  assert.equal(catalog.listing(current, current, '', () => assert.fail('cache miss')), full)
+  const filtered = catalog.listing(current, current, 'bar', () => [foo, bar])
+  assert.doesNotMatch(filtered.tools.text, /foo/)
+  const oldStep = catalog.listing(current, prior, undefined, () => [foo])
+  assert.doesNotMatch(oldStep.tools.text, /bar/)
+  assert.equal(oldStep.withheld, catalog.listing(prior, prior, '', () => [foo]).withheld)
+  assert.ok(oldStep.withheld < full.withheld)
+  assert.equal(catalog.listing(current, current, '', () => assert.fail('evicted')), full)
 })
 
 test('schema cost is shared across agents but revoked at tools/change', async () => {

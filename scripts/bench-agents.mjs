@@ -34,7 +34,7 @@ async function measure(count, tools, rounds, install) {
   const step = () => Promise.all(agents.map(agent => handlers.get('agent/pre-step')(
     { agent, turn: 1 }, async () => ({ kind: 'enter' }))))
   const list = () => Promise.all(agents.map(agent => toolbox.execute({ action: 'list' }, { agent })))
-  const times = { refresh: [], list: [], warm: [] }
+  const times = { refresh: [], list: [], repeat: [], warm: [] }
   async function sample(key, fn) {
     const start = performance.now()
     const result = await fn()
@@ -48,7 +48,9 @@ async function measure(count, tools, rounds, install) {
     handlers.get('tools/change')()
     await sample('refresh', step)
     const results = await sample('list', list)
+    const repeated = await sample('repeat', list)
     results.forEach((r, j) => {
+      assert.equal(repeated[j].text, r.text)
       assert.ok(r.ok && r.text.includes('fixture_'))
       assert.doesNotMatch(r.text, new RegExp('\\b' + agents[j].hidden + '\\b'))
     })

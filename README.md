@@ -28,7 +28,7 @@
 > 一次绕路是好几轮请求，而它躲开的那行 schema 只有几十个 token。
 > 本插件的第一目标不是"少放 schema 进提示"，是**不改变会话行为**。
 
-支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 使用 `0.2.2-rc.5` 和 `0.3.0-rc.1` 验证。
+支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 覆盖 `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.3`。在 rc.3 的内置聊天预设中，宿主只开放网页搜索与抓取。该预设没有工具箱时，插件不会补入其他工具、目录提示或调用建议。
 
 - **原生模式**下，模型直接调用常驻工具和 `toolbox`。
 - **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
@@ -341,6 +341,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
       - glob
       - grep
       - bash
+      - pwsh                      # Windows 的 PowerShell 入口
       - ops_bash
       - ops_inspect_local_file
       - todo_write
@@ -423,7 +424,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 - `bun run check:official` 在 Windows 上默认检查当前用户安装的 DSH。也可设置 `DSH_ASAR` 或执行 `bun scripts/official-tool-names.mjs /path/to/app.asar [baseline.json]`。脚本只读取归档索引和宿主模块，不执行归档中的代码。基线可用上次输出的 JSON 或名称数组，增删时输出差异并返回退出码 1。
 - `names` 为静态识别到的名称，`review` 列出仅凭名称未识别为受保护的工具，供升级时复核。`dynamic` 提示可能存在动态注册的模块，`skipped` 列出跳过的候选文件。运行时的描述、路由、条件启用和会话权限仍须独立验证。常规 `check` 使用模拟归档，CI 无需安装桌面端。
-- `bun run bench:agents` 用 200 个模拟工具、1/10/16 个 Agent 各跑 30 轮。`refresh` 为注册表发生变化后重建各自视图的总时间，`list` 为生成所有目录的总时间，`warm` 为无变化时的下一步。报告中位数和第 95 百分位（毫秒），并检查每轮全局读取一次、各 Agent 只读取一次独立视图。
+- `bun run bench:agents` 用 200 个模拟工具、1/10/16 个 Agent 各跑 30 轮。`refresh` 记录注册表变更后的视图重建，`list` 记录首次生成目录，`repeat` 记录同一视图重复列出目录，`warm` 记录无变化的下一步。报告中位数和第 95 百分位（毫秒），并验证两次目录一致且各 Agent 的权限互相隔离。
 
 使用 Node.js 24 和 Bun。`npm install --no-package-lock --ignore-scripts` 默认安装 DSH 0.3 的测试依赖。
 集成脚本由 Node.js 执行。两代宿主都运行技能、工具发现和压缩测试，注册表测试专用于 DSH 0.3。
@@ -440,7 +441,7 @@ node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，
 
 注册表测试使用官方工具服务、提示词服务和两种注册表。它通过测试运行时调用实际 SDK 绑定，用测试工具模拟主机路由、原生 on-demand MCP loader（包含加载后的 Agent 本地工具）和 `deferLoading` 工具，不连接远程主机或启动桌面客户端。
 
-`lib/registry.js` 读取不同宿主的工具视图并核对步骤权限。`lib/tool-policy.js` 定义默认工具、自动放行规则和受保护的调用路径。`lib/catalog.js` 负责目录格式和预算。运行上面的基准脚本可以分别测量目录渲染耗时与示例提示开销。
+`lib/registry.js` 读取宿主工具视图并核对步骤权限。`lib/visibility.js` 将预设、工作区与 `lib/tool-policy.js` 的保护规则合并。`lib/tool-catalog.js` 按注册表版本复用工具描述，同一智能体只缓存当前视图的完整工具目录。查询、旧步骤和技能列表单独计算。`lib/catalog.js` 负责目录格式和预算。
 
 ## 支持这个项目
 
