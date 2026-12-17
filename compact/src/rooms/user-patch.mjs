@@ -351,6 +351,11 @@ function rowsInSection(text, marker, stopMarker = null) {
   for (const block of splitTopLevelBlocks(body).blocks) {
     const id = parsePresetBlockId(block.lines);
     if (id === null) continue;
+    // 自愈行原样复制自用户层，保留末尾空行与注释，避免其它 profile 退出时改写归属方的登记。
+    if (marker === MANAGED_MARKER) {
+      rows.push({ id, text: block.lines.join("\n") });
+      continue;
+    }
     const protectedLine = protectedKeepScalarLines(block.lines);
     let end = block.lines.length;
     while (end > 0 && !protectedLine[end - 1] && (block.lines[end - 1].trim() === "" || block.lines[end - 1].startsWith("#"))) end -= 1;
@@ -368,17 +373,11 @@ function extractSelfRows(homeText) {
   return rowsInSection(homeText, MANAGED_MARKER, FOREIGN_MARKER);
 }
 
-/**
- * 计算 home 层应有的内容。
- * @param {string} profilePatchText 用户层 patch 原文
- * @param {string} homePatchText 现有 home 层 patch 原文（可空）
- * @param {{foreignRows?: Array<{id:string,text:string}>}} [extra] 可选：第三方 preset 覆盖行
- * @returns {{needed:boolean, next:string, ids:string[]}}
- */
-/**
- * 安全核对 `<home>/profiles/<name>` 是否存在：用于发现已移除/改名的归属 profile 留下的孤儿覆盖。
- * 名字含路径穿越时按不存在处理；读到异常时保守认为存在（宁可不删）。
- */
+// stat 跟随目录符号链接和 Windows junction。目标无法确认时让规划失败，避免漏掉同名定义或误删归属段。
+function isProfileDirectory(entry, profileDir) {
+  return entry.isDirectory() || (entry.isSymbolicLink() && nodeFs.statSync(profileDir).isDirectory());
+}
+
 /** 列出共享 DSH_HOME 下其它 profile 也定义了该 preset ID 的 profile 名（用于阻止机器级自愈跨 profile 覆盖）。 */
 export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
   if (typeof home !== "string" || home === "" || typeof id !== "string" || id === "" || !isSafeProfileName(currentProfile)) return [];
@@ -386,17 +385,21 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
   let entries;
   try {
     entries = nodeFs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return [];
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
   }
   const names = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || !isSafeProfileName(entry.name) || entry.name === currentProfile) continue;
+    if (!isSafeProfileName(entry.name) || entry.name === currentProfile) continue;
+    const profileDir = nodePath.join(dir, entry.name);
+    if (!isProfileDirectory(entry, profileDir)) continue;
     let text = "";
     try {
-      text = nodeFs.readFileSync(nodePath.join(dir, entry.name, "cordis.patch.yml"), "utf8");
-    } catch {
-      continue;
+      text = nodeFs.readFileSync(nodePath.join(profileDir, "cordis.patch.yml"), "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
     }
     for (const block of splitTopLevelBlocks(text).blocks) {
       if (parsePresetBlockId(block.lines) === id) { names.push(entry.name); break; }
@@ -405,6 +408,7 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
   return names.sort();
 }
 
+/** 区分已移除的归属 profile 与目标无法确认的目录别名。 */
 export function profileExistsUnderHome(home, name) {
   if (
     typeof home !== "string" ||
@@ -415,15 +419,20 @@ export function profileExistsUnderHome(home, name) {
   }
   const profilePath = nodePath.join(home, "profiles", name);
   try {
-    // 普通文件/符号链接不算 profile 目录；只有目录才算存在。
-    return nodeFs.statSync(profilePath).isDirectory();
+    const entry = nodeFs.lstatSync(profilePath, { throwIfNoEntry: false });
+    return entry !== undefined && isProfileDirectory(entry, profilePath);
   } catch (error) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
-    // EACCES/ELOOP/EIO 等无法确认时必须抛错，让规划失败并保留旧覆盖，不能误判为孤儿 profile。
     throw new Error(`无法确认 profile ${name} 是否存在：${String(error?.message ?? error)}`);
   }
 }
 
+/**
+ * 计算 home 层应有的内容。
+ * @param {string} profilePatchText 用户层 patch 原文
+ * @param {string} homePatchText 现有 home 层 patch 原文（可空）
+ * @param {{foreignRows?: Array<{id:string,text:string}>}} [extra] 可选：第三方 preset 覆盖行
+ * @returns {{needed:boolean, next:string, ids:string[]}}
+ */
 export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const rows = presetRowsNeedingHomeLayer(profilePatchText);
   if (rows.unresolvedPreset === true) {
@@ -462,15 +471,6 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const selfHealFailures = Array.isArray(rows.failures) ? rows.failures : [];
   const failedSelfIds = new Set(selfHealFailures.map((failure) => failure.id));
   const existingSelfRows = extractSelfRows(homePatchText);
-  // 机器级 patch 会按 preset ID 对所有 profile 生效：其它 profile 也定义同 ID 时拒绝把它复制到 home 层，
-  // 否则本 profile 的 persona/工具成员会整项覆盖另一方。纯函数未提供探测函数时按无冲突处理。
-  const profileDefiner = typeof extra?.otherProfilesWithPreset === "function" ? extra.otherProfilesWithPreset : () => [];
-  const idsToCheck = new Set([...rows.map((row) => row.id), ...existingSelfRows.map((row) => row.id)]);
-  const selfProfileConflictIds = [...idsToCheck].filter((id) => {
-    const others = profileDefiner(id);
-    return Array.isArray(others) && others.length > 0;
-  });
-  const selfProfileConflictSet = new Set(selfProfileConflictIds);
   const existingSelfOwner = selfOwnerOf(homePatchText);
   const selfOwnerStillExists =
     existingSelfOwner === null ||
@@ -484,6 +484,16 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     ? []
     : existingSelfRows.filter((row) => failedSelfIds.has(row.id) && !rows.some((nextRow) => nextRow.id === row.id));
   const selfRows = ownedSelfByOtherProfile ? existingSelfRows : [...rows, ...preservedFailedSelfRows];
+  // 探测结果排除了当前 profile。保留他人登记时需补查当前用户层，并排除登记归属方自身。
+  const rowOwner = ownedSelfByOtherProfile ? existingSelfOwner : profile;
+  const profileDefiner = typeof extra?.otherProfilesWithPreset === "function" ? extra.otherProfilesWithPreset : () => [];
+  const idsToCheck = new Set(selfRows.map((row) => row.id));
+  const selfProfileConflictIds = [...idsToCheck].filter((id) => {
+    if (ownedSelfByOtherProfile && userIds.has(id)) return true;
+    const others = profileDefiner(id);
+    return Array.isArray(others) && others.some((name) => name !== rowOwner);
+  });
+  const selfProfileConflictSet = new Set(selfProfileConflictIds);
   // 所有被保留的外来行（其它 profile 的归属段，或清单读取失败/本 profile 保留旧授权）若与当前
   // 用户层自定义同 ID，绝不能写出“用户计划行 + 保留行”这种后行整值覆盖前行的冲突计划；
   // 保留归属段原样不删，只跳过冲突 ID 的自愈行（无关 ID 仍正常登记），并暴露冲突原因与同 ID 集合。
@@ -494,20 +504,15 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const selfRowsFiltered = selfProfileConflictSet.size > 0 ? selfRows.filter((row) => !selfProfileConflictSet.has(row.id)) : selfRows;
   const effectiveRows = conflictingIdSet.size > 0 ? selfRowsFiltered.filter((row) => !conflictingIdSet.has(row.id)) : selfRowsFiltered;
   // 归属标签必须跟实际保留的自愈行一致：全部被同 ID 冲突过滤掉的 profile 不能凭空留下空归属段。
-  const selfOwner = effectiveRows.length > 0 ? (ownedSelfByOtherProfile ? existingSelfOwner : profile) : null;
+  const selfOwner = effectiveRows.length > 0 ? rowOwner : null;
   // 最终保留的自愈行（含其它 profile 的自定义行）优先：本次新第三方请求若同 ID，拒绝该请求，
   // 不生成“自愈行 + 后写默认行”的同 ID 覆盖；不冲突的第三方 ID 仍正常登记。
   const effectiveSelfIds = new Set(effectiveRows.map((row) => row.id));
   // 托管段目前保持单一归属：其它 profile 已登记时，本 profile 不冲突的新自愈请求无法写入，
   // 必须明确记入拒绝列表，退出钩子据此报告而不是当成 nothing-to-do。
-  const selfRequestRejectedIds = [
-    ...(ownedSelfByOtherProfile
-      ? rows
-          .filter((row) => !existingSelfRows.some((kept) => kept.id === row.id && kept.text === row.text))
-          .map((row) => row.id)
-      : []),
-    ...rows.filter((row) => selfProfileConflictSet.has(row.id)).map((row) => row.id),
-  ];
+  const selfRequestRejectedIds = [...new Set(rows
+    .filter((row) => ownedSelfByOtherProfile || selfProfileConflictSet.has(row.id))
+    .map((row) => row.id))];
   const selfRequestConflict = selfRequestRejectedIds.length > 0;
   const requestedForeignRows = keepExistingForeign
     ? requestedForeignBase
@@ -528,13 +533,21 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
         ? existingOwner ?? profile
         : null;
   const foreignRequestConflict = foreignRequestRejectedIds.length > 0;
+  const finishPlan = (next, ids) => {
+    const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict, selfRequestConflict, selfHealFailures };
+    if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
+    if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
+    if (selfRequestRejectedIds.length > 0) plan.selfRequestRejectedIds = selfRequestRejectedIds;
+    if (selfProfileConflictIds.length > 0) plan.selfProfileConflictIds = selfProfileConflictIds;
+    return plan;
+  };
   const base = stripManagedSection(homePatchText);
   if (effectiveRows.length === 0 && foreignRows.length === 0) {
     // 两批都空：**只有曾经写过托管段时才重写**（把段清掉），别碰无关的文件。
     // 这条同时管「用户层遮蔽恢复了」和「`foreignPresets` 被关掉」两种情况 ——
     // 关了还生效，比一开始没开更糟。
     const hadSection = findTopLevelMarkerOffset(homePatchText, MANAGED_SECTION_MARKERS) >= 0;
-    if (!hadSection) return { needed: false, next: homePatchText ?? "", ids: [], foreignConflict, selfHealFailures };
+    if (!hadSection) return finishPlan(homePatchText ?? "", []);
     // 清掉最后一段托管覆盖后若没有任何根条目，必须留下合法的顶层空数组；空文件会让
     // dsh-app-boot 的 parsePatchList 直接抛「must be a top-level YAML array」。
     const LF0 = String.fromCharCode(10);
@@ -549,7 +562,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     if (rootSig.length === 0) {
       cleaned = base.trim() === "" ? `[]${LF0}` : appendManagedBody(base, "[]", LF0);
     }
-    return { needed: cleaned !== (homePatchText ?? ""), next: cleaned, ids: [], foreignConflict, selfHealFailures };
+    return finishPlan(cleaned, []);
   }
   const LF = String.fromCharCode(10);
   // 段头恒为 MANAGED_MARKER：`stripManagedSection` 靠它整段重算。只有外来覆盖行时
@@ -618,12 +631,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     };
   }
   const ids = [...effectiveRows.map((row) => row.id), ...foreignRows.map((row) => row.id)];
-  const plan = { needed: next !== (homePatchText ?? ""), next, ids, foreignConflict, foreignRequestConflict, selfRequestConflict, selfHealFailures };
-  if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
-  if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
-  if (selfRequestRejectedIds.length > 0) plan.selfRequestRejectedIds = selfRequestRejectedIds;
-  if (selfProfileConflictIds.length > 0) plan.selfProfileConflictIds = selfProfileConflictIds;
-  return plan;
+  return finishPlan(next, ids);
 }
 
 
@@ -942,7 +950,7 @@ export function healHomePatch({
     reason: "self-conflict",
     selfRequestSkipped: true,
     selfRequestRejectedIds: [...(plan?.selfRequestRejectedIds ?? [])],
-    detail: `自愈托管段归属其它 profile，当前 profile=${profile} 请求登记的行未写入：${(plan?.selfRequestRejectedIds ?? []).join(", ")}`,
+    detail: `跨 profile 自愈登记冲突，当前 profile=${profile} 请求登记的行未写入：${(plan?.selfRequestRejectedIds ?? []).join(", ")}`,
   });
   const conflictResult = (plan, resolutionError) => {
     const foreign = plan?.foreignConflict || plan?.foreignRequestConflict ? foreignNotice(plan) : null;
@@ -1089,7 +1097,7 @@ export function healHomePatch({
       if (finalPlan.selfRequestConflict) {
         result.selfRequestSkipped = true;
         result.selfRequestRejectedIds = [...(finalPlan.selfRequestRejectedIds ?? [])];
-        result.selfNotice = `自愈托管段归属其它 profile，当前 profile=${profile} 请求登记的行未写入：${result.selfRequestRejectedIds.join(", ")}`;
+        result.selfNotice = selfConflictNotice(finalPlan).detail;
       }
       return result;
     }
