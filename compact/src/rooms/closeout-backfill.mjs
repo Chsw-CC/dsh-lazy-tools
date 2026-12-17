@@ -181,7 +181,10 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
    *
    *   判据改成**各自独立**：洞够大算欠，尾巴够大也算欠。两个方向都只会让 `due` **变宽**
    *   （严格放宽，不会把任何原本 due 的会话变回不欠），已有用例语义不变。 */
-  const due = (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
+  // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
+  const through = Number(graph?.closeout?.chunkedThrough);
+  const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -297,8 +300,9 @@ async function outcomeFromGraph(readGraph, sessionId, budgetMs, { beforeAt = nul
         "folded" in closeout || "chunkedFolded" in closeout || "foldError" in closeout || "foldNote" in closeout || "partial" in closeout;
       if (hasVerdict) break;
     }
-    if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
   }
   if (closeout === null || closeout === undefined) return null;
   if (requireFresh && !(Number.isFinite(Number(closeout.at)) && Number(closeout.at) !== Number(beforeAt))) return null;
@@ -325,6 +329,8 @@ export async function runBackfill({
    * @type {((sessionId: string) => object|null) | undefined}
    */
   readGraph,
+  // 归档批次可在恢复会话前取消归档，并交回必须等完的清理函数。
+  prepareSession,
   dryRun = false,
   onProgress = () => {},
   perItemMs = DEFAULT_PER_ITEM_MS,
@@ -350,43 +356,36 @@ export async function runBackfill({
       push({ ...base, ok: false, error: "缺少 resolveAgent / closeout（调用方没接线）" });
       continue;
     }
-    let agent = null;
     let beforeCloseoutAt = null;
     if (typeof readGraph === "function") {
       try { beforeCloseoutAt = readGraph(sessionId)?.closeout?.at ?? null; } catch { beforeCloseoutAt = null; }
     }
-    const itemDeadline = Date.now() + perItemMs;
+    const itemDeadline = Date.now() + Number(perItemMs);
+    let cleanup = null;
+    let record;
     try {
-      const remainResolve = Math.max(1, itemDeadline - Date.now());
-      const resolved = await withTimeout(Promise.resolve().then(() => resolveAgent(sessionId)), remainResolve, `${sessionId}（恢复会话）`);
+      if (prepareSession) cleanup = await prepareSession(sessionId, itemDeadline);
+      const resolved = await beforeDeadline(() => resolveAgent(sessionId), itemDeadline, `${sessionId}（恢复会话）`);
       if (resolved && resolved.error !== undefined && resolved.error !== null) {
-        const message = resolved.error?.message ?? resolved.error;
-        push({ ...base, ok: false, error: String(message).slice(0, 200) });
-        continue;
+        throw resolved.error;
       }
       // 宿主两种返回都可能：直接给 agent，或 `{ agent }`
-      agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
-      if (!agent || !agent.session) {
-        push({ ...base, ok: false, error: "resume 没有拿到 live agent" });
-        continue;
-      }
-    } catch (error) {
-      push({ ...base, ok: false, error: String(error?.message ?? error).slice(0, 200) });
-      continue;
-    }
-    try {
-      const remainClose = Math.max(1, itemDeadline - Date.now());
-      const outcome = await withTimeout(Promise.resolve().then(() => closeout(agent)), remainClose, sessionId);
-      const merged = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
+      const agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
+      if (!agent?.session) throw new Error("resume 没有拿到 live agent");
+      const outcome = await beforeDeadline(() => closeout(agent), itemDeadline, `${sessionId}（收尾）`);
+      record = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
       // ★ C518：以**图上的结局**为准（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
-        const truth = await outcomeFromGraph(readGraph, sessionId, 1500, { beforeAt: beforeCloseoutAt });
-        if (truth !== null) Object.assign(merged, truth);
+        const truth = await outcomeFromGraph(readGraph, sessionId, Math.min(1500, itemDeadline - Date.now()), { beforeAt: beforeCloseoutAt });
+        if (truth !== null) Object.assign(record, truth);
       }
-      push(merged);
     } catch (error) {
-      push({ ...base, ok: false, error: String(error?.message ?? error).slice(0, 200) });
+      record = { ...base, ok: false, error: String(error?.message ?? error).slice(0, 200) };
+    } finally {
+      // 清理不参与超时竞争。等归档还原后才可发布进度、开始下一项。
+      await cleanup?.();
     }
+    push(record);
   }
   const done = results.filter((r) => r.ok === true).length;
   const folded = results.filter((r) => r.ok === true && r.folded === true).length;
@@ -434,41 +433,31 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
     }
   };
   const itemLimit = Number.isFinite(Number(perItemMs)) && Number(perItemMs) > 0 ? Number(perItemMs) : DEFAULT_PER_ITEM_MS;
-  const resolveWrapped = async (id) => {
-    if (!canCycle || !archived.has(id)) return resolveAgent(id);
-    const deadline = Date.now() + itemLimit;
-    let unarchived = false;
+  const prepareSession = async (id, deadline) => {
+    if (!canCycle || !archived.has(id)) return null;
+    let unarchiving;
     try {
-      await withTimeout(Promise.resolve().then(() => registry.unarchiveSession(id)), Math.max(1, deadline - Date.now()), `${id}（取消归档）`);
-      unarchived = true;
-      const remaining = Math.max(1, deadline - Date.now());
-      const resolved = await withTimeout(Promise.resolve().then(() => resolveAgent(id)), remaining, `${id}（恢复会话）`);
-      const agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
-      if (!agent || !agent.session) throw new Error("resume 没有拿到 live agent");
-      return resolved;
+      await beforeDeadline(() => {
+        unarchiving = Promise.resolve(registry.unarchiveSession(id));
+        return unarchiving;
+      }, deadline, `${id}（取消归档）`);
+      return () => restore(id);
     } catch (error) {
-      if (unarchived) await restore(id); // 拿不到 agent：原样归档回去，别把会话留成"已取消归档"
+      // 宿主不支持取消操作。超时只结束等待，迟到的成功仍需还原，失败则无须处理。
+      unarchiving?.then(() => restore(id), () => {});
       throw error;
     }
   };
-  const closeoutWrapped = async (agent) => {
-    const id = agent?.session?.id;
-    const deadline = Date.now() + itemLimit;
-    try {
-      return await withTimeout(Promise.resolve().then(() => closeout(agent)), Math.max(1, deadline - Date.now()), `${String(id)}（收尾）`);
-    } finally {
-      if (id !== undefined) await restore(String(id));
-    }
-  };
-  // 外层多留还原归档的余量；超时也会等 finally 的归档还原完成再进入下一项。
-  const report = await runBackfill({ items, resolveAgent: resolveWrapped, closeout: closeoutWrapped, dryRun, perItemMs: itemLimit + 1500, onProgress });
+  const report = await runBackfill({ items, prepareSession, resolveAgent, closeout, dryRun, perItemMs: itemLimit, onProgress });
   return { ...report, restored, canCycle };
 }
 
 /** 单条超时：超时按失败记，但**不**中断后面的会话。 */
-function withTimeout(promise, ms, sessionId) {
-  const limit = Number(ms);
-  if (!Number.isFinite(limit) || limit <= 0) return promise;
+function beforeDeadline(start, deadline, sessionId) {
+  const limit = deadline - Date.now();
+  if (limit <= 0) throw new Error(`补做收尾超时：${sessionId}`);
+  const promise = Promise.resolve().then(start);
+  if (!Number.isFinite(limit)) return promise;
   let timer = null;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`补做收尾超时（${limit}ms）：${sessionId}`)), limit);

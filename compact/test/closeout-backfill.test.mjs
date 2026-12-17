@@ -8,6 +8,8 @@
  *   ③ 补账是串行、逐条回报：一条失败不许带走后面的，dry-run 不许调用模型。
  */
 
+import { mock } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { debtOfGraph, rankDebts, runBackfill, listDebts, backfillArchivedSessions } from "../src/rooms/closeout-backfill.mjs";
 
 export const tests = {};
@@ -190,6 +192,78 @@ tests["C216 补账一圈：取消归档 → resume → 收尾 → **原样归档
   t.eq(report.restored, 2, "两条都回到了归档状态（a1 补完归档、a2 resume 失败也还原归档）");
   t.eq(archivedIds.sort().join(","), "a1,a2", "补完账后归档状态必须与开始时一致");
   t.eq(report.canCycle, true, "接上了 registry 就要回报 canCycle");
+};
+
+tests["取消归档、恢复和收尾共用截止时间，慢归档完成后才报告结果并启动下一项"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    const calls = [];
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const advance = async ms => { mock.timers.tick(ms); await nextTurn(); };
+    const report = backfillArchivedSessions({
+      items: [{ sessionId: "a" }, { sessionId: "b" }], perItemMs: 10_000,
+      registry: {
+        archivedSessionIds: ["a", "b"],
+        async unarchiveSession(id) { calls.push(`start:${id}`); if (id === "a") await delay(500); },
+        async archiveSession(id) { calls.push(`restore:${id}`); await delay(3000); calls.push(`restored:${id}`); },
+      },
+      resolveAgent: async id => { if (id === "a") await delay(1500); return { session: { id } }; },
+      closeout: async agent => {
+        if (agent.session.id === "a") await delay(9800);
+        return { folded: true };
+      },
+      onProgress: row => calls.push(`progress:${row.sessionId}:${row.ok}`),
+    });
+    await nextTurn();
+    await advance(500);
+    await advance(1500);
+    await advance(8000);
+    t.eq(calls, ["start:a", "restore:a"], "预算到期立即启动还原");
+    await advance(2000);
+    t.eq(calls, ["start:a", "restore:a"], "收尾迟到且归档未完，不能发布结果");
+    await advance(1000);
+    t.eq(calls, ["start:a", "restore:a", "restored:a", "progress:a:false", "start:b", "restore:b"]);
+    await advance(3000);
+    const result = await report;
+    t.eq(result.restored, 2);
+    t.eq(result.folded, 1);
+    t.includes(result.results[0].error, "超时");
+    t.eq(calls.slice(-2), ["restored:b", "progress:b:true"]);
+  } finally {
+    mock.timers.reset();
+  }
+};
+
+tests["取消归档超时后迟到的成功只还原一次，迟到的失败不触发还原"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    for (const success of [true, false]) {
+      const calls = [];
+      const pending = Promise.withResolvers();
+      const report = backfillArchivedSessions({
+        items: [{ sessionId: "a" }], perItemMs: 100,
+        registry: {
+          archivedSessionIds: ["a"],
+          unarchiveSession: () => pending.promise,
+          archiveSession: id => calls.push(`restore:${id}`),
+        },
+        resolveAgent: () => calls.push("unexpected resume"),
+        closeout: () => calls.push("unexpected closeout"),
+      });
+      await nextTurn();
+      mock.timers.tick(100);
+      const result = await report;
+      t.eq(result.failed, 1);
+      t.eq(result.restored, 0);
+      t.includes(result.results[0].error, "取消归档");
+      if (success) pending.resolve();
+      else pending.reject(new Error("late failure"));
+      await nextTurn();
+      t.eq(calls, success ? ["restore:a"] : []);
+    }
+  } finally {
+    mock.timers.reset();
+  }
 };
 
 tests["C216 没接 registry 时退化成「只 resume 不收归档状态」：不假装自己能还原"] = async (t) => {
