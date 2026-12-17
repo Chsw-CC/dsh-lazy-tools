@@ -23,7 +23,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import crypto from "node:crypto";
-import { fromJSON, toJSON, renderIndexMd, decodeDeltaFrames, applyDelta } from "./kifu-model.mjs";
+import { fromJSON, toJSON, renderIndexMd, decodeDeltaFrames, applyDelta, normalizeHistoryHandoffs } from "./kifu-model.mjs";
 import { graphRoot } from "./kifu-persist.mjs";
 import { classifyDangling, DANGLING_STALE_MS } from "./ledger.mjs";
 
@@ -35,7 +35,7 @@ export const SIDECAR_VERSION = 1;
 export const APPLY_FRESHNESS_MS = 120_000;
 
 export const CRITERIA = Object.freeze({
-  residue: "to==null && result!=='untested' && age>10min (classifyDangling==='residue') → archived",
+  residue: "to==null && result!=='untested' && age>10min (classifyDangling==='residue') && no historyHandoffs reference → archived",
   candidates: "to==null && result==='untested' && age>10min (classifyDangling==='candidate') → KEPT (P6C-1)",
   excludedLive: "to==null && untested && age<=10min — kept in graph",
   excludedFromBroken: "edge.from not in g.nodes — separate class, kept in graph",
@@ -83,23 +83,33 @@ export function writeFileAtomic(file, text) {
 }
 
 /** 读取会话图并重放与当前基线匹配的有效 delta；无法安全重放则拒绝迁移。 */
-function loadGraphWithDelta(dir, graphFile) {
+function loadGraphWithDelta(dir) {
+  const graphFile = nodePath.join(dir, "graph.json");
   const text = nodeFs.readFileSync(graphFile, "utf8");
-  const base = fromJSON(text);
-  const deltaFile = `${graphFile}.delta.jsonl`;
-  if (!nodeFs.existsSync(deltaFile)) return { g: base, text, deltaFile, deltaApplied: 0 };
+  const g = fromJSON(text);
+  const deltaFile = nodePath.join(dir, DELTA_NAME);
+  if (!nodeFs.existsSync(deltaFile)) return { g, text, deltaFile };
   const dtext = nodeFs.readFileSync(deltaFile, "utf8");
-  if (dtext.trim() === "") return { g: base, text, deltaFile, deltaApplied: 0 };
-  let decoded;
-  try {
-    decoded = decodeDeltaFrames(dtext, sha256(text).slice(0, 16));
-  } catch (error) {
-    throw new Error(`delta 无法解析，拒绝迁移：${String(error?.message ?? error)}`);
+  const decoded = decodeDeltaFrames(dtext, sha256(text).slice(0, 16));
+  if (decoded.badTail) throw new Error("delta 存在坏尾，无法安全重放");
+  let retainedDelta;
+  if (decoded.staleBase) {
+    // R01 在首条旧帧停止。清理前再确认余下全是同一旧基线的完整帧，保留当前基线的有效前缀。
+    const lines = dtext.split("\n").filter(Boolean);
+    const old = lines.slice(decoded.frames.length);
+    const tail = decodeDeltaFrames(old.join("\n"), old[0].split("\t", 1)[0]);
+    if (tail.badTail || tail.staleBase) throw new Error("delta 旧帧后存在坏尾或混合基线，拒绝清理");
+    retainedDelta = lines.slice(0, decoded.frames.length).map((line) => `${line}\n`).join("");
   }
-  if (decoded.badTail || decoded.staleBase) throw new Error("delta 存在坏尾或基线哈希不匹配，无法安全重放");
-  let g = fromJSON(toJSON(base));
   for (const frame of decoded.frames) applyDelta(g, frame);
-  return { g, text, deltaFile, deltaApplied: decoded.frames.length };
+  return { g, text, deltaFile, retainedDelta };
+}
+
+/** 重试未重写基线时，仅清理已备份的旧帧，不能丢掉仍需重放的前缀。 */
+function cleanStaleDelta({ deltaFile, retainedDelta }) {
+  if (retainedDelta === undefined) return;
+  if (retainedDelta === "") nodeFs.rmSync(deltaFile, { force: true });
+  else writeFileAtomic(deltaFile, retainedDelta);
 }
 
 /** 递归列文件（相对路径、字节、sha256），用于备份清单。 */
@@ -136,11 +146,13 @@ export function planSession(graph, { now = Date.now() } = {}) {
   const candidates = [];
   const live = [];
   const fromBroken = [];
+  // 已结算的交接边仍需 keeper 在后续 step/end 绑定终点，必须留在主图。
+  const handoffs = new Set(normalizeHistoryHandoffs(graph.historyHandoffs).map((entry) => entry.edgeId));
   for (const edge of Object.values(graph.edges ?? {})) {
     const kind = classifyDangling(edge, { graph, now });
     if (kind === "residue") {
       if (edge.result === "untested") throw new Error(`migrate: untested 边 ${edge.id} 被判 residue —— 判据与 P6C-1 冲突，拒绝归档`);
-      residue.push(edge);
+      if (!handoffs.has(edge.id)) residue.push(edge);
     } else if (kind === "candidate") candidates.push(edge);
     else if (kind === "live-unsettled") live.push(edge);
     else if (kind === "from-broken") fromBroken.push(edge);
@@ -218,7 +230,7 @@ export function dryRun(root, { now = Date.now(), only = null } = {}) {
   for (const dir of sessions) {
     let loaded;
     try {
-      loaded = loadGraphWithDelta(dir, nodePath.join(dir, "graph.json"));
+      loaded = loadGraphWithDelta(dir);
     } catch (err) {
       badGraphs.push(recordBad(nodePath.basename(dir), err));
       continue;
@@ -235,7 +247,7 @@ export function dryRun(root, { now = Date.now(), only = null } = {}) {
     }
     affected += 1;
     residue += plan.residue.length;
-    const clone = fromJSON(text);
+    const clone = { ...g, edges: { ...g.edges } };
     removeEdges(clone, plan.residue.map((e) => e.id));
     bytesAfter += Buffer.byteLength(toJSON(clone));
     perSession.push({ session: nodePath.basename(dir), residue: plan.residue.length, bytesBefore: Buffer.byteLength(text) });
@@ -399,7 +411,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     const graphFile = nodePath.join(dir, "graph.json");
     let loaded;
     try {
-      loaded = loadGraphWithDelta(dir, graphFile);
+      loaded = loadGraphWithDelta(dir);
     } catch (err) {
       if (!badGraphs.some((b) => b.session === nodePath.basename(dir))) badGraphs.push(recordBad(nodePath.basename(dir), err));
       continue;
@@ -413,6 +425,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     const indexStale = existingIndex !== expectedIndex;
     const plan = planSession(g, { now });
     if (plan.residue.length === 0) {
+      cleanStaleDelta(loaded);
       if (indexStale) {
         writeFileAtomic(indexFile, expectedIndex);
         indexesRepaired.push(nodePath.basename(dir));
@@ -426,16 +439,17 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     const sidecarFile = nodePath.join(dir, SIDECAR_NAME);
     // 同一会话再次归档时保留旧 sidecar 中的边，避免新批次覆盖旧批次的恢复记录。
     if (nodeFs.existsSync(sidecarFile)) {
-      try {
-        const old = JSON.parse(nodeFs.readFileSync(sidecarFile, "utf8"));
-        if (old && Array.isArray(old.edges)) {
-          const byId = new Map();
-          for (const edge of old.edges) if (edge && typeof edge.id === "string") byId.set(edge.id, edge);
-          for (const edge of sidecar.edges) byId.set(edge.id, edge);
-          sidecar.edges = [...byId.values()];
-          sidecar.batches = [...(Array.isArray(old.batches) ? old.batches : [{ at: old.generatedAt ?? null, edges: old.edges.map((e) => e.id) }]), { at: new Date(now).toISOString(), edges: plan.residue.map((e) => e.id) }];
-        }
-      } catch { /* 旧 sidecar 损坏时仍写本批次，校验阶段会暴露 */ }
+      const prior = readSidecar(sidecarFile, { sessionId: sidecar.sessionId });
+      if (!prior.ok) {
+        badGraphs.push(recordBad(sidecar.sessionId, prior.errors.join("、")));
+        continue;
+      }
+      const old = prior.sidecar;
+      const byId = new Map(old.edges.map((edge) => [edge.id, edge]));
+      for (const edge of sidecar.edges) byId.set(edge.id, edge);
+      sidecar.edges = [...byId.values()];
+      const batches = Array.isArray(old.batches) ? old.batches : [{ at: old.generatedAt ?? null, edges: old.edges.map((e) => e.id) }];
+      sidecar.batches = [...batches, { at: sidecar.generatedAt, edges: plan.residue.map((e) => e.id) }];
     }
     writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     const n = removeEdges(g, plan.residue.map((e) => e.id));
@@ -530,6 +544,16 @@ export function readSidecar(file, { sessionId = "" } = {}) {
   return { ok: errors.length === 0, errors, sidecar, edges: errors.length === 0 ? edges : [] };
 }
 
+/** 完整备份回灌前的基线与增量，任一复制失败都不能替换或清理原文件。 */
+function backupMergeInputs(dir, options) {
+  const dest = mergeBackupDir(options);
+  for (const name of ["graph.json", DELTA_NAME, "index.md"]) {
+    const source = nodePath.join(dir, name);
+    if (name === "graph.json" || nodeFs.existsSync(source)) nodeFs.copyFileSync(source, nodePath.join(dest, name));
+  }
+  return dest;
+}
+
 /**
  * 把一个 sidecar 回灌进会话图（R14）。
  *
@@ -537,7 +561,7 @@ export function readSidecar(file, { sessionId = "" } = {}) {
  *   · 按 **edge.id** 合并；图里已有同 id ⇒ **跳过**（绝不覆盖当前边）；
  *   · 保留 sidecar 里的原字段（JSON 深拷贝，不重算/不改写）；
  *   · 有改动才 `updatedAt = now`、原子写 graph.json、**重建 index.md**；
- *   · **默认 dry-run**（不写任何文件）；`apply:true` 才写，写之前把 graph.json / index.md
+ *   · **默认 dry-run**（不写任何文件）；`apply:true` 才写，写之前把 graph.json / delta / index.md
  *     备份到 `<backupRoot>/merge-<iso>/`，并落一份 `MERGE.json` 审计；
  *   · 幂等：同一 sidecar 回灌第二次 ⇒ `merged:0`、`skipped:N`、不写盘、不建备份。
  *
@@ -582,19 +606,16 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
   result.total = read.edges.length;
 
-  let text;
-  let g;
-  let deltaFile = `${graphFile}.delta.jsonl`;
+  let loaded;
   try {
-    const loaded = loadGraphWithDelta(dir, graphFile);
-    text = loaded.text;
-    deltaFile = loaded.deltaFile;
-    g = loaded.g;
+    loaded = loadGraphWithDelta(dir);
   } catch (error) {
     result.errors.push(`graph.json/delta 读不出（${String(error?.message ?? error)}）`);
     return result;
   }
+  const { g, text, deltaFile } = loaded;
   result.graphBytesBefore = Buffer.byteLength(text);
+  const indexFile = nodePath.join(dir, "index.md");
 
   const seen = new Set();
   for (const edge of read.edges) {
@@ -613,18 +634,18 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
 
   if (result.merged === 0) {
-    // 幂等：没有新边且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
+    // 幂等：没有新边、旧帧且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
     // 但若上次在写主图后、重建 index.md 前中断，重试仍必须修复派生索引。
     result.graphBytesAfter = result.graphBytesBefore;
-    const indexFile = nodePath.join(dir, "index.md");
     const expectedIndex = renderIndexMd(g);
     const existingIndex = nodeFs.existsSync(indexFile) ? nodeFs.readFileSync(indexFile, "utf8") : null;
-    if (apply && existingIndex !== expectedIndex) {
-      const backupDir = mergeBackupDir({ backupRoot, stamp, session });
-      result.backupDir = backupDir;
-      if (nodeFs.existsSync(indexFile)) nodeFs.copyFileSync(indexFile, nodePath.join(backupDir, "index.md"));
-      writeFileAtomic(indexFile, expectedIndex);
-      result.indexRebuilt = true;
+    if (apply && (loaded.retainedDelta !== undefined || existingIndex !== expectedIndex)) {
+      result.backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
+      cleanStaleDelta(loaded);
+      if (existingIndex !== expectedIndex) {
+        writeFileAtomic(indexFile, expectedIndex);
+        result.indexRebuilt = true;
+      }
     }
     result.ok = true;
     return result;
@@ -639,12 +660,9 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     return result;
   }
 
-  // ① 显式备份（graph.json + index.md）；② 原子写 graph.json；③ 重建 index.md；④ MERGE.json 审计
-  const backupDir = mergeBackupDir({ backupRoot, stamp, session });
+  // 基线和原始增量都备份成功后再提交新基线。
+  const backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
   result.backupDir = backupDir;
-  nodeFs.copyFileSync(graphFile, nodePath.join(backupDir, "graph.json"));
-  const indexFile = nodePath.join(dir, "index.md");
-  if (nodeFs.existsSync(indexFile)) nodeFs.copyFileSync(indexFile, nodePath.join(backupDir, "index.md"));
   writeFileAtomic(graphFile, next);
   if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
   writeFileAtomic(indexFile, renderIndexMd(g));
@@ -662,7 +680,7 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
  * 返回汇总 + 每会话结果。任何一条出错 ⇒ `ok:false`（但已成功的仍然写完了，逐条可查）。
  *
  * 备份布局：同一次调用里所有会话共用 `<backupRoot>/merge-<iso>/`，**每个会话一个子目录**
- * （`<session>/graph.json|index.md|MERGE.json`）。汇总字段 `backupDirs` 给的是**去重后的 run 目录**
+ * （`<session>/graph.json|graph.json.delta.jsonl|index.md|MERGE.json`）。汇总字段 `backupDirs` 给的是**去重后的 run 目录**
  * （共用 root ⇒ 1 条），`perSession[].backupDir` 仍是各自子目录，两条信息互不替代。
  *
  * ⚠ 与 `mergeSidecar` 相同：**不是字节级还原**（`updatedAt` 会刷、`stateIndex` 可能不同）；
@@ -721,10 +739,10 @@ export function mergeMany(target, { apply = false, backupRoot = backupsRoot(), s
 
 /**
  * 只读校验：
- *   ① sidecar 行数 == 被删边数（sidecar 存在 ⇒ graph 里该会话 residue 必须 0）；
+ *   ① sidecar 包含旧批次边和本批删除的边（同 id 以本批为准）；
  *   ② fromBroken 与 apply 时一致；
  *   ③ residue = 0；candidates 必须与 apply 时一致（P6C-2：candidates 一条都不许动）；
- *   ④ 固定种子抽 10 条 sidecar 边与**备份图**里的同 id 边逐字段相同。
+ *   ④ 本批边对照备份图及其增量，旧批次对照备份 sidecar，固定种子抽取最多 10 条比较结果。
  */
 export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030, only = null } = {}) {
   const problems = [];
@@ -736,7 +754,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   let checkedSessions = 0;
   const samples = [];
   const badGraphs = [];
-  const backupGraphs = new Map();
+  const comparisons = [];
   let applyInfoParsed = null;
   const applyRecords = new Map();
   if (backupDir && nodeFs.existsSync(backupDir)) {
@@ -747,14 +765,8 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
         for (const rec of Array.isArray(applyInfoParsed?.perSession) ? applyInfoParsed.perSession : []) {
           if (rec && typeof rec.session === "string") applyRecords.set(rec.session, rec);
         }
-      } catch { /* 下面统一报告 */ }
-    }
-    for (const dir of listSessions(backupDir)) {
-      const p = nodePath.join(dir, "graph.json");
-      try {
-        backupGraphs.set(nodePath.basename(dir), JSON.parse(nodeFs.readFileSync(p, "utf8")));
-      } catch {
-        /* ignore */
+      } catch (err) {
+        problems.push(`APPLY.json 读不出（${err.message}）`);
       }
     }
   }
@@ -762,7 +774,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     const sid = nodePath.basename(dir);
     let g;
     try {
-      g = fromJSON(nodeFs.readFileSync(nodePath.join(dir, "graph.json"), "utf8"));
+      g = loadGraphWithDelta(dir).g;
     } catch (err) {
       badGraphs.push(recordBad(sid, err));
       continue;
@@ -775,47 +787,64 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     const sidecarExists = nodeFs.existsSync(sidecarFile);
     // 根据 APPLY.json 的逐会话删除记录，缺少 sidecar 也必须报错并核对边 ID。
     const applyRecord = applyRecords.get(sid);
-    const expectedIds = Array.isArray(applyRecord?.archivedIds) ? applyRecord.archivedIds : [];
+    const hasArchiveIds = Array.isArray(applyRecord?.archivedIds);
+    const expectedIds = new Set(hasArchiveIds ? applyRecord.archivedIds : []);
+    const oldEdges = new Map();
+    const backupSession = backupDir && nodePath.join(backupDir, sid);
+    if (backupSession) {
+      const oldFile = nodePath.join(backupSession, SIDECAR_NAME);
+      if (nodeFs.existsSync(oldFile)) {
+        const old = readSidecar(oldFile, { sessionId: sid });
+        if (!old.ok) problems.push(`${sid}: 备份 sidecar 无法校验（${old.errors.join("、")}）`);
+        for (const edge of old.edges) oldEdges.set(edge.id, edge);
+      }
+    }
     if (!sidecarExists) {
-      if (expectedIds.length > 0) problems.push(`${sid}: 归档记录含 ${expectedIds.length} 条已删除边，但 sidecar 丢失`);
+      if (expectedIds.size || oldEdges.size) problems.push(`${sid}: 归档记录含已删除边，但 sidecar 丢失`);
       continue;
     }
     checkedSessions += 1;
-    let sidecar;
-    try {
-      sidecar = JSON.parse(nodeFs.readFileSync(sidecarFile, "utf8"));
-    } catch (err) {
-      problems.push(`${sid}: sidecar 不是合法 JSON（${err.message}）`);
+    const read = readSidecar(sidecarFile, { sessionId: sid });
+    if (!read.ok) {
+      problems.push(`${sid}: ${read.errors.join("、")}`);
       continue;
     }
-    const validSidecar = sidecar !== null && typeof sidecar === "object";
-    if (!validSidecar || sidecar.format !== SIDECAR_FORMAT || sidecar.version !== SIDECAR_VERSION) problems.push(`${sid}: sidecar 格式/版本不对`);
-    if (!validSidecar || !Array.isArray(sidecar.edges)) {
-      problems.push(`${sid}: sidecar.edges 不是数组`);
-      continue;
-    }
-    const sidecarValidEdges = sidecar.edges.filter((e) => e !== null && typeof e === "object" && typeof e.id === "string" && e.id.length > 0);
-    if (sidecarValidEdges.length !== sidecar.edges.length) problems.push(`${sid}: sidecar 含无效边条目`);
+    const sidecarValidEdges = read.edges;
     const ids = new Set(sidecarValidEdges.map((e) => e.id));
+    if (ids.size !== sidecarValidEdges.length) problems.push(`${sid}: sidecar 含重复边`);
     sidecarEdges += ids.size;
     for (const id of ids) if (g.edges[id]) problems.push(`${sid}: 归档后 graph 仍含 ${id}`);
     for (const id of expectedIds) if (!ids.has(id)) problems.push(`${sid}: sidecar 缺少本次归档记录中的边 ${id}`);
+    for (const id of oldEdges.keys()) if (!ids.has(id)) problems.push(`${sid}: sidecar 缺少之前批次的边 ${id}`);
     if (plan.residue.length !== 0) problems.push(`${sid}: 归档后仍有 ${plan.residue.length} 条 residue`);
-    if (backupGraphs.has(sid)) {
-      const before = backupGraphs.get(sid);
-      for (const e of sidecarValidEdges) {
-        if (!before.edges?.[e.id]) problems.push(`${sid}: 备份图里找不到 ${e.id}`);
+    if (!backupSession) {
+      problems.push(`${sid}: 缺少校验 sidecar 所需的备份目录`);
+      continue;
+    }
+    let before;
+    try {
+      before = loadGraphWithDelta(backupSession).g;
+    } catch (err) {
+      problems.push(`${sid}: 备份图或 delta 读不出（${err.message}）`);
+      continue;
+    }
+    for (const edge of sidecarValidEdges) {
+      // 旧版备份没有 archivedIds 时，按旧 sidecar 的成员关系区分批次。
+      const current = hasArchiveIds ? expectedIds.has(edge.id) : !oldEdges.has(edge.id);
+      const source = current ? before.edges[edge.id] : oldEdges.get(edge.id);
+      if (!source) {
+        problems.push(`${sid}: 备份${current ? "图" : " sidecar "}里找不到 ${edge.id}`);
+        continue;
       }
+      const identical = JSON.stringify(source) === JSON.stringify(edge);
+      if (!identical) problems.push(`${sid}/${edge.id}: 字段与备份不一致`);
+      comparisons.push({ session: sid, edge: edge.id, identical });
     }
   }
-  if (backupDir) {
-    const applyFile = nodePath.join(backupDir, "APPLY.json");
-    if (nodeFs.existsSync(applyFile)) {
-      const applyInfo = applyInfoParsed ?? JSON.parse(nodeFs.readFileSync(applyFile, "utf8"));
-      if (applyInfo.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfo.fromBroken}，现在 ${fromBroken}`);
-      if (typeof applyInfo.candidates === "number" && applyInfo.candidates !== candidates) {
-        problems.push(`candidates 变了：apply 时 ${applyInfo.candidates}，现在 ${candidates}（P6C-2 要求候选一条不动）`);
-      }
+  if (applyInfoParsed) {
+    if (applyInfoParsed.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfoParsed.fromBroken}，现在 ${fromBroken}`);
+    if (typeof applyInfoParsed.candidates === "number" && applyInfoParsed.candidates !== candidates) {
+      problems.push(`candidates 变了：apply 时 ${applyInfoParsed.candidates}，现在 ${candidates}（P6C-2 要求候选一条不动）`);
     }
   }
   let state = seed >>> 0;
@@ -823,27 +852,11 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     state = (state * 1664525 + 1013904223) >>> 0;
     return state / 0x100000000;
   };
-  const all = [];
-  for (const dir of sessions) {
-    const f = nodePath.join(dir, SIDECAR_NAME);
-    if (!nodeFs.existsSync(f)) continue;
-    let sc;
-    try { sc = JSON.parse(nodeFs.readFileSync(f, "utf8")); } catch { continue; }
-    if (!sc || !Array.isArray(sc.edges)) continue;
-    for (const e of sc.edges) if (e && typeof e === "object" && typeof e.id === "string") all.push({ sid: nodePath.basename(dir), edge: e });
-  }
-  for (let i = 0; i < Math.min(10, all.length); i += 1) {
-    const pick = all[Math.floor(rand() * all.length)];
-    const before = backupGraphs.get(pick.sid);
-    const same = before?.edges?.[pick.edge.id];
-    if (!same) {
-      problems.push(`抽样 ${pick.sid}/${pick.edge.id}: 备份里找不到`);
-      continue;
-    }
-    const a = JSON.stringify(same);
-    const b = JSON.stringify(pick.edge);
-    if (a !== b) problems.push(`抽样 ${pick.sid}/${pick.edge.id}: 字段不一致`);
-    samples.push({ session: pick.sid, edge: pick.edge.id, identical: a === b });
+  while (samples.length < 10 && comparisons.length > 0) {
+    const i = Math.floor(rand() * comparisons.length);
+    samples.push(comparisons[i]);
+    comparisons[i] = comparisons.at(-1);
+    comparisons.pop();
   }
   return {
     mode: "verify",

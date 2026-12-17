@@ -16,7 +16,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createGraph, addUserNode, addEdge, settleEdge, addAgentNode, toJSON, fromJSON, renderIndexMd } from "./graph-fixtures.mjs";
+import { createGraph, addUserNode, addEdge, settleEdge, addAgentNode, toJSON, fromJSON, renderIndexMd, deltaFromDirty, encodeDeltaFrame } from "./graph-fixtures.mjs";
 import { DANGLING_STALE_MS } from "../src/rooms/ledger.mjs";
 import { graphRoot, sessionPaths } from "../src/rooms/kifu-persist.mjs";
 import { planSession, buildSidecar, dryRun, apply, verify, rollback, mergeSidecar, mergeMany, readSidecar, uniqueBackupDirs, hashTree, sha256, listSessions, sessionsRoot, backupsRoot, freshSessions, freshEvidence, APPLY_FRESHNESS_MS, DELTA_NAME, SIDECAR_NAME } from "../src/rooms/migrate.mjs";
@@ -441,6 +441,197 @@ export const tests = {
     }
   },
 };
+
+/** 用真实帧编码追加一个节点和一条已结算的旧边，基线不变。 */
+function appendAttempt(dir, { handoff = false, extra = false } = {}) {
+  const text = nodeFs.readFileSync(nodePath.join(dir, "graph.json"), "utf8");
+  const g = fromJSON(text);
+  const node = addUserNode(g, { seq: g.order.length + 1, text: "增量中的用户节点" });
+  function settleAttempt() {
+    const id = addEdge(g, { from: node.id, intent: "旧尝试", action: "bash(x)" });
+    g.edges[id].ts = NOW - DANGLING_STALE_MS - 1;
+    settleEdge(g, id, { result: "failure", verify: { kind: "exit", summary: "exit 1" } });
+    return id;
+  }
+  const id = settleAttempt();
+  const extraId = extra ? settleAttempt() : null;
+  if (handoff) g.historyHandoffs = [{ edgeId: id }];
+  const frame = encodeDeltaFrame(sha256(text).slice(0, 16), deltaFromDirty(g));
+  nodeFs.writeFileSync(nodePath.join(dir, DELTA_NAME), frame);
+  return { id, extraId, nodeId: node.id, frame };
+}
+
+function withMigrationFixture(run) {
+  const tmp = tmpRoot("replay");
+  try {
+    const root = nodePath.join(tmp, "sessions");
+    const sessionId = "sess-replay";
+    const { dir } = makeSessionDir(root, sessionId, () => createGraph({ sessionId }));
+    const opts = { now: NOW, backupRoot: nodePath.join(tmp, "backups"), maxAgeMs: 0 };
+    run({
+      root, dir, sessionId, opts,
+      graph: nodePath.join(dir, "graph.json"), delta: nodePath.join(dir, DELTA_NAME),
+      index: nodePath.join(dir, "index.md"), sidecar: nodePath.join(dir, SIDECAR_NAME),
+    });
+  } finally {
+    nodeFs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+Object.assign(tests, {
+  "迁移基于已重放的图估算大小，校验备份 delta，回滚逐字恢复"(t) {
+    withMigrationFixture(({ root, dir, graph, opts, sessionId }) => {
+      const attempt = appendAttempt(dir);
+      const before = hashTree(root);
+      const dry = dryRun(root, opts);
+      t.eq(hashTree(root), before);
+      const result = apply(root, opts);
+      t.eq(result.archived, 1);
+      t.eq(dry.graphBytesAfter, nodeFs.statSync(graph).size);
+      t.eq(dry.deltaBytes, result.deltaBytes);
+      const check = () => verify(root, { now: NOW, backupDir: result.backupDir });
+      t.eq(check().ok, true);
+      t.eq(check().samples, [{ session: sessionId, edge: attempt.id, identical: true }]);
+      const backupDelta = nodePath.join(result.backupDir, sessionId, DELTA_NAME);
+      nodeFs.appendFileSync(backupDelta, "broken");
+      t.eq(check().ok, false, "备份 delta 损坏不能跳过验证");
+      nodeFs.writeFileSync(backupDelta, attempt.frame);
+      rollback(result.backupDir);
+      t.eq(hashTree(root), before);
+    });
+  },
+
+  "跨批归档分别对照旧 sidecar 和备份图，旧边丢失或字段变化均报错"(t) {
+    withMigrationFixture(({ root, dir, opts, sidecar }) => {
+      const first = appendAttempt(dir);
+      apply(root, { ...opts, stamp: new Date(NOW) });
+      const second = appendAttempt(dir);
+      const result = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      const check = () => verify(root, { now: NOW, backupDir: result.backupDir });
+      const verified = check();
+      t.ok(verified.ok, verified.problems.join(" / "));
+      t.eq(verified.samples.map((s) => s.edge).sort(), [first.id, second.id]);
+      const sc = JSON.parse(nodeFs.readFileSync(sidecar, "utf8"));
+      sc.edges[0].action = "changed";
+      nodeFs.writeFileSync(sidecar, JSON.stringify(sc));
+      t.eq(check().ok, false);
+      sc.edges.shift();
+      nodeFs.writeFileSync(sidecar, JSON.stringify(sc));
+      t.eq(check().ok, false);
+    });
+  },
+
+  "回灌后同 ID 再归档以本批图为准，来源会话不符时保留原文件"(t) {
+    withMigrationFixture(({ root, dir, graph, opts, sidecar }) => {
+      const { id } = appendAttempt(dir);
+      apply(root, { ...opts, stamp: new Date(NOW) });
+      mergeSidecar(dir, { ...opts, apply: true });
+      const g = fromJSON(nodeFs.readFileSync(graph, "utf8"));
+      g.edges[id].intent = "本批修改";
+      nodeFs.writeFileSync(graph, toJSON(g));
+      const prior = JSON.parse(nodeFs.readFileSync(sidecar, "utf8"));
+      nodeFs.writeFileSync(sidecar, JSON.stringify({ ...prior, sessionId: "other" }));
+      const before = hashTree(root);
+      t.eq(apply(root, { ...opts, stamp: new Date(NOW + 1) }).badGraphs.length, 1);
+      t.eq(hashTree(root), before);
+      nodeFs.writeFileSync(sidecar, JSON.stringify(prior));
+      const result = apply(root, { ...opts, stamp: new Date(NOW + 2) });
+      const check = () => verify(root, { now: NOW, backupDir: result.backupDir });
+      t.eq(check().ok, true);
+      nodeFs.writeFileSync(sidecar, JSON.stringify(prior));
+      t.eq(check().ok, false, "同 ID 的旧边不能替代本批边");
+    });
+  },
+
+  "基线与 delta 交接中的旧已结算边保留，交接解除后可归档"(t) {
+    withMigrationFixture(({ root, dir, graph, opts }) => {
+      appendAttempt(dir, { handoff: true });
+      t.eq(dryRun(root, opts).residue, 0);
+      const initial = apply(root, { ...opts, stamp: new Date(NOW) });
+      t.eq(initial.archived, 0);
+      t.eq(verify(root, { now: NOW, backupDir: initial.backupDir }).ok, true);
+      const kept = appendAttempt(dir, { handoff: true, extra: true });
+      const next = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      t.eq(next.perSession[0].archivedIds, [kept.extraId]);
+      const committed = fromJSON(nodeFs.readFileSync(graph, "utf8"));
+      t.eq(committed.historyHandoffs, [{ edgeId: kept.id }]);
+      t.ok(committed.edges[kept.id]);
+      t.eq(planSession(committed, opts).residue.length, 0);
+      t.eq(verify(root, { now: NOW, backupDir: next.backupDir }).ok, true);
+      delete committed.historyHandoffs;
+      t.eq(planSession(committed, opts).residue.map((edge) => edge.id), [kept.id]);
+    });
+  },
+
+  "清理旧帧保留当前基线有效前缀，旧帧后的坏尾也禁止清理"(t) {
+    withMigrationFixture(({ root, dir, delta, opts }) => {
+      const { frame } = appendAttempt(dir, { handoff: true });
+      const stale = encodeDeltaFrame("0000000000000000", { v: 1, scalars: { historyHandoffs: [] } });
+      nodeFs.writeFileSync(delta, frame + stale + "bad tail");
+      const before = hashTree(root);
+      t.eq(apply(root, { ...opts, stamp: new Date(NOW) }).badGraphs.length, 1);
+      t.eq(hashTree(root), before);
+      nodeFs.writeFileSync(delta, frame + stale + stale);
+      const retry = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      t.eq(retry.badGraphs, []);
+      t.eq(retry.archived, 0);
+      t.eq(nodeFs.readFileSync(delta, "utf8"), frame);
+    });
+  },
+
+  "回灌先备份原始 delta，备份失败时保持会话原样"(t) {
+    withMigrationFixture(({ root, dir, graph, delta, opts, sessionId }) => {
+      appendAttempt(dir);
+      apply(root, opts);
+      const attempt = appendAttempt(dir);
+      const before = hashTree(root);
+      const stamp = new Date(NOW);
+      const dest = nodePath.join(opts.backupRoot, `merge-${stamp.toISOString().replace(/[:.]/g, "-")}`, sessionId);
+      nodeFs.mkdirSync(nodePath.join(dest, DELTA_NAME), { recursive: true });
+      let failed = false;
+      try { failed = !mergeSidecar(dir, { ...opts, apply: true, stamp }).ok; } catch { failed = true; }
+      t.ok(failed, "模拟目标不可写必须失败");
+      t.eq(hashTree(root), before);
+      const result = mergeSidecar(dir, { ...opts, apply: true });
+      t.ok(result.ok);
+      t.eq(nodeFs.readFileSync(nodePath.join(result.backupDir, DELTA_NAME), "utf8"), attempt.frame);
+      t.ok(fromJSON(nodeFs.readFileSync(graph, "utf8")).nodes[attempt.nodeId]);
+      t.eq(nodeFs.existsSync(delta), false);
+    });
+  },
+
+  "归档和回灌在替换基线后中断，重试清旧帧并修复索引，坏尾不动"(t) {
+    withMigrationFixture(({ root, dir, graph, delta, index, opts }) => {
+      const first = appendAttempt(dir);
+      apply(root, { ...opts, stamp: new Date(NOW) });
+      nodeFs.writeFileSync(delta, first.frame);
+      nodeFs.writeFileSync(index, "old index");
+      const before = hashTree(root);
+      t.eq(dryRun(root, opts).badGraphs, []);
+      t.eq(hashTree(root), before);
+      const retry = apply(root, { ...opts, stamp: new Date(NOW + 1) });
+      t.eq(retry.archived, 0);
+      t.eq(nodeFs.existsSync(delta), false);
+      t.eq(nodeFs.readFileSync(index, "utf8"), renderIndexMd(fromJSON(nodeFs.readFileSync(graph, "utf8"))));
+      t.eq(verify(root, { now: NOW, backupDir: retry.backupDir }).ok, true);
+
+      const second = appendAttempt(dir);
+      mergeSidecar(dir, { ...opts, apply: true, stamp: new Date(NOW) });
+      nodeFs.writeFileSync(delta, second.frame);
+      nodeFs.writeFileSync(index, "old index");
+      const merge = mergeSidecar(dir, { ...opts, apply: true, stamp: new Date(NOW + 1) });
+      t.ok(merge.ok && merge.indexRebuilt && merge.merged === 0);
+      t.eq(nodeFs.readFileSync(nodePath.join(merge.backupDir, DELTA_NAME), "utf8"), second.frame);
+      t.eq(nodeFs.existsSync(delta), false);
+      t.eq(nodeFs.readFileSync(index, "utf8"), renderIndexMd(fromJSON(nodeFs.readFileSync(graph, "utf8"))));
+      nodeFs.writeFileSync(delta, "broken");
+      const damaged = hashTree(root);
+      t.eq(apply(root, opts).badGraphs.length, 1);
+      t.eq(mergeSidecar(dir, { ...opts, apply: true }).ok, false);
+      t.eq(hashTree(root), damaged);
+    });
+  },
+});
 
 /* ═════════════ P6C-MERGE（task-155）：sidecar 回灌 ═════════════ */
 
