@@ -626,6 +626,8 @@ function mergePartialDirectFields(blockText, idIndent, updates, keyIndent = idIn
       const existingResult = directFieldNodes(lines, fieldIndent);
       if (existingResult.incomplete === true) return { text: blockText, incomplete: true };
       const target = existingResult.nodes.get(key);
+      // 首字段与序列标记共用一行，保留源块的缩进、短横线及其后的空白。
+      if (target?.start === 0) adjusted[0] = lines[0].slice(0, fieldIndent) + adjusted[0].slice(fieldIndent);
       if (target !== undefined) lines.splice(target.start, target.end - target.start, ...adjusted);
       else lines.push(...adjusted);
     }

@@ -732,10 +732,34 @@ export function patchEngineBlockConfigRaw(parsed, patch) {
 /** 解码单/双引号 YAML 标量；无法完整解码时返回 null（保守不改写）。 */
 function decodeYamlQuotedValue(quote, raw) {
   const body = raw.slice(1, -1);
-  if (quote === "'") return body.replace(/''/g, "'");
   let out = "";
   for (let i = 0; i < body.length; i += 1) {
     const ch = body[i];
+    if (ch === " " || ch === "\t") {
+      const start = i;
+      while (body[i + 1] === " " || body[i + 1] === "\t") i += 1;
+      if (body[i + 1] !== "\n") out += body.slice(start, i + 1);
+      continue;
+    }
+    const continued = quote === '"' && ch === "\\" && body[i + 1] === "\n";
+    if (ch === "\n" || continued) {
+      // 普通折行变为空格，双引号内未转义的反斜杠消去该换行；额外空行仍保留为换行。
+      if (continued) i += 1;
+      let emptyLines = 0;
+      while (true) {
+        while (body[i + 1] === " " || body[i + 1] === "\t") i += 1;
+        if (body[i + 1] !== "\n") break;
+        emptyLines += 1;
+        i += 1;
+      }
+      out += emptyLines > 0 ? "\n".repeat(emptyLines) : continued ? "" : " ";
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && body[i + 1] === "'") i += 1;
+      out += ch;
+      continue;
+    }
     if (ch !== "\\") { out += ch; continue; }
     const esc = body[i + 1];
     const simple = { '"': '"', "\\": "\\", "/": "/", n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", "0": "\0", a: "\x07", v: "\x0b", e: "\x1b", " ": " ", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
@@ -829,7 +853,9 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
       const tail = text.slice(k + 1);
       if (!/^[ \t]*(?:#.*)?$/.test(tail)) return { status: "error" };
       const comment = /^[ \t]*#/.test(tail) ? ` ${tail.trim()}` : "";
-      const scalarText = scanLine === i ? quoted.slice(0, k + 1) : text.slice(0, k + 1);
+      const scalarText = scanLine === i
+        ? quoted.slice(0, k + 1)
+        : [quoted, ...lines.slice(i + 1, scanLine), text.slice(0, k + 1)].join("\n");
       const decoded = decodeYamlQuotedValue(quote, scalarText);
       // 只迁移值严格等于旧入口 dsh-gokifu-compact 的 name；其它模块名与已迁移项原样保留。
       if (decoded !== PKG_NAME) return { status: "none" };
