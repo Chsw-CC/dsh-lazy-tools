@@ -606,7 +606,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const known = this.#workspaceRegistry()?.archivedSessionIds;
       if (Array.isArray(known)) {
         this.archivedIds = new Set(known.map(String));
-        this.everArchived = new Set(this.archivedIds);
+        this.everArchived = new Set([...this.archivedIds].filter(id => !this.constructor.pendingArchive?.(id)));
         this.archivedBaselineKnown = true;
       }
     } catch {
@@ -2672,11 +2672,25 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const baselineKnown = this.archivedBaselineKnown;
     const previous = this.archivedIds;
     this.archivedIds = new Set(current);
-    for (const id of current) this.everArchived.add(id);
     // 这一条载荷就是写入后的权威快照 ⇒ 从下一条起，差分是准的。
     if (parsed.trusted) this.archivedBaselineKnown = true;
     // ★ C328：差分逻辑也是纯函数（`newlyArchived`），这里只做副作用
     for (const id of newlyArchived(previous, current)) {
+      const decision = this.constructor.pendingArchive?.(id);
+      if (decision) {
+        // Do not block domain/changed: the host must finish the write before
+        // mode-copy can verify it. A reverted archive incurs no closeout debt.
+        void decision.then(accepted => {
+          if (accepted && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown);
+        }).catch(error => this.ctx.logger?.warn?.(`chess-context: 归档复核失败：${String(error)}`));
+      } else {
+        this.#confirmedArchive(id, baselineKnown);
+      }
+    }
+  }
+
+  #confirmedArchive(id, baselineKnown) {
+      this.everArchived.add(id);
       // 只对**本进程真的处理过事件**的会话收尾；基线可信时才放纵到宿主 store 里的 live 会话。
       // 历史归档（启动前就归档了）既没有事件流也没有会话对象，硬做只会白花一次模型调用。
       // ★ C659：`sessionRefs` 在冷图回收时会被删掉（那是重引用）。这里补一条「本进程见过它」的
@@ -2684,7 +2698,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       //   修复引进的回归，必须堵上。
       const seenHere = this.sessionRefs.has(id) || this.seenIds.has(id);
       const session = this.sessionRefs.get(id) ?? (baselineKnown || seenHere ? this.#sessionRef(id) : null);
-      if (!session) continue;
+      if (!session) return;
       // ★ C656：归档 = 这个会话**确定不活跃**（宿主只拒 pre-step，它不是"在跑"）。
       //   与 session/disposed 同源：不清活跃表的话，最后一条状态若是 running 就永远回收不掉。
       try {
@@ -2693,7 +2707,6 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         /* 活跃性表坏掉不许影响收尾 */
       }
       this.#closeout(session, "archive");
-    }
   }
 
   /** 把「agent 或 session」统一成 compactIfNeeded 能吃的形状（测试桩接收 {session}）。 */

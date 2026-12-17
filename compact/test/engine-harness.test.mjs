@@ -2177,6 +2177,31 @@ tests["C222 K-2 已否决：工具结果清理不许挪到每一步（只在 ove
   const ledgerBody = src.slice(start, end);
   if (ledgerBody.includes("pruneSession")) throw new Error("每步注入路径里不许清理工具结果（K-2 已否决）");
 };
+tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后只收尾一次"] = async () => {
+  const { Engine, graphDir } = await load();
+  for (const accepted of [false, true]) {
+    const id = `mode-archive-${accepted}`;
+    let finish;
+    const decision = new Promise(resolve => { finish = resolve; });
+    class Embedded extends Engine {
+      static pendingArchive(key) { if (key === id) return decision; }
+    }
+    const ctx = makeCtx({ measureTotal: () => 300_000 });
+    const engine = new Embedded(ctx, { graphDir: nodePath.join(graphDir, id), auto: false, growthFloorTokens: 0, minFoldTokens: 0, retainRatio: 0.1, closeoutMinEvents: 5 });
+    const session = await p22Session(ctx, id);
+    await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+    const archived = { domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: [id] } };
+    await ctx.emitRaw("domain/changed", archived);
+    await ctx.emitRaw("domain/changed", archived);
+    if (engine.everArchived.has(id) || engine.closedOutAt.has(id)) throw new Error("未确认就开始收尾");
+    // A failed undo can leave the durable archive present. It is not consent.
+    finish(accepted);
+    await decision;
+    if (engine.everArchived.has(id) !== accepted || engine.closedOutAt.has(id) !== accepted) throw new Error("未遵从最终归档决定");
+    for (let i = 0; accepted && i < 40 && !engine.compactCalls?.length; i++) await new Promise(r => setTimeout(r, 20));
+    if ((engine.compactCalls?.length ?? 0) !== Number(accepted)) throw new Error("归档模型调用次数有误");
+  }
+};
 tests["C216 GUI 归档不发 session/disposed：必须认 workspace 域的 durable 写入（domain/changed）"] = async () => {
   const { Engine, graphDir } = await load();
   const dir = nodePath.join(graphDir, "c216-archive");

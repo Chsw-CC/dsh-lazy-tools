@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import { copySessionToMode, listModes, registerModeCopyCommand } from '../lib/mode-copy.js'
 import { registerModeRoutes } from '../lib/mode-routes.js'
+import { pendingArchive } from '../lib/archive-confirm.js'
 
 const sourceEvents = [
   { type: 'turn/start', seq: 0, time: 1, data: { turn: 0 } },
@@ -342,6 +343,22 @@ test('falls back to a read-only SessionData open and forks the persisted cut', a
   const fork = host.calls.find(call => call[0] === 'fork')
   assert.equal(fork[2].at, 2)
   assert.ok(host.calls.some(call => call[0] === 'sourceData.close'))
+})
+
+test('embedded closeout waits for the final archive decision, including failed undo', async () => {
+  for (const scenario of ['success', 'changed', 'undo', 'write']) {
+    let decision
+    const host = makeHost({ duringArchive(data) {
+      decision = pendingArchive('session-old')
+      if (scenario === 'write') throw new Error('write failed')
+      if (scenario !== 'success') data.seq++
+    } })
+    if (scenario === 'undo') host.registry.unarchiveSession = async () => { throw new Error('undo failed') }
+    const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
+    assert.equal(await decision, scenario === 'success')
+    assert.equal(result.archived, await decision)
+    assert.equal(pendingArchive('session-old'), undefined)
+  }
 })
 
 test('direct archive refuses a changed source, prior archive or missing rollback', async () => {
