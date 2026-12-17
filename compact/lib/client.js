@@ -513,7 +513,7 @@ const h = React.createElement;
     function mergeBackfill(acc, batch) {
       if (!batch || typeof batch !== "object") return acc;
       if (acc === null) return { ...batch, results: Array.isArray(batch.results) ? [...batch.results] : [] };
-      if (batch.ok === false) return { ...acc, error: batch.error ?? batch.code ?? "补账失败" };
+      if (batch.ok === false) return { ...acc, ok: false, error: batch.error ?? batch.code ?? "补账失败" };
       return {
         ...acc,
         ok: acc.ok !== false && batch.ok !== false,
@@ -543,16 +543,37 @@ const h = React.createElement;
       };
     }
 
+    // 归档回执独立于折叠结果。只提示用户核对，不追发可能覆盖置顶或启用操作的请求。
+    function archiveWarnings(results) {
+      const lines = [];
+      for (const row of results) {
+        let message;
+        switch (row?.archiveStatus) {
+          case "unarchive-pending": message = "取消归档超时，会话可能稍后变为未归档，请核对"; break;
+          case "restore-pending": message = "还原归档仍在等待确认，请稍后核对"; break;
+          case "restore-failed": message = "还原归档失败，请核对会话状态"; break;
+          default: continue;
+        }
+        const reason = typeof row.archiveError === "string" && row.archiveError ? ` · ${row.archiveError.slice(0, 100)}` : "";
+        lines.push(`⚠ ${String(row.sessionId ?? row.id ?? "").slice(0, 18)} · ${message}${reason}`);
+      }
+      return lines;
+    }
+
     function backfillLines(data) {
       if (!data || typeof data !== "object") return [];
-      if (typeof data.error === "string" && data.error !== "") return [`失败：${data.error}`];
+      const results = Array.isArray(data.results) ? data.results : [];
+      const warnings = archiveWarnings(results);
+      const error = typeof data.error === "string" && data.error !== "" ? `失败：${data.error}` : null;
+      if (error && !results.length) return [error];
       if (data.subagent === true || data.dispatched === true || typeof data.childId === "string") {
-        if (data.dispatched !== true) return [typeof data.report === "string" && data.report !== "" ? data.report : "本次没有派生补折子代理"];
+        if (error) return [error, ...warnings];
+        if (data.dispatched !== true) return [typeof data.report === "string" && data.report !== "" ? data.report : "本次没有派生补折子代理", ...warnings];
         const id = String(data.childId ?? "未知");
         const provider = typeof data.provider === "string" && data.provider !== "" ? data.provider : "当前 provider";
         const model = typeof data.model === "string" && data.model !== "" ? data.model : "当前 model";
         const head = data.ok === true ? `补折子代理 ${id} 已完成 · ${provider}/${model}` : `补折子代理 ${id} 未确认成功 · ${provider}/${model}`;
-        return typeof data.report === "string" && data.report !== "" ? [head, data.report] : [head];
+        return typeof data.report === "string" && data.report !== "" ? [head, data.report, ...warnings] : [head, ...warnings];
       }
       if (data.dryRun === true) {
         const items = Array.isArray(data.items) ? data.items : [];
@@ -611,9 +632,9 @@ const h = React.createElement;
       // ★ C259：本次只处理了前 N 个（服务端按 limit 截断）⇒ 明确告诉用户"还剩多少"
       const rest = Number.isFinite(Number(data.due)) ? Math.max(0, Number(data.due) - (Number(data.total) || 0)) : 0;
       const restLine = rest > 0 ? `还有 ${fmt(rest)} 个没补 —— 再点一次「开始补账」继续` : null;
-      const failed = (Array.isArray(data.results) ? data.results : []).filter((r) => r && r.ok !== true && r.skipped === undefined);
-      if (failed.length === 0) return restLine === null ? [head] : [head, restLine];
-      const lines = [head];
+      const failed = results.filter((r) => r && r.ok !== true && r.skipped === undefined && r.archiveStatus !== "unarchive-pending");
+      const lines = [head, ...warnings];
+      if (error) lines.push(error);
       for (const r of failed.slice(0, 5)) {
         lines.push(`✗ ${String(r.sessionId ?? "").slice(0, 18)} · ${String(r.error ?? "未知原因").slice(0, 80)}`);
       }
@@ -1559,6 +1580,7 @@ const h = React.createElement;
        */
       const runBackfill = useCallback(async (dryRun) => {
         setBackfillBusy(true);
+        let acc = null;
         try {
           // ★ C259：真跑时**按批**（每次最多 5 个）—— 单个 HTTP 请求里塞 12 个会话要挂 3 分钟，
           //   浏览器/宿主任何一侧超时都会让用户以为失败了（而服务端其实还在跑）。
@@ -1576,7 +1598,6 @@ const h = React.createElement;
           // ★ C263：一次点击**自动跑多批**（每批仍 ≤3 个 / ≤4.5 分钟），最多 8 批（= 24 个会话）。
           //   为什么不再让用户每批点一次：12 个欠账要点 4 次，中间还得盯着；而每批本身已经很有界。
           //   任何一批报错就停（不带着错继续跑），已补的部分照常显示。
-          let acc = null;
           for (let i = 0; i < 8; i += 1) {
             const batch = await callApi("backfill", { limit: 3, perItemMs: 120_000 });
             acc = mergeBackfill(acc, batch);
@@ -1585,7 +1606,7 @@ const h = React.createElement;
             if (acc?.ok === false || !(rest > 0)) break;
           }
         } catch (e) {
-          setBackfill({ error: String(e?.message ?? e) });
+          setBackfill(mergeBackfill(acc, { ok: false, error: String(e?.message ?? e) }));
         } finally {
           setBackfillBusy(false);
         }
@@ -1814,7 +1835,8 @@ const h = React.createElement;
             title: "补折：点一下派一个子代理",
             onClick: () => { void runBackfillSubagent(); },
           }, backfillBusy ? "补折中…" : "开始补账")),
-        h("div", { style: styles.simpleLine }, backfillText[0] ?? "—"));
+        ...(backfillText.length ? backfillText : ["—"]).map((line, index) =>
+          h("div", { key: index, style: styles.simpleLine }, line)));
 
       // 唯一信息注册表：三张主卡 + 活跃会话/更新单行 + 补账，防止「定义了却漏摆」。
       const rightColumn = [statusCard, todayCard, foldListCard, backfillCard, latestCard, updateCard].filter((node) => node !== null);

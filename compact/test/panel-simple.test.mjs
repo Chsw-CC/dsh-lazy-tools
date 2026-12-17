@@ -256,6 +256,50 @@ export const tests = {
     );
   },
 
+  "归档异常独立展示，折叠成功、取消超时及后续批次失败均保留明细": async (t) => {
+    const panel = panelRenderer();
+    const report = {
+      ok: true, total: 4, done: 3, folded: 3, failed: 1,
+      results: [
+        { sessionId: "pinned", ok: true, archiveStatus: "restore-failed", archiveError: "会话已被置顶，跳过归档" },
+        { sessionId: "waiting", ok: true, archiveStatus: "restore-pending" },
+        { sessionId: "late", ok: false, archiveStatus: "unarchive-pending", error: "timeout" },
+        { sessionId: "normal", ok: true, archiveStatus: "restored" },
+      ],
+    };
+    const previousFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return { ok: true, status: 200, text: async () => JSON.stringify(report) };
+    };
+    try {
+      const card = backfillCard(panel.runtime.tree());
+      findAll(card, (node) => node.props?.["data-backfill-subagent"] === "true")[0].props.onClick();
+      await new Promise((resolve) => setImmediate(resolve));
+      panel.runtime.render(panel.T.Page);
+      const text = textOf(backfillCard(panel.runtime.tree()));
+      t.includes(text, "补完 3 / 4（真折叠 3；失败 1）");
+      t.includes(text, "pinned · 还原归档失败");
+      t.includes(text, "会话已被置顶");
+      t.includes(text, "waiting · 还原归档仍在等待确认");
+      t.includes(text, "late · 取消归档超时，会话可能稍后变为未归档");
+      t.eq(text.includes("normal"), false);
+      t.eq(calls, 1, "不补发归档请求");
+      const merged = T.mergeBackfill(report, { ok: false, error: "下一批失败" });
+      t.eq(merged.ok, false);
+      const lines = T.backfillLines(merged).join("\n");
+      t.includes(lines, "下一批失败");
+      t.includes(lines, "pinned · 还原归档失败");
+      t.includes(lines, "真折叠 3");
+      const child = T.backfillLines({ ...report, subagent: true, dispatched: true, childId: "child" });
+      t.includes(child.join("\n"), "waiting · 还原归档仍在等待确认");
+    } finally {
+      if (previousFetch === undefined) delete globalThis.fetch;
+      else globalThis.fetch = previousFetch;
+    }
+  },
+
   "⑤ T89：补折真实兄弟顺序在最近活跃/更新之前，按钮 action 与模型绑定不变": async (t) => {
     const models = { providers: [{ provider: "fixture", name: "Fixture", models: [{ id: "model-128k", name: "Model 128K", contextWindow: 128000 }] }] };
     const panel = panelRenderer(undefined, undefined, null, null, models);

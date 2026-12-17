@@ -17,6 +17,34 @@ import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
 const COMPACT_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const BUNDLE_ROOT = nodePath.dirname(COMPACT_ROOT);
+
+// doctor 可能由另一份独立版执行。只比对已知安装目录的指纹，不按戳中提供的路径遍历磁盘。
+function installId(root) {
+  try {
+    return nodeCrypto.createHash("sha256").update(nodeFs.realpathSync(root)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+/** 旧戳沿用独立版口径。内置版必须能定位到写戳的安装，才可比较。 */
+export function diskBuildForStamp(stamp, profileDir) {
+  if (stamp?.bundled !== undefined && typeof stamp.bundled !== "boolean") return null;
+  const bundled = stamp?.bundled === true;
+  let root = COMPACT_ROOT;
+  if (bundled) {
+    if (!stamp.installId) return null;
+    const candidates = [BUNDLE_ROOT];
+    if (profileDir) candidates.push(nodePath.join(profileDir, "node_modules", "@chsw", "dsh-lazy-tools"));
+    root = candidates.find((dir) => installId(dir) === stamp.installId);
+    if (!root) return null;
+  }
+  const version = repoVersion(root);
+  const buildId = repoBuildId(root, { bundled });
+  if (typeof version !== "string" || !version || version === "unknown" || buildId === "unknown") return null;
+  return { version, buildId };
+}
 
 /** 入口所属包的版本。独立版使用 compact 自己的清单。 */
 export function repoVersion(root = COMPACT_ROOT) {
@@ -92,13 +120,15 @@ export function writeBuildStamp({ dir, bundled = false, version, buildId, now = 
     // 只写**绝对路径**：相对路径会把 build.json 落到当前工作目录（实测：测试跑出了 test/build.json）。
     // 诊断设施宁可少写，也不许在仓库/测试目录里留垃圾。
     if (!nodePath.isAbsolute(dir)) return { ok: false, error: "not-absolute" };
-    const root = bundled ? nodePath.dirname(COMPACT_ROOT) : COMPACT_ROOT;
+    const root = bundled ? BUNDLE_ROOT : COMPACT_ROOT;
     if (version === undefined) version = repoVersion(root);
     if (buildId === undefined) buildId = repoBuildId(root, { bundled });
     const file = buildStampPath(dir);
     nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
     const tmp = `${file}.tmp-${pid}`;
-    nodeFs.writeFileSync(tmp, JSON.stringify({ schema: "gokifu/build-stamp/v1", version, buildId, startedAt: now, pid }, void 0, 2) + String.fromCharCode(10), "utf8");
+    const stamp = { schema: "gokifu/build-stamp/v1", bundled, version, buildId, startedAt: now, pid };
+    if (bundled) stamp.installId = installId(root);
+    nodeFs.writeFileSync(tmp, JSON.stringify(stamp, void 0, 2) + String.fromCharCode(10), "utf8");
     nodeFs.renameSync(tmp, file);
     return { ok: true, path: file };
   } catch (error) {

@@ -16,7 +16,8 @@ import nodeFs from "node:fs";
 import os from "node:os";
 import nodeOs from "node:os";
 import nodePath from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildStampPath, readBuildStamp, writeBuildStamp } from "../src/rooms/build-stamp.mjs";
 import { createGraph, addUserNodeId, addAgentNode, addEdge, settleEdge, toJSON } from "./graph-fixtures.mjs";
 import { encodeDeltaFrame, sha } from "../src/rooms/kifu-model.mjs";
 
@@ -96,6 +97,58 @@ function runDoctor(home) {
     find: (prefix) => payload.checks.find((c) => String(c.name).startsWith(prefix)),
   };
 }
+
+tests["运行实例按分发模式比对，独立版旧戳仍可读"] = (t) => {
+  const home = makeHome();
+  const dir = nodePath.join(home, "chess-context");
+  try {
+    for (const bundled of [false, true]) {
+      t.ok(writeBuildStamp({ dir, bundled }).ok);
+      t.eq(readBuildStamp(dir).bundled, bundled);
+      const row = runDoctor(home).find("运行实例版本");
+      t.eq(row.status, "ok", row.detail);
+      if (!bundled) {
+        const legacy = readBuildStamp(dir);
+        delete legacy.bundled;
+        nodeFs.writeFileSync(buildStampPath(dir), JSON.stringify(legacy));
+        t.eq(runDoctor(home).find("运行实例版本").status, "ok");
+      }
+    }
+    t.ok(writeBuildStamp({ dir, bundled: true, buildId: "unknown" }).ok);
+    t.includes(runDoctor(home).find("运行实例版本").detail, "不可比较");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
+
+tests["从独立版诊断已安装的内置版，仅在对应安装可读且内容变化时提示重启"] = async (t) => {
+  const home = makeHome();
+  const root = nodePath.join(home, "profiles", "desktop", "node_modules", "@chsw", "dsh-lazy-tools");
+  const src = nodePath.join(root, "compact", "src");
+  const file = nodePath.join(src, "rooms", "build-stamp.mjs");
+  try {
+    nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true });
+    nodeFs.copyFileSync(nodePath.join(REPO, "src", "rooms", "build-stamp.mjs"), file);
+    nodeFs.writeFileSync(nodePath.join(root, "package.json"), JSON.stringify({ version: "2.3.4" }));
+    const engine = nodePath.join(src, "engine.mjs");
+    nodeFs.writeFileSync(engine, "export default class Engine {}");
+    const packed = await import(pathToFileURL(file).href);
+    t.ok(packed.writeBuildStamp({ dir: nodePath.join(home, "chess-context"), bundled: true }).ok);
+    const row = () => runDoctor(home).find("运行实例版本");
+    t.eq(row().status, "ok");
+    nodeFs.appendFileSync(engine, "\n// changed");
+    const stale = row();
+    t.eq(stale.status, "warn");
+    t.includes(stale.detail, "磁盘代码已变");
+    nodeFs.renameSync(root, `${root}-moved`);
+    const missing = row();
+    t.eq(missing.status, "warn");
+    t.includes(missing.detail, "不可比较");
+    t.eq(missing.detail.includes("重启"), false);
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
 
 tests["C652 import 不打印也不改退出码；直接执行仍输出 JSON 并保留错误退出码"] = (t) => {
   const home = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "gokifu-doctor-empty-"));
