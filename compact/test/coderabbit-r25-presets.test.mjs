@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildOverrideRows, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { parseEngineBlock, patchEngineBlockConfigRaw, replaceEngineBlockRaw, rewriteEngineNamesDetailed } from "../src/rooms/preset-format.mjs";
-import { extractForeignRows, healHomePatch, otherProfilesDefiningPresetUnderHome, planHomePatch, splitTopLevelBlocks } from "../src/rooms/user-patch.mjs";
+import { extractForeignRows, healHomePatch, otherProfilesDefiningPresetUnderHome, planHomePatch, presetRowsNeedingHomeLayer, splitTopLevelBlocks, swapCompactionMemberWithReport } from "../src/rooms/user-patch.mjs";
 
 export const tests = {};
 
@@ -258,4 +258,70 @@ tests["R25 仅迁移完整解码后与旧包名严格相同的 YAML 多行标量
     t.eq(result.ok, true);
     t.eq(result.changed, false, value);
   }
+};
+
+tests["块标量迁移保留截尾、显式缩进和正文空白语义"] = (t) => {
+  const old = "dsh-gokifu-compact";
+  const start = "- id: gokifu-compact\n  name: &eng ";
+  const suffix = "\n  config: {}\n";
+  const scalar = (header, body = `    ${old}`) => `${start}${header} # keep\n${body}${suffix}`;
+  for (const header of ["|", ">", "|+", ">+2", "|2", "|0-", "|--"]) {
+    t.eq(rewriteEngineNamesDetailed(scalar(header)).changed, false, header);
+  }
+  for (const body of [`     ${old}`, `   ${old}`, `    ${old} `, `    ${old}\t`, `\n    ${old}`, `    ${old}\n     `, `    ${old}\n    # data`]) {
+    t.eq(rewriteEngineNamesDetailed(scalar("|2-", body)).changed, false, JSON.stringify(body));
+  }
+  for (const header of ["|-", ">-", "|2-", ">-2"]) {
+    t.eq(rewriteEngineNamesDetailed(scalar(header).replaceAll("\n", "\r\n")).text, `${start}'${old}/engine' # keep${suffix}`, header);
+  }
+  const separated = (header) => `${start}# anchor\n    ${header}\n    ${old}${suffix}`;
+  t.eq(rewriteEngineNamesDetailed(separated("|")).changed, false);
+  t.eq(rewriteEngineNamesDetailed(separated("|-")).text, `${start}'${old}/engine' # anchor${suffix}`);
+  t.eq(rewriteEngineNamesDetailed(`${start}|\n    ${old}`).text, `${start}'${old}/engine'`);
+  t.eq(rewriteEngineNamesDetailed(`${start}|-\n    ${old}\n`).text, `${start}'${old}/engine'\n`);
+};
+
+tests["自愈同时替换两个子组的原生成员，保留锚点、标签、转义键和注释"] = (t) => {
+  const group = (id, fields) => `      - id: ${id}\n        group: true\n        config:\n          - ${fields}\n`;
+  const plain = "id: compaction-basic\n            name: '@deepseek-ai/dsh-compaction-basic'";
+  const base = native.slice(0, native.indexOf("      - id:")) + group("a", plain);
+  const name = "\n            name: !!str &engine '@deepseek-ai/dsh-compaction-basic' # name";
+  for (const [key, value] of [["id", "compaction-basic"], ['"\\x69d"', '"compaction-\\u0062asic"']]) {
+    const fields = `${key}: &basic ${value} # id${name}`;
+    const rows = presetRowsNeedingHomeLayer(base + group("b", fields));
+    t.eq(rows.length, 1);
+    t.eq(rows[0].text, (base + group("b", `${key}: &basic gokifu-compact # id${name}`))
+      .replace("id: compaction-basic", "id: gokifu-compact").replaceAll("@deepseek-ai/dsh-compaction-basic", "dsh-gokifu-compact/engine"));
+  }
+  const prior = planHomePatch(base, "").next;
+  for (const fields of ["id: &basic compaction-basic", "id: &basic compaction-basic\n            name: other", `id: &basic |-\n              compaction-basic${name}`]) {
+    const plan = planHomePatch(base + group("b", fields), prior);
+    t.eq(plan.selfHealFailures.map((item) => item.id), ["preset-x"]);
+    t.eq(plan.next, prior);
+  }
+  const fragment = swapCompactionMemberWithReport(["- id: compaction-basic", "  name: '@deepseek-ai/dsh-compaction-basic'", "- id: &basic compaction-basic"]);
+  t.eq(fragment.failed, true);
+  t.eq(fragment.lines, null);
+};
+
+tests["转义 id 键参与跨 profile 冲突检查，无法解码时保留共享文件"] = (t) => {
+  withHome((home, writeProfile, patch) => {
+    for (const row of ['- "\\u0069d": preset-x', '- name: demo\n  "i\\x64": &p preset-x', '-\n  "\\U00000069d": preset-x']) {
+      writeProfile("b", row + "\n");
+      t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), ["b"], row);
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "self-conflict");
+      t.eq(fs.existsSync(patch), false);
+    }
+    const original = "- id: untouched\n";
+    fs.writeFileSync(patch, original);
+    for (const key of ['"\\qd"', '"\\U00110000d"', '"\\u0069d']) {
+      const text = `- ${key}: preset-x\n`;
+      writeProfile("b", text);
+      t.ok(planHomePatch(text, original).layoutError, key);
+      t.eq(healHomePatch({ home, profile: "a" }).reason, "foreign-plan-failed");
+      t.eq(fs.readFileSync(patch, "utf8"), original);
+    }
+    writeProfile("b", '- "\\u0069dx": preset-x\n  id: other\n');
+    t.eq(otherProfilesDefiningPresetUnderHome(home, "a", "preset-x"), []);
+  });
 };
