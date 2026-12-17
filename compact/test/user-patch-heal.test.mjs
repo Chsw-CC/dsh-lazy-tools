@@ -290,7 +290,19 @@ tests["H-16 新 claim 锁：存活 claim 阻塞，死亡 claim 回收，崩溃�
     nodeFs.writeFileSync(liveClaim, `${process.pid}:${oldTs}:cafe1`, "utf8");
     const old = new Date(oldTs);
     nodeFs.utimesSync(liveClaim, old, old);
-    const blocked = healHomePatch({ home, profile: "desktop", now: 801 });
+    // 复现 Windows 同一时钟刻度创建，后创建的文件复用了更小的编号。
+    const originalStat = nodeFs.statSync;
+    let blocked;
+    try {
+      nodeFs.statSync = function (file, options) {
+        const stat = originalStat.call(this, file, options);
+        if (!options?.bigint || !nodePath.basename(String(file)).startsWith(prefix)) return stat;
+        return { birthtimeNs: 1n, ctimeNs: 1n, ino: String(file) === liveClaim ? 2n : 1n };
+      };
+      blocked = healHomePatch({ home, profile: "desktop", now: 801 });
+    } finally {
+      nodeFs.statSync = originalStat;
+    }
     t.eq(blocked.wrote, false, "存活 claim 即使很旧也阻塞");
     t.eq(blocked.reason, "lock-timeout", `超时应如实报告：${JSON.stringify(blocked)}`);
     t.eq(nodeFs.existsSync(liveClaim), true, "存活 claim 保留");

@@ -753,12 +753,12 @@ export function acquireHomePatchLock(homePatch) {
     if (m === null) return null;
     return { name, path: nodePath.join(claimDir, name), pid: Number(m[1]), ts: Number(m[2]), token: m[3] };
   };
-  // 锁仲裁顺序按**文件真实创建顺序**（OS birthtime，缺失时 ctime，再以 inode 兜底）。
-  // 绝不能用 claim 文件里预先生成的时间戳：进程可能在“取票据”和真正 open(wx) 之间暂停，
-  // 后创建者若沿用旧票据会错误插队，使已提交的持有者在复核时被抢锁。
+  // OS 创建时间优先，防止取票后暂停的进程插队。时间精度不足时按票据排序，
+  // 新票一定晚于取票前已存在的 claim。Windows 的文件编号可能被回收复用。
   const compareClaims = (a, b) => {
     if (a.createdNs !== b.createdNs) return a.createdNs < b.createdNs ? -1 : 1;
     if (a.ctimeNs !== b.ctimeNs) return a.ctimeNs < b.ctimeNs ? -1 : 1;
+    if (a.ts !== b.ts) return a.ts < b.ts ? -1 : 1;
     if (a.ino !== b.ino) return a.ino < b.ino ? -1 : 1;
     if (a.pid !== b.pid) return a.pid < b.pid ? -1 : 1;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
