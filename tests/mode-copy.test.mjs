@@ -511,6 +511,50 @@ test('menu ignores prepared read repairs and rolls back concurrent writes', asyn
   }
 })
 
+test('a direct copy waits for menu rollback and pin restoration only on the same source', async () => {
+  const { host, routes } = routeHost()
+  const post = input => request(routes, '/lazy-tools/api/mode-copy', 'POST', input)
+  const sessionId = 'session-old'
+  const { body: { value } } = await post({ sessionId, mode: 'writer' })
+  const undoStarted = Promise.withResolvers()
+  const allowUndo = Promise.withResolvers()
+  const order = []
+  host.registry.pinnedSessionIds = [sessionId]
+  const observe = host.services.sessionQuery.observeSession
+  let failPostCheck = false
+  host.services.sessionQuery.observeSession = async (...args) => {
+    if (failPostCheck) {
+      failPostCheck = false
+      throw new Error('post-check interrupted')
+    }
+    return observe(...args)
+  }
+  host.registry.archiveSession = async () => {
+    failPostCheck = order.length === 0
+    order.push('archive')
+  }
+  host.registry.unarchiveSession = async () => {
+    undoStarted.resolve()
+    await allowUndo.promise
+    order.push('undo')
+  }
+  host.registry.pinSession = async id => { if (id === sessionId) order.push('repin') }
+  const first = post({ sessionId, openedId: value.sessionId })
+  await undoStarted.promise
+  const second = copySessionToMode(host.ctx, { sessionId, mode: 'ptc', archiveOld: true })
+  try {
+    const other = makeHost({ sourceId: 'session-other' })
+    const result = await copySessionToMode(other.ctx, { sessionId: 'session-other', mode: 'writer', archiveOld: true })
+    assert.equal(result.archived, true)
+    assert.deepEqual(order, ['archive'])
+  } finally {
+    allowUndo.resolve()
+  }
+  assert.equal((await first).body.value.archived, false)
+  assert.equal((await second).archived, true)
+  assert.deepEqual(order, ['archive', 'undo', 'repin', 'archive'])
+})
+
 test('menu only archives after one authenticated acknowledgement of the correct copy', async () => {
   for (const changed of [false, true]) {
     const { host, routes } = routeHost()
