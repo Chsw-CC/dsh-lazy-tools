@@ -114,6 +114,68 @@ function isMissingFileError(error) {
   return /^ENOENT(?::|\s|$)/.test(String(error?.message ?? error ?? "").trim());
 }
 
+/** 直接重放到独立的磁盘图。applyDelta 可能部分写入后才抛错，只有此时才从基线重建成功前缀。 */
+function replayFrames(graph, baseText, frames) {
+  for (let i = 0; i < frames.length; i++) {
+    try {
+      applyDelta(graph, frames[i]);
+    } catch (error) {
+      const prefix = fromJSON(baseText);
+      for (let j = 0; j < i; j++) applyDelta(prefix, frames[j]);
+      return { graph: prefix, error };
+    }
+  }
+  return { graph, error: null };
+}
+
+/** 停写后、换旧版前只读检查所有活动棋谱。故意不调用有修复副作用的 load，任一状态不明即抛错。 */
+export function checkV1Rollback(root, port = createFsPort()) {
+  if (!root) throw new Error("缺少棋谱根目录，禁止降级");
+  let ids;
+  try {
+    ids = port.readdirSync(nodePath.join(root, "sessions"));
+  } catch (error) {
+    throw new Error(`禁止降级，无法枚举会话目录（${error.message}）`, { cause: error });
+  }
+  if (!ids.length) throw new Error("未找到会话，请核对棋谱根目录，禁止降级");
+  const checkHistory = (data) => {
+    for (const key of ["historyHandoffs", "historyOrphans"]) {
+      if (Object.hasOwn(data, key) && !(Array.isArray(data[key]) && data[key].length === 0)) throw new Error(key);
+    }
+    if (data.historyPending != null || data.historyBoundary != null) throw new Error("尚有待补历史");
+  };
+  for (const id of ids) {
+    try {
+      if (safeSessionId(id) !== id) throw new Error("无法识别的会话目录");
+      const p = sessionPaths(root, id);
+      const files = new Set(port.readdirSync(p.dir).map(name => name.toLowerCase()));
+      if (files.has(nodePath.basename(p.historyIncompleteFile))) throw new Error("历史不完整标记仍在");
+      if (files.has(`${nodePath.basename(p.graphFile)}.tmp`)) throw new Error("基线提交未完成");
+      const text = port.readFileSync(p.graphFile, "utf8");
+      const raw = JSON.parse(text);
+      // fromJSON 会把合法的 v3 转为内存 v1，并清洗未知形态。必须先检查原始版本和交接字段。
+      if (raw.version !== 1) throw new Error(`基线版本 ${raw.version}`);
+      if (!raw.sessionId || safeSessionId(raw.sessionId) !== id) throw new Error("会话标识不匹配");
+      if (Array.isArray(raw.nodes) || Array.isArray(raw.edges)) throw new Error("节点表或边表损坏");
+      checkHistory(raw);
+      const graph = fromJSON(text);
+      if (files.has(nodePath.basename(p.deltaFile))) {
+        const decoded = decodeDeltaFrames(port.readFileSync(p.deltaFile, "utf8"), sha(text).slice(0, 16));
+        if (decoded.badTail || decoded.staleBase) throw new Error("delta 损坏或与基线不匹配");
+        for (const frame of decoded.frames) {
+          checkHistory(frame.scalars ?? {});
+          applyDelta(graph, frame);
+        }
+      }
+      const problems = validate(graph);
+      if (problems.length) throw new Error(problems[0]);
+    } catch (error) {
+      throw new Error(`禁止降级，会话 ${id} 未通过检查（${error.message}）`, { cause: error });
+    }
+  }
+  return { ok: true, checked: ids.length };
+}
+
 /**
  * 创建落盘 store。
  *
@@ -151,6 +213,31 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   const markHistoryIncomplete = (p) => {
     port.writeFileSync(p.historyIncompleteFile, JSON.stringify({ version: 1 }), "utf8");
   };
+  // 只隔离 load 确认损坏的那一份基线。重试期间若文件被替换，不能把另一份有效棋谱当坏图移走。
+  function quarantineBadBaseline(p, pending) {
+    let stage = "坏基线复核";
+    try {
+      const raw = port.readFileSync(p.graphFile);
+      if (sha(raw.toString("utf8")) !== pending.hash) throw new Error("基线已变更，请重新加载");
+      stage = "历史不完整标记写入";
+      markHistoryIncomplete(p);
+      stage = "坏基线备份";
+      // rename 被占用时，重复 flush 不应无限生成备份。复用前确认备份仍与原文件逐字节一致。
+      if (!pending.backup || !port.existsSync(pending.backup) || port.existsSync(`${pending.backup}.orig`)
+          || sha(port.readFileSync(pending.backup)) !== sha(raw)) {
+        const prefix = `${p.graphFile}.bak-${Date.now()}`;
+        let path = prefix;
+        for (let n = 1; port.existsSync(path) || port.existsSync(`${path}.orig`); n++) path = `${prefix}-${n}`;
+        port.writeFileSync(path, raw);
+        pending.backup = path;
+      }
+      stage = "坏基线隔离";
+      port.renameSync(p.graphFile, `${pending.backup}.orig`);
+      return { backup: `${pending.backup}.orig`, error: null };
+    } catch (error) {
+      return { backup: pending.backup, error: `${stage}失败（禁止提交）：${String(error?.message ?? error)}` };
+    }
+  }
   const clearHistoryIncompleteMarker = (id) => {
     try { port.rmSync(sessionPaths(root, id).historyIncompleteFile, { force: true }); } catch { /* 标记清理失败不阻断提交 */ }
   };
@@ -297,8 +384,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let staleBaseSeen = false;
     let deltaDamagedThisLoad = false;
     let deltaCleanupFailed = false;
+    let text;
     try {
-      const text = port.readFileSync(p.graphFile, "utf8");
+      text = port.readFileSync(p.graphFile, "utf8");
       let baselineVersion = null;
       try { baselineVersion = JSON.parse(text)?.version ?? null; } catch { baselineVersion = null; }
       let graph = fromJSON(text);
@@ -306,7 +394,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       // 即便本进程尚未新增交接，清除最后一项交接后的首次落盘也必须降回 v1，不能依赖 idle 全量写。
       if (baselineVersion === GRAPH_COMPAT_VERSION) rollbackCompatBaseline.add(key);
       else if (baselineVersion === 1) rollbackCompatBaseline.delete(key);
-      let partialDeltaGraph = null;
       if (pendingCutoffOf(graph) > 0) historyPendingOnDisk.add(key);
       else historyPendingOnDisk.delete(key);
       const base = base16(text);
@@ -339,19 +426,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         //   基线坏了是基线的事，delta 坏了只是 delta 的事 —— 分开处理。
         try {
           const { frames, badTail, staleBase } = decodeDeltaFrames(dtext, base);
-          // 每帧先在独立副本上验证并应用；失败帧回滚，但已成功的更早帧必须保留。
-          let trial = fromJSON(text);
-          partialDeltaGraph = null;
-          for (const f of frames) {
-            const backup = fromJSON(toJSON(trial));
-            try {
-              applyDelta(trial, f);
-            } catch (frameError) {
-              partialDeltaGraph = backup;
-              throw frameError;
-            }
-          }
-          graph = trial;
+          const replay = replayFrames(graph, text, frames);
+          graph = replay.graph;
+          if (replay.error !== null) throw replay.error;
           let markError = null;
           if (badTail) {
             truncatedFrames = 1;
@@ -397,14 +474,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
               warn(`chess-context: ${graphUnreadableReason}`);
             }
           }
-          if (markError === null) {
-            graphUnreadable = false;
-            graphUnreadableReason = null;
-          }
         } catch (deltaError) {
-          graph = partialDeltaGraph ?? fromJSON(text); // 保留失败帧之前的完整帧，失败帧修改已回滚
           deltaDamagedThisLoad = true;
-          // delta 不可用 ⇒ 退到"只有基线"的图，并把原因如实带出去（不静默、也不丢基线）。
+          // 只保留基线与成功前缀，并把失败原因如实带出去。
           // ★ C702（AB 甲组 P2）：**毒帧必须截断，否则它会粘住**。此前这里只 warn 不改文件，
           //   于是文件头那帧每次都让 load 在同一处失败，**其后追加的好帧永久回放不到**
           //   （实测：基线 1 节点 + 毒帧 + 其后一帧新账 ⇒ 两次重载都只剩 1 个节点）。
@@ -485,55 +557,33 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           fresh: true,
         };
       }
-      // ★ A2-2 行为变更①：不再静默建空图 —— 返回 repaired + 原因，由 R09 打日志。
-      // ★ C693（AB 复核实测）：**降级前必须先备份原文件**。此前版本不符 / 半写 / 形状损坏时
-      //   直接建空图，下一次 flush 就会把原 graph.json 覆盖成空图且**不留任何备份**
-      //   （实测：坏图 852 字节 → 归档后 852 字节的空图，备份目录里什么都没有）。
-      //   备份失败不影响降级（读不出就是读不出），但必须把两件事都报给调用方。
-      // ★ C702（AB 甲组 P1）：只备份不够，**必须把坏文件挪走**。
-      //   不挪走的后果（实测）：`flush` 里 `baseExists` 仍为真 ⇒ 它把那段**坏字节**当基线算 `baseHash`，
-      //   于是修复后所有新账都写成「以坏文件为基线的 delta」；而 load 的 catch 分支**不解 delta**，
-      //   所以每次重启这些帧一条都回放不回来（`tree:true` 也不会重写 graph.json，只有 `full:true` 会）。
-      //   净效果：坏图之后重启一次丢一次账，且每次重启再多一个永不回收的 `.bak`。
-      //   修法：**先备份、再把原文件改名**为同一路径 ⇒ 下一次 flush 看到「基线不存在」就走写基线分支。
       const reason = String(error?.message ?? error);
-      let backupPath = null;
-      let backupError = null;
-      // 移走坏基线前必须先建立持久历史保护；写不了标记就保留原文件并报告两项错误。
-      let markerError = null;
-      try { markHistoryIncomplete(p); } catch (markError) { markerError = String(markError?.message ?? markError); }
-      if (markerError === null) try {
-        if (port.existsSync(p.graphFile)) {
-          backupPath = `${p.graphFile}.bak-${Date.now()}`;
-          // ★ C702：用 Buffer 逐字节复制（生产 port 没有 copyFileSync，旧的文本回退会把非法字节
-          //   换成 U+FFFD —— 那个备份恰好救不回原字节，而"能救回原字节"是备份存在的唯一理由）。
-          const raw = port.readFileSync(p.graphFile);
-          port.writeFileSync(backupPath, raw);
-          // 挪走坏文件：留下它 = 下一次 flush 继续把它当基线。
-          if (typeof port.renameSync === "function") {
-            port.renameSync(p.graphFile, `${backupPath}.orig`);
-            backupPath = `${backupPath}.orig`;
-          } else {
-            port.writeFileSync(p.graphFile, "", "utf8");
-          }
-        }
-      } catch (backupFailure) {
-        backupError = String(backupFailure?.message ?? backupFailure);
-      }
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
       incompleteGraphs.add(graph);
+      // 读取异常不证明文件损坏。沿用磁盘图恢复路径，读回并合并前禁止任何提交。
+      if (text === undefined) {
+        rememberLoadedGraph(graph, key, { deltaUnreadable: true, reason });
+        return { graph, baseHash: undefined, repaired: true, incomplete: true, repairedReason: reason,
+          repairedBackup: null, repairedBackupError: null, truncatedFrames, deltaUnreadable: true };
+      }
+      // C693/C702：先写历史保护、逐字节备份、挪走原文件。任何一步未完成，空图只能在内存里记账。
+      const pending = { hash: sha(text), backup: null };
+      const isolation = quarantineBadBaseline(p, pending);
       historyTruncatedGraphs.add(graph);
+      needsFullRewrite.add(graph);
       rememberLoadedGraph(graph, key, { deltaUnreadable: false });
+      if (isolation.error !== null) recoveryState(graph).badBaseline = pending;
       return {
         graph,
         baseHash: undefined,
         repaired: true,
         incomplete: true,
-        repairedReason: markerError !== null
-          ? `${reason}；历史不完整标记写入失败（保留原文件）：${markerError}`
-          : (backupPath === null ? reason : `${reason}（原文件已备份到 ${nodePath.basename(backupPath)}）`),
-        repairedBackup: backupPath,
-        repairedBackupError: backupError,
+        repairedReason: isolation.error !== null
+          ? `${reason}；${isolation.error}`
+          : `${reason}（原文件已备份到 ${nodePath.basename(isolation.backup)}）`,
+        repairedBackup: isolation.backup,
+        repairedBackupError: isolation.error,
+        baselineBlocked: isolation.error !== null,
         truncatedFrames,
         deltaUnreadable: false,
       };
@@ -647,20 +697,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         incomplete = true;
         warn(`chess-context: delta 无法重放（${String(replayError?.message ?? replayError)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
       }
-      // 只有所有解析/重放都成功后才构造磁盘完整图；任何异常都在只读副本上，不污染原图或磁盘。
-      let disk = fromJSON(baseText);
-      let partialDisk = null;
-      try {
-        for (const frame of frames) {
-          const before = fromJSON(toJSON(disk));
-          try {
-            applyDelta(disk, frame);
-          } catch (frameError) {
-            partialDisk = before;
-            throw frameError;
-          }
-        }
-      } catch (error) {
+      // diskBase 仍用于后续标量合并。所有重放只操作独立的磁盘图，不污染常驻图。
+      const { graph: disk, error } = replayFrames(fromJSON(baseText), baseText, frames);
+      if (error !== null) {
         try {
           if (!activeIncompleteMarker()) markHistoryIncomplete(p);
         } catch (markError) {
@@ -671,7 +710,6 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           return { ok: false, error: `delta 重放失败且隔离失败：${String(error?.message ?? error)}；${rotated.error}` };
         }
         incomplete = true;
-        disk = partialDisk ?? fromJSON(baseText);
         warn(`chess-context: delta 重放失败（${String(error?.message ?? error)}），已隔离到 ${nodePath.basename(rotated.badPath)}`);
       }
       if (incomplete) {
@@ -1031,6 +1069,13 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     let idRemap = null;
     let markerClearError = null;
     const gst = recoveryState(graph);
+    if (gst.badBaseline !== undefined) {
+      const isolation = quarantineBadBaseline(p, gst.badBaseline);
+      if (isolation.error !== null) {
+        return { ok: false, error: isolation.error, dirtyKept: true, baselineBlocked: true };
+      }
+      delete gst.badBaseline;
+    }
     if (gst.deltaUnreadable === true) {
       const recovery = recoverUnreadableDelta(key, graph, p);
       if (!recovery.ok) {
@@ -1050,9 +1095,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     }
     const graphHasPending = pendingCutoffOf(graph) > 0;
     const graphHasHandoffs = normalizeHistoryHandoffs(graph?.historyHandoffs).length > 0;
-    // 历史交接是回滚兼容敏感字段：必须立即写进 v3 基线（而不是只留在旧版会忽略的 delta 里），
-    // 这样误降级到不识别 historyHandoffs 的旧版会明确拒绝加载，避免漏结算；
-    // 交接清空后再全量重写回 v1 基线，允许安全回滚。
+    // 交接立即写入 v3 基线，最后一项结算后全量重写回 v1。旧版会隔离 v3 并另建空图，
+    // 换版前必须先停写并运行 checkV1Rollback，不能依赖旧版拒读来保护数据。
     if (graphHasHandoffs) rollbackCompatBaseline.add(key);
     const mustFull = full === true || needsFullRewrite.has(graph) || graphHasPending || historyPendingOnDisk.has(key)
       || graphHasHandoffs || (rollbackCompatBaseline.has(key) && normalizeHistoryHandoffs(graph?.historyHandoffs).length === 0);

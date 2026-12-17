@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkV1Rollback, createFsPort, createPersistStore, sessionPaths } from "../src/rooms/kifu-persist.mjs";
+import { addUserNodeId, createGraph, encodeDeltaFrame, peekDirty, toJSON } from "./graph-fixtures.mjs";
+
+const session = { id: "fixture-persist", cwd: "/fixture" };
+const fresh = () => createGraph({ sessionId: session.id, cwd: session.cwd });
+const add = (graph, seq) => addUserNodeId(graph, { seq, text: `node-${seq}` });
+
+function fixture(fn) {
+  const root = fs.mkdtempSync(fileURLToPath(new URL("./.harness-cr25-", import.meta.url)));
+  try {
+    const p = sessionPaths(root, session.id);
+    fs.mkdirSync(p.dir, { recursive: true });
+    fn(root, p, createFsPort());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+export const tests = {};
+for (const failure of ["marker", "backup", "rename"]) {
+  tests[`CR25 坏基线 ${failure} 故障阻止普通及全量提交，修复后重试保留新账`] = () => fixture((root, p, port) => {
+    const bad = Buffer.from([123, 255, 34]);
+    fs.writeFileSync(p.graphFile, bad);
+    fs.writeFileSync(p.deltaFile, "original");
+    let failing = true;
+    port.writeFileSync = (file, ...args) => {
+      if (failing && ((failure === "marker" && file === p.historyIncompleteFile)
+        || (failure === "backup" && file.startsWith(`${p.graphFile}.bak-`)))) throw new Error(failure);
+      fs.writeFileSync(file, ...args);
+    };
+    port.renameSync = (from, to) => {
+      if (failing && failure === "rename" && from === p.graphFile) throw new Error(failure);
+      fs.renameSync(from, to);
+    };
+    const store = createPersistStore({ root, port });
+    const loaded = store.load(session);
+    assert.equal(loaded.baselineBlocked, true);
+    assert.match(loaded.repairedReason, new RegExp(failure));
+    add(loaded.graph, 1);
+    for (const options of [{}, { full: true, tree: true, repaired: true }]) {
+      const result = store.flush(session, loaded.graph, options);
+      assert.equal(result.ok, false);
+      assert.equal(result.dirtyKept, true);
+      assert.equal(peekDirty(loaded.graph).empty, false);
+      assert.deepEqual(fs.readFileSync(p.graphFile), bad);
+      assert.equal(fs.readFileSync(p.deltaFile, "utf8"), "original");
+      assert.equal(fs.existsSync(p.indexFile), false);
+    }
+    if (failure === "rename") assert.equal(fs.readdirSync(p.dir).filter(name => name.includes(".bak-")).length, 1);
+    failing = false;
+    assert.equal(store.flush(session, loaded.graph).wroteBaseline, true);
+    const backup = fs.readdirSync(p.dir).find(name => name.endsWith(".orig"));
+    assert.deepEqual(fs.readFileSync(path.join(p.dir, backup)), bad);
+    const restarted = createPersistStore({ root }).load(session);
+    assert.equal(restarted.incomplete, true);
+    assert.equal(restarted.graph.nodes.n1.text, "node-1");
+  });
+}
+
+tests["CR25 隔离重试不能挪走已由另一实例修复的基线"] = () => fixture((root, p, port) => {
+  fs.writeFileSync(p.graphFile, "broken");
+  port.renameSync = () => { throw new Error("blocked"); };
+  const store = createPersistStore({ root, port });
+  const { graph } = store.load(session);
+  add(graph, 1);
+  const repaired = toJSON(fresh());
+  fs.writeFileSync(p.graphFile, repaired);
+  port.renameSync = fs.renameSync;
+  assert.equal(store.flush(session, graph).ok, false);
+  assert.equal(fs.readFileSync(p.graphFile, "utf8"), repaired);
+  assert.equal(peekDirty(graph).empty, false);
+});
+
+function seed(root) {
+  const graph = fresh();
+  const store = createPersistStore({ root });
+  add(graph, 1);
+  const { baseHash } = store.flush(session, graph);
+  add(graph, 2);
+  assert.equal(store.flush(session, graph).wroteDelta, true);
+  return baseHash;
+}
+
+tests["CR25 暂时读不到基线时禁止隔离，恢复后合并本地与磁盘"] = () => fixture((root, p, port) => {
+  seed(root);
+  port.readFileSync = (file, ...args) => {
+    if (file === p.graphFile) throw new Error("EIO");
+    return fs.readFileSync(file, ...args);
+  };
+  const store = createPersistStore({ root, port });
+  const { graph } = store.load(session);
+  add(graph, 3);
+  assert.equal(store.flush(session, graph).ok, false);
+  assert.equal(fs.existsSync(p.historyIncompleteFile), false);
+  port.readFileSync = fs.readFileSync;
+  assert.equal(store.flush(session, graph).wroteBaseline, true);
+  const result = createPersistStore({ root }).load(session);
+  assert.deepEqual(Object.values(result.graph.nodes).map(n => n.text).sort(), ["node-1", "node-2", "node-3"]);
+});
+
+for (const tail of ["bad", "stale"]) {
+  tests[`CR25 ${tail} delta 清理失败可重试，只有坏尾会保留历史保护`] = () => fixture((root, p, port) => {
+    seed(root);
+    fs.appendFileSync(p.deltaFile, tail === "bad" ? "bad" : encodeDeltaFrame("stale", { v: 1 }));
+    const before = fs.readFileSync(p.deltaFile, "utf8");
+    port.renameSync = () => { throw new Error("locked"); };
+    const store = createPersistStore({ root, port });
+    const loaded = store.load(session);
+    assert.equal(loaded.deltaCleanupFailed, true);
+    assert.equal(loaded.deltaUnreadable, true);
+    assert.equal(loaded.graph.nodes.n2.text, "node-2");
+    assert.equal(fs.readFileSync(p.deltaFile, "utf8"), before);
+    add(loaded.graph, 3);
+    port.renameSync = fs.renameSync;
+    assert.equal(store.retryDeltaRecovery(session, loaded.graph).recovered, true);
+    assert.equal(store.isDeltaUnreadable(session.id, loaded.graph), false);
+    assert.equal(store.flush(session, loaded.graph).wroteBaseline, true);
+    const result = createPersistStore({ root }).load(session);
+    assert.equal(result.incomplete, tail === "bad");
+    assert.deepEqual(result.graph.order, ["n1", "n2", "n3"]);
+  });
+}
+
+for (const retry of [false, true]) {
+  tests[`CR25 ${retry ? "恢复" : "加载"}时保留成功前缀，撤销抛错帧的部分写入并跳过后缀`] = () => fixture((root, p, port) => {
+    const base = seed(root);
+    const frame = data => encodeDeltaFrame(base, { v: 1, ...data });
+    fs.appendFileSync(p.deltaFile, frame({ scalars: { foldCount: 7 } })
+      + frame({ nodes: { n2: null }, scalars: { foldCount: 9 }, orderDrop: {} })
+      + frame({ scalars: { foldCount: 11 } }));
+    if (retry) port.readFileSync = (file, ...args) => {
+      if (file === p.deltaFile) throw new Error("EIO");
+      return fs.readFileSync(file, ...args);
+    };
+    const store = createPersistStore({ root, port });
+    const { graph } = store.load(session);
+    if (retry) {
+      port.readFileSync = fs.readFileSync;
+      assert.equal(store.retryDeltaRecovery(session, graph).recovered, true);
+    }
+    assert.equal(graph.nodes.n2.text, "node-2");
+    assert.equal(graph.foldCount, 7);
+    assert.equal(store.isHistoryTruncated(graph), true);
+    assert.equal(store.flush(session, graph).wroteBaseline, true);
+    assert.equal(createPersistStore({ root }).load(session).graph.foldCount, 7);
+  });
+}
+
+tests["CR25 多帧成功重放的整图序列化次数与帧数无关"] = () => fixture((root, p, port) => {
+  const base = seed(root);
+  const run = (count, retry) => {
+    const frames = Array.from({ length: count }, (_, i) => encodeDeltaFrame(base, { v: 1, scalars: { foldCount: i + 1 } }));
+    fs.writeFileSync(p.deltaFile, frames.join(""));
+    const store = createPersistStore({ root, port });
+    if (retry) port.readFileSync = (file, ...args) => {
+      if (file === p.deltaFile) throw new Error("EIO");
+      return fs.readFileSync(file, ...args);
+    };
+    let copies = 0;
+    const stringify = JSON.stringify;
+    try {
+      JSON.stringify = (value, ...args) => {
+        if (value?.nodes && value?.edges && value?.order) copies++;
+        return stringify(value, ...args);
+      };
+      const { graph } = store.load(session);
+      if (retry) {
+        port.readFileSync = fs.readFileSync;
+        assert.equal(store.retryDeltaRecovery(session, graph).recovered, true);
+      }
+      assert.equal(graph.foldCount, count);
+    } finally {
+      JSON.stringify = stringify;
+    }
+    return copies;
+  };
+  for (const retry of [false, true]) assert.equal(run(200, retry), run(1, retry));
+});
+
+tests["CR25 只读降级检查拒绝 v3，重启后交接结算触发普通提交重写 v1"] = () => fixture((root, p) => {
+  const graph = fresh();
+  add(graph, 1);
+  graph.historyHandoffs = [{ edgeId: "e1", callId: "c1" }];
+  assert.equal(createPersistStore({ root }).flush(session, graph).wroteBaseline, true);
+  const original = fs.readFileSync(p.graphFile, "utf8");
+  assert.equal(JSON.parse(original).version, 3);
+  assert.throws(() => checkV1Rollback(root), /禁止降级.*基线版本 3/);
+  assert.equal(fs.readFileSync(p.graphFile, "utf8"), original);
+  const store = createPersistStore({ root });
+  const loaded = store.load(session);
+  assert.deepEqual(loaded.graph.historyHandoffs, graph.historyHandoffs);
+  delete loaded.graph.historyHandoffs;
+  assert.equal(store.flush(session, loaded.graph).wroteBaseline, true);
+  assert.equal(JSON.parse(fs.readFileSync(p.graphFile, "utf8")).version, 1);
+  assert.deepEqual(checkV1Rollback(root), { ok: true, checked: 1 });
+});
+
+tests["CR25 降级检查拒绝不可读、隔离或损坏状态及 delta 交接，不截断文件"] = () => fixture((root, p, port) => {
+  assert.throws(() => checkV1Rollback(root), /禁止降级/);
+  const base = seed(root);
+  assert.equal(checkV1Rollback(root).ok, true);
+  port.readFileSync = () => { throw new Error("EACCES"); };
+  assert.throws(() => checkV1Rollback(root, port), /禁止降级.*EACCES/);
+  for (const delta of ["bad", encodeDeltaFrame("old", { v: 1 }), encodeDeltaFrame(base, { v: 9 }),
+    encodeDeltaFrame(base, { v: 1, scalars: { historyHandoffs: [{ edgeId: "e1" }] } })]) {
+    fs.writeFileSync(p.deltaFile, delta);
+    assert.throws(() => checkV1Rollback(root), /禁止降级/);
+    assert.equal(fs.readFileSync(p.deltaFile, "utf8"), delta);
+  }
+  fs.writeFileSync(p.deltaFile, "");
+  fs.writeFileSync(p.historyIncompleteFile, "{}");
+  assert.throws(() => checkV1Rollback(root), /历史不完整/);
+});
+
+tests["CR25 降级检查覆盖每个活动目录，拒绝未提交基线与未判明的历史状态"] = () => fixture((root, p) => {
+  seed(root);
+  const next = sessionPaths(root, "s2");
+  fs.mkdirSync(next.dir);
+  const graph = createGraph({ sessionId: "s2" });
+  for (const patch of [{ version: 2 }, { sessionId: "other" }, { nodes: [] }, { order: ["missing"] },
+    { historyHandoffs: {} }, { historyPending: 9 }, { historyOrphans: [{}] }, { historyBoundary: { seq: 2 } }]) {
+    fs.writeFileSync(next.graphFile, JSON.stringify({ ...graph, ...patch }));
+    assert.throws(() => checkV1Rollback(root), /禁止降级.*s2/);
+  }
+  fs.writeFileSync(next.graphFile, toJSON(graph));
+  assert.deepEqual(checkV1Rollback(root), { ok: true, checked: 2 });
+  fs.writeFileSync(`${p.graphFile}.tmp`, "interrupted");
+  assert.throws(() => checkV1Rollback(root), /基线提交未完成/);
+});
