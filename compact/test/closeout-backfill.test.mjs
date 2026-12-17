@@ -218,20 +218,43 @@ tests["取消归档、恢复和收尾共用截止时间，慢归档完成后才�
     await advance(500);
     await advance(1500);
     await advance(8000);
-    t.eq(calls, ["start:a", "restore:a"], "预算到期立即启动还原");
+    t.eq(calls, ["start:a", "progress:a:false", "start:b", "restore:b"], "不与在途收尾抢写，下一项照常运行");
     await advance(2000);
-    t.eq(calls, ["start:a", "restore:a"], "收尾迟到且归档未完，不能发布结果");
+    t.eq(calls.includes("restore:a"), false, "迟到的收尾不得再归档");
     await advance(1000);
-    t.eq(calls, ["start:a", "restore:a", "restored:a", "progress:a:false", "start:b", "restore:b"]);
-    await advance(3000);
     const result = await report;
-    t.eq(result.restored, 2);
+    t.eq(result.restored, 1);
+    t.eq(result.results[0].archiveStatus, "restore-failed");
+    t.includes(result.results[0].archiveError, "收尾");
     t.eq(result.folded, 1);
     t.includes(result.results[0].error, "超时");
     t.eq(calls.slice(-2), ["restored:b", "progress:b:true"]);
   } finally {
     mock.timers.reset();
   }
+};
+
+tests["收尾超时保留在途标记，迟到失败只释放标记"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    const pending = Promise.withResolvers();
+    let restores = 0;
+    const opts = {
+      items: [{ sessionId: "a" }], perItemMs: 100,
+      registry: { archivedSessionIds: ["a"], unarchiveSession() {}, archiveSession() { restores++; } },
+      resolveAgent: id => ({ session: { id } }), closeout: () => pending.promise,
+    };
+    const first = backfillArchivedSessions(opts);
+    await nextTurn();
+    mock.timers.tick(100);
+    t.eq((await first).restored, 0);
+    opts.closeout = () => ({ folded: true });
+    t.includes((await backfillArchivedSessions(opts)).results[0].error, "在途");
+    pending.reject(new Error("late"));
+    await nextTurn();
+    t.eq(restores, 0);
+    t.eq((await backfillArchivedSessions(opts)).restored, 1);
+  } finally { mock.timers.reset(); }
 };
 
 tests["取消归档超时仍隔离同一会话，迟到的成功或失败都不能重新归档"] = async (t) => {

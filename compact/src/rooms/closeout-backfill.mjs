@@ -367,6 +367,7 @@ export async function runBackfill({
     }
     const itemDeadline = Date.now() + Number(perItemMs);
     let cleanup = null;
+    let activeCloseout = null;
     let preparing = Boolean(prepareSession);
     let record;
     try {
@@ -379,7 +380,10 @@ export async function runBackfill({
       // 宿主两种返回都可能：直接给 agent，或 `{ agent }`
       const agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
       if (!agent?.session) throw new Error("resume 没有拿到 live agent");
-      const outcome = await beforeDeadline(() => closeout(agent), itemDeadline, `${sessionId}（收尾）`);
+      const outcome = await beforeDeadline(() => {
+        activeCloseout = Promise.resolve(closeout(agent)).finally(() => { activeCloseout = null; });
+        return activeCloseout;
+      }, itemDeadline, `${sessionId}（收尾）`);
       record = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
       // ★ C518：用图上的结局复核回执（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
@@ -392,10 +396,11 @@ export async function runBackfill({
       record = { ...base, ok: false, error: String(error?.message ?? error).slice(0, 200) };
       if (preparing && error instanceof BackfillTimeout) record.archiveStatus = "unarchive-pending";
     } finally {
-      // 收尾可能已经用尽预算，仍需给归档一次有界等待。仅在期限内收到成功回执才计入 restored。
+      // 超时只停止等待。在途任务退出前保留会话锁，批次返回后不再追发归档。
       if (cleanup) {
         try {
-          await withinLimit(cleanup, Number(perItemMs), `${sessionId}（还原归档）`);
+          const unfinished = activeCloseout;
+          await withinLimit(() => cleanup(unfinished), Number(perItemMs), `${sessionId}（还原归档）`);
           record.archiveStatus = "restored";
         } catch (error) {
           record.archiveStatus = error instanceof BackfillTimeout ? "restore-pending" : "restore-failed";
@@ -461,7 +466,11 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
       else release();
       throw error;
     }
-    return async () => {
+    return async (unfinished) => {
+      if (unfinished) {
+        unfinished.then(release, release);
+        throw new Error(`收尾仍在进行，未自动还原归档。请在收尾结束后核对会话：${id}`);
+      }
       try {
         // 归档会清除置顶。临时启用后被用户置顶的会话已经交还给用户。
         if (registry.pinnedSessionIds?.includes(id)) throw new Error(`会话已被置顶，跳过归档：${id}`);
