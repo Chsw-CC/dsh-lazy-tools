@@ -27,6 +27,8 @@ export interface Config {
   hideOthers?: boolean
   /** Suggest up to three matching deferred tools in the current turn (default true). */
   toolHints?: boolean
+  /** Enable live tool-tree discovery and the optional compaction bridge (default false). */
+  kifuTools?: boolean
   /** Permit local compression of long model-facing CLI output. Default true. */
   compressOutputs?: boolean
   /** Minimum text length, in UTF-16 code units. Default 1200, range 256–65536. */
@@ -43,6 +45,10 @@ export interface Config {
    * applied to the next session's view.
    */
   includePlugins?: string[]
+  /** Archive the source Session after a successful, verified copy (default true). */
+  archiveOld?: boolean
+  /** Let the context menu switch to the copied Session after success (default true). */
+  openNew?: boolean
 }
 
 export declare const Config: unknown

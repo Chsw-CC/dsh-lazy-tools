@@ -680,6 +680,42 @@ tests["P0 回归：旧磁盘棋谱（worldHash 是对象）也能跑完 summariz
     throw new Error(`stateIndex 未重建：${JSON.stringify(g.stateIndex)}`);
   }
 };
+tests["工具树只替换摘要请求中的工具段，权限撤销后索引移除入口"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const ctx = makeCtx();
+  const session = makeSession({ id: "sess-live-tree" });
+  const agent = { session, options: {} };
+  const hint = 'box({action:"tree"}) → tree(query=group) → schema(tools=[name]).';
+  ctx.bail = (event, who) => event === "lazy-tools/kifu" && who === agent ? { version: 1, name: "box", hint } : undefined;
+  const engine = new Engine(ctx, { graphDir, auto: false });
+  const sections = ["policy", "tools:sdk", "lazy-tools:guide"].map((name, contentIndex) => ({ name, state: "active", contentIndex }));
+  const system = { role: "system", source: { kind: "system-prompt", sections }, content: sections.map(s => ({ type: "text", text: s.name })) };
+  const user = { ...system, role: "user" };
+  const result = { role: "tool", content: [{ type: "text", text: "tools:sdk" }] };
+  const input = { messages: [system, user, result], tools: [{ name: "box" }] };
+  const before = JSON.stringify(input);
+  const out = await engine.summarize(input, agent);
+  const request = ctx.streamCalls.at(-1);
+  t.eq(request.messages[0].content[0].text, "policy");
+  t.eq(request.messages[0].content[1].text, hint);
+  t.eq(request.messages[1], user);
+  t.eq(request.messages[2], result);
+  t.eq(request.tools, undefined);
+  t.eq(request.toolHistory, undefined);
+  t.eq(JSON.stringify(input), before);
+  t.includes(out.summary.map(b => b.text).join(""), hint);
+  await ctx.emitRaw("agent/status", { agent, status: "idle" });
+  const read = file => nodeFs.readFileSync(nodePath.join(graphDir, "sessions", session.id, file), "utf8");
+  t.includes(read("index.md"), hint);
+  t.eq(read("graph.json").includes("toolHint"), false);
+  ctx.bail = () => { throw new Error("unmounted"); };
+  await ctx.emitRaw("agent/status", { agent, status: "idle" });
+  t.eq(read("index.md").includes(hint), false);
+  await engine.summarize(input, agent);
+  t.eq(ctx.streamCalls.at(-1).messages[0], system);
+  t.eq(ctx.streamCalls.at(-1).tools[0].name, "box");
+  t.ok(ctx.streamCalls.at(-1).toolHistory);
+};
 tests["摘要模型不可用 ⇒ 退回当前路由模型重试一次（实机 `magpie/ima/...` 未配置）"] = async () => {
   const { Engine, graphDir } = await load();
   const session = makeSession({ id: "sess-summarizer-fallback" });

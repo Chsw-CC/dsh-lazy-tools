@@ -12,9 +12,45 @@
 
 export const LAZY_RECALL_MAX_REFS = 8;
 
+// Only replace attributed system sections in the summarizer's private copy.
+// Keep block positions (including notices), message identities and evidence.
+export function compactToolPrompt(input, hint) {
+  if (!hint) return input;
+  let replaced = false;
+  const messages = input.messages.map((message) => {
+    const source = message?.source;
+    if (message?.role !== "system" || source?.kind !== "system-prompt" || !Array.isArray(source.sections)
+      || !Array.isArray(message.content)) return message;
+    const indexes = new Set();
+    const targets = [];
+    const claim = (i) => {
+      if (!Number.isSafeInteger(i) || i < 0 || i >= message.content.length || indexes.has(i) || message.content[i]?.type !== "text") return false;
+      indexes.add(i);
+      return true;
+    };
+    for (const section of source.sections) {
+      if (!section || (section.noticeIndex !== undefined && (!Array.isArray(section.noticeIndex) || !section.noticeIndex.every(claim)))) return message;
+      if (section.state === "retired") continue;
+      const i = section.contentIndex;
+      if (section.state !== "active" || !claim(i)) return message;
+      if (section.name === "lazy-tools:guide" || section.name === "tools:sdk") targets.push(i);
+    }
+    if (!targets.length) return message;
+    const content = message.content.slice();
+    for (const i of targets) {
+      content[i] = { ...content[i], text: replaced ? "[SDK omitted for summary]" : hint };
+      replaced = true;
+    }
+    return { ...message, content };
+  });
+  // A summary is a text-only request. Without toolHistory the provider cannot
+  // reconstruct the full original declarations from developer updates.
+  return replaced ? { messages } : input;
+}
+
 const OPEN = "[lazy-tools: ";
 const MIDDLE = " · full output: ";
-const TARGET = /^.+\b\(\{action:"recall",query:"([0-9a-f]{24})"\}\)$/i;
+const TARGET = /^(?:tools\.)?[\w.:-]{1,180}\(\{action:"recall",query:"([0-9a-f]{24})"\}\)$/;
 
 /**
  * 解析单行 footer；不是合法回看引用时返回 null（普通文本原样忽略）。
@@ -22,7 +58,7 @@ const TARGET = /^.+\b\(\{action:"recall",query:"([0-9a-f]{24})"\}\)$/i;
  */
 export function parseLazyRecallFooter(line) {
   const trimmed = String(line ?? "").trim();
-  if (!trimmed.startsWith(OPEN) || !trimmed.endsWith("]")) return null;
+  if (trimmed.length > 512 || !trimmed.startsWith(OPEN) || !trimmed.endsWith("]")) return null;
   const body = trimmed.slice(OPEN.length, -1);
   const middle = body.lastIndexOf(MIDDLE);
   if (middle <= 0) return null;
@@ -32,7 +68,7 @@ export function parseLazyRecallFooter(line) {
   if (split <= 0) return null;
   const sourceName = head.slice(0, split).trim();
   const kind = head.slice(split + 3).trim();
-  if (!sourceName || !kind) return null;
+  if (!/^[\w.:-]{1,180}$/.test(sourceName) || !/^[\w-]{1,48}$/.test(kind)) return null;
   const match = TARGET.exec(target.trim());
   if (!match) return null;
   return {

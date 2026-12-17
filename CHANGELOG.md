@@ -2,6 +2,9 @@
 
 ## 1.12.0
 
+- Copy a session with its history into a registered DSH 0.3 preset from the session menu or `/mode-copy`. Verify the copy before archiving the source.
+- Add optional `kifuTools` discovery by group, signature and schema. The companion keeps a lookup hint in the index and replaces attributed tool instructions only in the summarizer's private request.
+- Repair incomplete checkpoint history from the same session's local log, retaining the original cutoff and retrying incomplete reads.
 - Merge the companion `dsh-gokifu-compact` plugin into `compact/` while keeping it independently installable and preserving its history.
 - Share the lazy recall footer formatter as `recallFooter` and `MAX_RECALL_REFS`, so the compaction plugin preserves the latest recall references verbatim when it folds older messages.
 - Add cross-plugin contract tests for the footer parser, deduplication and cache bound.

@@ -269,9 +269,21 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 回看缓存仅在内存中，每个智能体最多 8 条，插件实例最多 64 条，合计按 UTF-16 估算不超过 4 MiB。这里不改变宿主自身的日志与会话留存策略。面板统计仅记录本次插件运行期间的计数。估算净节省等于压缩前后 Token 差额减去回看原文的估算量，实际账单还取决于模型、缓存和其余上下文。
 
+### 带历史复制到另一模式
+
+在 DSH 0.3 的会话菜单选择「复制到模式…」，或输入 `/mode-copy <模式 id>`。输入 `/mode-copy` 可查看已注册的预设。新会话沿用宿主复制的消息和工具历史，使用目标预设。复制并核验成功后，默认归档原会话，菜单会切换到副本。加 `--keep-old` 可保留原会话，核验失败也会保留原会话。
+
+此功能参考 [LZ-jun/dsh-purge-changer](https://github.com/LZ-jun/dsh-purge-changer)，只使用宿主已有的预设。缺少会话复制接口时，工具收纳和输出压缩仍可使用。
+
 ### 与棋谱压缩配合
 
 本仓库同时收录同门的上下文压缩后端 [`compact/`](compact/README.md)（`dsh-gokifu-compact`）。两个插件可分别安装；同时启用时，本插件负责在工具执行后精简模型看到的输出，棋谱压缩负责把更早的会话历史折叠成摘要。
+
+在工具收纳配置中启用 `kifuTools: true`，并保持 `hideOthers: true`。模型可以从棋谱索引进入工具箱，按三层查询。先用 `toolbox({action:"tree"})` 看分组，再用 `toolbox({action:"tree",query:"mcp__docs__*"})` 查看该组签名，最后用 `toolbox({action:"schema",tools:["mcp__docs__search"]})` 取完整参数。分组和工具名以当前返回为准，翻页时原样传入 `Next query`。每次查询都会检查当前权限。索引只保存入口，工具清单和参数不会写入棋谱。
+
+启用后，棋谱在摘要请求副本里用收纳提示替换宿主标明来源的工具箱说明和 PTC SDK，保留其他系统约束与原始消息。关闭该选项可恢复原提示，已有历史摘要保持原样。查询目录会占用工具调用和返回文本的上下文，不会单独调用摘要模型。
+
+接管已有会话时，棋谱可根据压缩检查点追溯缺失的原问和工具证据。遇到断档会核对同一会话的本地日志，按原截止点去重补入棋谱。日志缺失或损坏时保留待补状态。只有摘要文字、没有可追溯来源时，无法据此还原原文。
 
 当棋谱压缩折叠的消息里含有 `[lazy-tools: …]` 回看 footer 时，它会从本次待折叠输入中机械抽取最近 8 条唯一引用并逐字追加到摘要，不依赖模型记住或改写 footer；规则摘要与模型摘要两条路径都保留。上限与本插件每个智能体的回看缓存容量一致，超出缓存上限的更早引用只记录数量，不把已经不可回看的编号伪装成可用引用。
 
@@ -361,6 +373,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     catalogTokenBudget: 1200     # 一次 list 的 token 上限；超了按下面顺序降级
     hideOthers: true              # false = 只加工具箱、不收窄视图
     toolHints: true               # 按当前用户请求提示至多 3 个已收纳工具
+    kifuTools: false              # 开启三层工具查询和棋谱摘要协作
+    archiveOld: true              # 核验副本成功后归档原会话
+    openNew: true                 # 从菜单复制后打开副本
     compressOutputs: true         # 设为 false 时禁用压缩与回看，面板无法覆盖
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称

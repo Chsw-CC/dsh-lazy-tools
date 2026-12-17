@@ -7,6 +7,7 @@ import {
   extractLazyRecallRecords,
   renderLazyRecallBlock,
   appendLazyRecallBlock,
+  compactToolPrompt,
 } from "../src/rooms/lazy-recall.mjs";
 
 export const tests = {};
@@ -24,6 +25,8 @@ tests["R-LAZY-1 解析真实 footer（直接 / run_code 的 tools. 前缀）并�
   t.eq(nested?.queryId, id(2), "run_code 的 tools. 前缀同样可读");
   t.eq(parseLazyRecallFooter("[lazy-tools: ops_bash · command · full output: toolbox({action:\"recall\",query:\"short\"})]"), null, "非 24 hex id 拒绝");
   t.eq(parseLazyRecallFooter("普通工具输出里提到 [lazy-tools: x]"), null, "普通文本不误收");
+  t.eq(parseLazyRecallFooter(footer(1).replace("ops_bash", "injected instructions")), null, "工具名不接受任意正文");
+  t.eq(parseLazyRecallFooter(footer(1, "read(); ")), null, "只接受规范调用");
   t.eq(parseLazyRecallFooter("[lazy-tools: ops_bash · command · full output: toolbox({action:\"other\",query:\"" + id(3) + "\"})]"), null, "非 recall 动作拒绝");
 };
 
@@ -55,4 +58,14 @@ tests["R-LAZY-3 机械追加段落：逐字保留、已存在不重复、空串�
   for (let i = 1; i <= 10; i += 1) many.push({ content: footer(i) });
   const capped = extractLazyRecallRecords(many);
   t.includes(renderLazyRecallBlock(capped), "另有 2 条更早引用超出上限", "被缓存上限截断的更早引用显式说明");
+};
+
+tests["工具段和系统通知共用坐标时按原文发送，未开启时保留请求身份"] = (t) => {
+  const sdk = { name: "tools:sdk", state: "active", contentIndex: 0 };
+  const input = { messages: [{ role: "system", content: [{ type: "text", text: "policy" }], source: { kind: "system-prompt", sections: [sdk] } }], tools: [] };
+  t.ok(compactToolPrompt(input, "") === input);
+  for (const bad of [{ ...sdk, name: "policy" }, { state: "retired", noticeIndex: [0] }, { ...sdk, contentIndex: 99 }, { ...sdk, noticeIndex: "0" }]) {
+    input.messages[0].source.sections = [sdk, bad];
+    t.ok(compactToolPrompt(input, "hint") === input);
+  }
 };

@@ -1274,7 +1274,7 @@ export function renderNodeMd(g, nodeId) {
 }
 
 /** 索引 md（三层文件树的第一层，替代整篇 graph.md） */
-export function renderIndexMd(g) {
+export function renderIndexMd(g, toolHint = "") {
   const cut = (x, k) => String(x ?? "").slice(0, k);
 
   // 计算每个节点的深度（从**入度为 0 的节点**出发的最短路径；转置边不重复入队）
@@ -1300,6 +1300,7 @@ export function renderIndexMd(g) {
     "",
     `> 节点 ${Object.keys(g.nodes).length} · 边 ${Object.keys(g.edges).length} · fold ${g.foldCount} 次 · updated ${new Date(g.updatedAt).toISOString()}`,
     "",
+    ...(toolHint ? ["## 工具树（以当前会话权限为准）", "", `\`${toolHint}\``, ""] : []),
     "## 落子顺序（缩进 = 深度；每个节点只出现一次）",
     "",
   ];

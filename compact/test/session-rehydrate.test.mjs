@@ -1448,6 +1448,156 @@ tests["R30 历史交接跨重启持久化：未结算历史调用与待收口边
   });
 };
 
+tests["R31 快照缺头、缺尾、中间断档、等长重复时，从同一会话日志恢复完整工具步骤"] = async (t) => {
+  await withHome("r31", async (home) => {
+    const { Engine } = await loadEngine();
+    const events = oldEvents();
+    const duplicate = [...events];
+    duplicate[6] = events[2];
+    for (const [i, snapshot] of [events.slice(4), events.slice(0, 6), events.filter(e => e.seq !== 4), duplicate, []].entries()) {
+      const sid = `partial-snapshot-${i}`;
+      writeLog(home, sid, [...events, userMessageEvent(10, "日志中的当前事件")]);
+      const ctx = makeCtx();
+      const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+      const session = sessionStub(sid, 11);
+      session.snapshotEvents = () => snapshot;
+      await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+      const g = engine.graphs.get(sid);
+      t.eq(nodeList(g).map(n => n.seq).join(","), "2,5,6,9,10", `断档 ${i} 须补回全部节点`);
+      t.eq(nodeList(g).at(-1).text, "当前问题", "当前事件不从日志回放");
+      t.eq(Object.values(g.edges).map(e => e.evidence.end).join(","), "4,8", "工具结果坐标完整");
+      t.eq(g.historyPending, undefined, "完整日志已补齐");
+    }
+  });
+};
+
+tests["R32 快照和同会话日志均缺段时保留待补，完整日志出现后按原边界去重"] = async (t) => {
+  await withHome("r32", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "snapshot-and-log-gap";
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    const session = sessionStub(sid, 11);
+    session.snapshotEvents = () => oldEvents().slice(6);
+    await ctx.emitRaw("session/event", session, userMessageEvent(10, "当前问题"));
+    const g = engine.graphs.get(sid);
+    t.eq(g.historyPending, 10, "空目录不能覆盖快照不完整的证据");
+    writeLog(home, sid, oldEvents().filter(e => e.seq !== 2));
+    await ctx.emitRaw("session/event", session, userMessageEvent(11, "继续"));
+    t.eq(g.historyPending, 10, "仅含末尾序号的缺段日志仍需重试");
+    writeLog(home, sid, oldEvents());
+    await ctx.emitRaw("session/event", session, userMessageEvent(12, "修复后"));
+    t.eq(g.historyPending, undefined, "原边界已补齐");
+    t.eq(nodeList(g).map(n => n.seq).join(","), "2,5,6,9,10,11,12", "去重并重建历史顺序");
+    t.eq(Object.keys(g.edges).length, 2, "每个工具调用只保留一条边");
+  });
+};
+
+function compactedSession(id) {
+  const shadowedSeqs = [2, 3, 4, 6, 7, 8];
+  const compactionId = "external-fold";
+  const events = [
+    ...oldEvents(),
+    { seq: 10, type: "compaction/start", data: { compactionId, turn: null } },
+    { seq: 11, type: "compaction/summary", data: { compactionId, shadowedSeqs, shadowedRange: { start: 2, end: 8 } } },
+    { seq: 12, type: "user/message", surfaceOp: { op: "replace", startSeq: 2, endSeq: 8 },
+      sourceEventSeqs: [10, 11, ...shadowedSeqs],
+      data: { role: "user", source: { kind: "compact-checkpoint", compactionId }, content: [{ type: "text", text: "别的插件的摘要" }] } },
+    { seq: 13, type: "compaction/end", data: { compactionId, turn: null } },
+  ];
+  const session = { ...sessionStub(id, 15), surface: { nodes: [1, 12] }, eventAt: seq => events[seq] };
+  return { session, events };
+}
+
+tests["R33 外来压缩遮蔽原始证据，已有尾部节点时从本地补缺，完整图重启不重扫"] = async (t) => {
+  await withHome("r33", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "external-checkpoint";
+    const { session, events } = compactedSession(sid);
+    const file = writeLog(home, sid, events);
+    const root = nodePath.join(home, "chess-context");
+    const store = createPersistStore({ root });
+    const original = createGraph({ sessionId: sid, cwd: home });
+    addUserNode(original, { seq: 6, text: "已有尾部节点", constraints: [] });
+    t.ok(store.flush(session, original, { full: true }).ok, "旧图落盘");
+    let snapshots = 0;
+    session.snapshotEvents = () => { snapshots += 1; return [events[12]]; };
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(14, "当前问题"));
+    const g = engine.graphs.get(sid);
+    t.eq(nodeList(g).map(n => n.seq).join(","), "2,5,6,9,14", "摘要不入图，原始用户与工具步骤有序恢复");
+    t.eq(g.nodes[g.rootUserNodeIds[0]].seq, 2, "根目标回到原始首问");
+    t.eq(nodeList(g)[2]?.text, "已有尾部节点", "不覆盖同 seq 节点");
+    t.eq(Object.values(g.edges).map(e => g.nodes[e.from]?.seq).join(","), "2,6", "工具调用起点正确");
+    t.eq(snapshots, 0, "外来压缩断档直接使用本地完整日志");
+    t.ok(engine.persist.flush(session, g, { full: true }).ok, "补齐后基线落盘");
+    clearFlushTimers(engine);
+    nodeFs.writeFileSync(file, "broken");
+    const nextCtx = makeCtx();
+    const next = new Engine(nextCtx, { graphDir: root, auto: false });
+    await nextCtx.emitRaw("session/event", session, userMessageEvent(15, "重启后"));
+    t.eq(snapshots, 0, "完整旧图不再触发历史恢复");
+    t.eq(next.graphs.get(sid).historyPending, undefined, "不受损坏历史日志影响");
+  });
+};
+
+tests["R34 嵌套压缩按来源追溯，拒绝伪头和重复坐标，修复后只回放原截止点之前的事件"] = async (t) => {
+  await withHome("r34", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "nested-checkpoints";
+    const { session, events } = compactedSession(sid);
+    events.push({ seq: 14, type: "compaction/start", data: {} },
+      { seq: 15, type: "compaction/summary", data: { shadowedSeqs: [12] } },
+      { ...events[12], seq: 16, surfaceOp: { op: "replace", startSeq: 12, endSeq: 12 }, sourceEventSeqs: [14, 15, 12] });
+    session.seq = 18;
+    session.surface.nodes = [1, 16];
+    session.snapshotEvents = () => [events[16]];
+    const root = nodePath.join(home, "chess-context");
+    const store = createPersistStore({ root });
+    const original = createGraph({ sessionId: sid, cwd: home });
+    addUserNode(original, { seq: 6, text: "已有尾部节点", constraints: [] });
+    t.ok(store.flush(session, original, { full: true }).ok, "旧图落盘");
+    const file = writeLog(home, sid, events);
+    const badPrefix = zlib.zstdCompressSync(Buffer.from("not-json\n"));
+    nodeFs.writeFileSync(file, Buffer.concat([badPrefix, nodeFs.readFileSync(file)]));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: root, auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(17, "当前问题"));
+    const g = engine.graphs.get(sid);
+    t.eq(nodeList(g).map(n => n.seq).join(","), "6,17", "第一行无法确认身份，不回放后续内容");
+    t.eq(g.historyPending, 17, "仍待补");
+    writeLog(home, sid, [events[0], events[1], userMessageEvent(2, "重复序号"), ...events.slice(2)]);
+    await ctx.emitRaw("session/event", session, userMessageEvent(18, "再试"));
+    t.eq(nodeList(g).map(n => n.seq).join(","), "6,17,18", "重复序号不写入图");
+    writeLog(home, sid, events);
+    await ctx.emitRaw("session/event", session, userMessageEvent(19, "修复后"));
+    t.eq(g.historyPending, undefined, "成功后清除原待补标记");
+    t.eq(nodeList(g).map(n => n.seq).join(","), "2,5,6,9,17,18,19", "补齐嵌套压缩遮蔽的原问与步骤");
+  });
+};
+
+tests["R35 无快照接口的压缩会话补回了表面坐标，日志仍缺步骤时不能提前关闭待补"] = async (t) => {
+  await withHome("r35", async (home) => {
+    const { Engine } = await loadEngine();
+    const sid = "checkpoint-gap-no-snapshot";
+    const { session, events } = compactedSession(sid);
+    delete events[12].sourceEventSeqs; // 使用相邻 compaction/summary 的 shadowedSeqs
+    writeLog(home, sid, events.filter(e => e.seq !== 5));
+    const ctx = makeCtx();
+    const engine = new Engine(ctx, { graphDir: nodePath.join(home, "chess-context"), auto: false });
+    await ctx.emitRaw("session/event", session, userMessageEvent(14, "当前问题"));
+    const g = engine.graphs.get(sid);
+    t.eq(g.historyPending, 14, "缺少步骤边界");
+    await ctx.emitRaw("session/event", session, userMessageEvent(15, "继续"));
+    t.eq(g.historyPending, 14, "第二次回放仍须检查完整覆盖");
+    writeLog(home, sid, events);
+    await ctx.emitRaw("session/event", session, userMessageEvent(16, "修复后"));
+    t.eq(g.historyPending, undefined, "补全后不再待补");
+    t.eq(nodeList(g).map(n => n.seq).join(","), "2,5,6,9,14,15,16", "补回步骤并恢复原始顺序");
+  });
+};
+
 // 能力探测：写日志夹具依赖 zlib.zstdCompressSync，回放读取依赖 zlib.zstdDecompressSync。
 // 缺少任一能力时只跳过依赖 zstd 的用例；纯快照/空目录用例（R4/R9/R19/R28）继续运行。
 const HAS_ZSTD = typeof zlib.zstdCompressSync === "function" && typeof zlib.zstdDecompressSync === "function";

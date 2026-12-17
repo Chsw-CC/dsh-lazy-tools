@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as lazy from '../lib/index.js'
+import { compactToolPrompt } from '../compact/src/rooms/lazy-recall.mjs'
 import { createUsage } from '../lib/usage.js'
 import { agentPreset } from '../lib/presets.js'
 import { writeSelection } from '../lib/panel.js'
@@ -60,7 +61,7 @@ async function verify(mode) {
     })
     return { tools: body.groups.flatMap(group => group.tools), stats: body.compression.rows }
   }
-  root.provide('sessionProjections', { register: async () => ({ stateOf: () => undefined }) })
+  root.provide('sessionProjections', { register: async definition => ({ stateOf: () => definition.init() }) })
   root.provide('workingDirectory', { get: session => session.cwd, ensure: async () => process.cwd() })
   await root.plugin(SystemPrompt).await()
   await root.plugin(ToolsService).await()
@@ -147,7 +148,7 @@ async function verify(mode) {
         return decision
       })
       ctx.on('tools/execute', usage.track)
-      const plugin = root.plugin(lazy, { eager: ['ops_bash'] })
+      const plugin = root.plugin(lazy, { eager: ['ops_bash'], kifuTools: true })
       await plugin.await()
       const agent = { id: mode, session: { id: mode, header: { agentPreset: 'writer' }, firstLiveSeq: 0, append() {} } }
       agent.ctx = createScope(ctx, agent).ctx
@@ -197,6 +198,24 @@ async function verify(mode) {
       for (const key of ['skill', 'toolbox', 'mcp__docs__load_tools', 'timeline_tasks', 'get_goal']) assert.ok(initial.names.includes(key), key)
       assert.match(renderPrompt(initial.prompt), /On-demand docs fixture/)
       assert.match(renderContextSnapshot(initial.prompt), /weather/)
+      const bridge = ctx.bail('lazy-tools/kifu', agent)
+      assert.equal(bridge?.name, 'toolbox')
+      assert.ok(renderPrompt(initial.prompt).includes(bridge.hint))
+      const session = { ...agent.session, surface: { nodes: [], systemNodes: [] } }
+      const assembly = await ctx.systemPrompt.assemble({ scope: agent, session, signal, toolStep: initial.toolStep })
+      const messages = assembly.systemUpdates(false).map(update => update.message)
+      const sourceText = JSON.stringify(messages)
+      const compacted = compactToolPrompt({ messages, tools: assembly.tools }, bridge.hint)
+      assert.equal(compacted.tools, undefined)
+      assert.equal(compacted.messages.flatMap(message => message.content).filter(block => block.text === bridge.hint).length, 1)
+      assert.match(JSON.stringify(compacted.messages), /On-demand docs fixture/)
+      assert.equal(JSON.stringify(messages), sourceText)
+      assert.equal(ctx.bail('lazy-tools/kifu', { session: agent.session }), undefined)
+      const rootTree = await invoke(initial, { action: 'tree' })
+      assert.equal(rootTree.failed, false, rootTree.text)
+      assert.match(rootTree.text, /weather \(1\)/)
+      assert.doesNotMatch(rootTree.text, /timeline_tasks|load_tools|run_code/)
+      assert.match((await invoke(initial, { action: 'tree', query: 'weather' })).text, /weather\(/)
       const call = tool => ({ action: 'call', tool, arguments: {} })
       const list = await invoke(initial, { action: 'list' })
       assert.equal(list.failed, false, list.text)
@@ -257,6 +276,7 @@ async function verify(mode) {
       assert.ok(!revokedStep.names.includes('weather'))
       assert.doesNotMatch(renderContextSnapshot(revokedStep.prompt), /weather/)
       assert.doesNotMatch((await invoke(revokedStep, { action: 'list' })).text, /weather/)
+      assert.doesNotMatch((await invoke(initial, { action: 'tree', query: 'weather' })).text, /weather/)
       await unmask()
       assert.equal((await listed('weather')).mode, 'lazy', 'restored permissions must refresh the panel')
       assert.equal(ran, 1)
@@ -288,6 +308,7 @@ async function verify(mode) {
       const restoreBox = agent.ctx.tools.restrict({ deny: ['toolbox'] })
       const noBox = await step()
       assert.ok(!noBox.names.includes('toolbox') && noBox.names.includes('weather'))
+      assert.equal(ctx.bail('lazy-tools/kifu', agent), undefined)
       assert.doesNotMatch(renderPrompt(noBox.prompt), /For other capabilities use toolbox/)
       await restoreBox()
 

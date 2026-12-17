@@ -129,7 +129,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   /** 每会话的基线哈希（16 位）—— delta 帧都带它；基线重写后旧帧自然失效。 */
   const baseHash = new Map();
   /** 已写过三层树的会话（2000 边时 4000 文件会卡事件循环，只首次与 fold 后写）。 */
-  const treeWritten = new Set();
+  const treeWritten = new Map(); // session → last rendered entry point (no catalog or schemas)
   /** 已进入 graph.json/delta 但还没写过 nodes/<id>.md 的节点（fold 时补写）。 */
   const nodesPendingMd = new Map();
   /** 按图对象记录全量重写请求（同会话多个图对象互不影响）。 */
@@ -1021,7 +1021,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 落盘（三层树 + 增量帧）。写序见 `_ORDER`。
    * @returns {{ok:true, baseHash, wroteBaseline:boolean, wroteDelta:boolean} | {ok:false, error:string, dirtyKept:true}}
    */
-  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false } = {}) {
+  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false, toolHint = "" } = {}) {
     const key = String(id ?? "session");
     const p = sessionPaths(root, key);
     let wroteBaseline = false;
@@ -1123,9 +1123,10 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const firstWrite = !treeWritten.has(key);
 
       // ── index.md ──────────────────────────────────────────────
-      const needFullIndex = tree || firstWrite || !port.existsSync(p.indexFile) || port.statSync(p.indexFile).size > INDEX_APPEND_LIMIT;
+      const needFullIndex = tree || firstWrite || treeWritten.get(key) !== toolHint || !port.existsSync(p.indexFile) || port.statSync(p.indexFile).size > INDEX_APPEND_LIMIT;
       if (needFullIndex) {
-        port.writeFileSync(p.indexFile, renderIndexMd(graph), "utf8");
+        port.writeFileSync(p.indexFile, renderIndexMd(graph, toolHint), "utf8");
+        treeWritten.delete(key); // retry the index too if a later write fails
         step("index");
       } else if (!dirty.empty) {
         const append = renderIndexAppend(graph, dirty);
@@ -1202,7 +1203,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         }
       }
       // 节点文档与索引都写成功后，首次树写入才算完成；此前失败时重试仍会走首次写入补齐。
-      if (firstWrite) treeWritten.add(key);
+      treeWritten.set(key, toolHint);
       clearDirty(graph);
       step("clearDirty");
       const markerFailure = markerClearError === null
