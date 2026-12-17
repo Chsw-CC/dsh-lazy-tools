@@ -591,6 +591,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     /** ★ C216：当前已知的归档 id 集合 —— 用**前后差分**判断「刚被归档的是谁」。
      *  构造时先取一次宿主 registry 的基线；取不到就退化成「只认本进程活着的会话」。 */
     this.archivedIds = new Set();
+    this.archiveDecisions = new WeakSet();
+    this.waitingArchives = new Map();
+    this.manualCloseouts = new Set();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -2675,6 +2678,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const baselineKnown = this.archivedBaselineKnown;
     const previous = this.archivedIds;
     this.archivedIds = new Set(current);
+    for (const id of this.waitingArchives.keys()) {
+      if (!this.archivedIds.has(id)) this.waitingArchives.delete(id);
+    }
     // 这一条载荷就是写入后的权威快照 ⇒ 从下一条起，差分是准的。
     if (parsed.trusted) this.archivedBaselineKnown = true;
     // ★ C328：差分逻辑也是纯函数（`newlyArchived`），这里只做副作用
@@ -2687,8 +2693,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   // snapshot. Subscribe there too, without blocking the host's write queue.
   #awaitArchiveDecision(id, baselineKnown) {
     const decision = this.constructor.pendingArchive?.(id);
-    if (!decision) return false;
+    // Each engine observes one transition per copy. An intervening unarchive
+    // invalidates its callback; the user's next archive is independent.
+    if (!decision || this.archiveDecisions.has(decision)) return false;
+    this.archiveDecisions.add(decision);
+    this.waitingArchives.set(id, decision);
     void decision.then(accepted => {
+      if (this.waitingArchives.get(id) !== decision) return;
+      this.waitingArchives.delete(id);
       if (accepted && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown);
     }).catch(error => this.ctx.logger?.warn?.(`chess-context: 归档复核失败：${String(error)}`));
     return true;
@@ -2737,16 +2749,30 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (!session || typeof session.id !== "string") return { ok: false, error: "no session" };
     // ★ C656：补账/面板收尾也要跑一次**异步**折叠 ⇒ 全程 pin 住，闸门不许在折叠中间把图抽走。
     //   unpin 放在 finally：异常路径漏一个 pin，这张图就永远回收不掉了。
+    if (this.manualCloseouts.has(session.id)) return { ok: false, error: "收尾仍在进行" };
     const unpin = this.#pinGraph(session.id, `closeout-now:${source}`);
+    this.manualCloseouts.add(session.id);
+    const release = () => { this.manualCloseouts.delete(session.id); unpin(); };
+    let pendingHost;
     try {
-      return await this.#closeoutNowBody(agent, session, source);
+      const receipt = await this.#closeoutNowBody(agent, session, source, work => { pendingHost = work; });
+      if (pendingHost) {
+        // Keep the public timeout bounded. Only the local backfill coordinator
+        // needs this completion handle, never HTTP clients or persisted graphs.
+        Object.defineProperty(receipt, "hostCompletion", { value: pendingHost });
+        receipt.hostUnconfirmed = true;
+        receipt.ok = false;
+        receipt.error ??= "收尾超时，宿主尚未确认取消";
+      }
+      return receipt;
     } finally {
-      unpin();
+      if (pendingHost) pendingHost.then(release, release);
+      else release();
     }
   }
 
   /** `closeoutNow` 的主体（引脚由调用方负责）—— 逐条注释见上面的公开方法。 */
-  async #closeoutNowBody(agent, session, source) {
+  async #closeoutNowBody(agent, session, source, onPendingHost) {
     try {
       this.#flush(session, { full: true, closeout: true });
     } catch {
@@ -2775,7 +2801,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         attemptedFold = true;
         const beforeLastMark = foldMarkKey(g.foldMarks?.at(-1));
         const beforeCloseout = JSON.stringify(g.closeout ?? null);
-        const result = await this.#closeoutFold(agent, source);
+        const result = await this.#closeoutFold(agent, source, onPendingHost);
         const afterLastMark = foldMarkKey(g.foldMarks?.at(-1));
         const resultFolded = Number(result?.folded) > 0 || result?.folded === true;
         // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
@@ -2923,6 +2949,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   #closeout(session, source = "disposed") {
     if (!session || typeof session.id !== "string") return;
     const closeoutId = session.id;
+    if (this.manualCloseouts.has(closeoutId)) return;
     // ★ C216：同一次归档可能引来两个信号（workspace 域的 durable 写入 + 宿主顺手销毁了该会话），
     //   两者都能到 ⇒ 只让**先到的那个**做收尾，另一个在 10s 窗口内直接放行掉。
     //   注意只压「不同来源」的撞车：同一个来源再报一次（取消归档后再归档）仍然照做。
@@ -3592,7 +3619,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     return closeoutExceedsLimit(graph, this.#closeoutMaxFoldTokens());
   }
 
-  async #closeoutFold(target, trigger = "archive") {
+  async #closeoutFold(target, trigger = "archive", onPendingHost) {
     const limitMs = this.chess.closeoutTimeoutMs ?? 90_000;
     {
       // 预检：太大就别打（省一次必败的模型调用 + 90 秒等待）
@@ -3695,6 +3722,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               const raced = await Promise.race([regionWork, timeout]);
               const settled = raced === "timeout" ? await waitForCancellation(regionWork) : raced;
               if (settled === null) {
+                onPendingHost?.(regionWork);
                 chunkOfflineFallbackAllowed = false;
                 throw Object.assign(new Error("chunk timeout: host commit unconfirmed"), { code: "CHUNK_TIMEOUT" });
               }
@@ -3799,7 +3827,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     try {
       const raced = await Promise.race([work, timeout]);
       const settled = raced === "timeout" ? await waitForCancellation(work) : raced;
-      if (settled === null) return { tier: "single", skipped: "timeout", hostUnconfirmed: true };
+      if (settled === null) {
+        onPendingHost?.(work);
+        return { tier: "single", skipped: "timeout", hostUnconfirmed: true };
+      }
       const result = settled.ok ? settled.value : null;
       // ★ C501：**超时也不该直接放弃**。在线折叠撞 90s 预算时，日志仍在磁盘上 ——
       //   但必须先等宿主确认取消后的在线调用不会再提交，否则离线回退会与迟到写入双写。

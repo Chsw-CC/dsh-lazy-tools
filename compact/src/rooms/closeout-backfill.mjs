@@ -367,23 +367,30 @@ export async function runBackfill({
     }
     const itemDeadline = Date.now() + Number(perItemMs);
     let cleanup = null;
-    let activeCloseout = null;
+    let activeWork = null;
+    const runStage = (name, start) => beforeDeadline(() => {
+      // A late receipt may transfer ownership to the underlying host operation.
+      // Chain before returning so even an outer timeout sees the full lifetime.
+      const result = Promise.resolve(start());
+      const lifetime = result.then(value => value?.hostCompletion, () => undefined);
+      const clear = () => { if (activeWork === lifetime) activeWork = null; };
+      activeWork = lifetime;
+      lifetime.then(clear, clear);
+      return result;
+    }, itemDeadline, `${sessionId}（${name}）`);
     let preparing = Boolean(prepareSession);
     let record;
     try {
       if (prepareSession) cleanup = await prepareSession(sessionId, itemDeadline);
       preparing = false;
-      const resolved = await beforeDeadline(() => resolveAgent(sessionId), itemDeadline, `${sessionId}（恢复会话）`);
+      const resolved = await runStage("恢复会话", () => resolveAgent(sessionId));
       if (resolved && resolved.error !== undefined && resolved.error !== null) {
         throw resolved.error;
       }
       // 宿主两种返回都可能：直接给 agent，或 `{ agent }`
       const agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
       if (!agent?.session) throw new Error("resume 没有拿到 live agent");
-      const outcome = await beforeDeadline(() => {
-        activeCloseout = Promise.resolve(closeout(agent)).finally(() => { activeCloseout = null; });
-        return activeCloseout;
-      }, itemDeadline, `${sessionId}（收尾）`);
+      const outcome = await runStage("收尾", () => closeout(agent));
       record = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
       // ★ C518：用图上的结局复核回执（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
@@ -399,7 +406,7 @@ export async function runBackfill({
       // 超时只停止等待。在途任务退出前保留会话锁，批次返回后不再追发归档。
       if (cleanup) {
         try {
-          const unfinished = activeCloseout;
+          const unfinished = activeWork;
           await withinLimit(() => cleanup(unfinished), Number(perItemMs), `${sessionId}（还原归档）`);
           record.archiveStatus = "restored";
         } catch (error) {
@@ -469,7 +476,7 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
     return async (unfinished) => {
       if (unfinished) {
         unfinished.then(release, release);
-        throw new Error(`收尾仍在进行，未自动还原归档。请在收尾结束后核对会话：${id}`);
+        throw new Error(`恢复会话或收尾仍在进行，未自动还原归档。请在操作结束后核对会话：${id}`);
       }
       try {
         // 归档会清除置顶。临时启用后被用户置顶的会话已经交还给用户。

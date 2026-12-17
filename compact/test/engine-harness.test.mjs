@@ -2179,8 +2179,8 @@ tests["C222 K-2 已否决：工具结果清理不许挪到每一步（只在 ove
 };
 tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后只收尾一次"] = async () => {
   const { Engine, graphDir } = await load();
-  for (const inherited of [false, true]) for (const accepted of [false, true]) {
-    const id = `mode-archive-${accepted}-${inherited}`;
+  for (const inherited of [false, true]) for (const accepted of [false, true]) for (const rearchive of [false, true]) {
+    const id = `mode-archive-${accepted}-${inherited}-${rearchive}`;
     let finish;
     const decision = new Promise(resolve => { finish = resolve; });
     class Embedded extends Engine {
@@ -2194,12 +2194,17 @@ tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后�
     await ctx.emitRaw("domain/changed", archived);
     await ctx.emitRaw("domain/changed", archived);
     if (engine.everArchived.has(id) || engine.closedOutAt.has(id)) throw new Error("未确认就开始收尾");
-    // The decision represents the host state after any attempted rollback.
+    if (rearchive) {
+      await ctx.emitRaw("domain/changed", { ...archived, value: { archivedSessionIds: [] } });
+      await ctx.emitRaw("domain/changed", archived);
+      if (!engine.everArchived.has(id)) throw new Error("用户重新归档不应等待先前的复制决定");
+    }
+    const expected = accepted || rearchive;
     finish(accepted);
     await decision;
-    if (engine.everArchived.has(id) !== accepted || engine.closedOutAt.has(id) !== accepted) throw new Error("未遵从最终归档决定");
-    for (let i = 0; accepted && i < 40 && !engine.compactCalls?.length; i++) await new Promise(r => setTimeout(r, 20));
-    if ((engine.compactCalls?.length ?? 0) !== Number(accepted)) throw new Error("归档模型调用次数有误");
+    if (engine.everArchived.has(id) !== expected || engine.closedOutAt.has(id) !== expected) throw new Error("未遵从最终归档决定");
+    for (let i = 0; expected && i < 40 && !engine.compactCalls?.length; i++) await new Promise(r => setTimeout(r, 20));
+    if ((engine.compactCalls?.length ?? 0) !== Number(expected)) throw new Error("归档模型调用次数有误");
   }
 };
 tests["C216 GUI 归档不发 session/disposed：必须认 workspace 域的 durable 写入（domain/changed）"] = async () => {
@@ -3370,6 +3375,13 @@ export async function runAutoBackfillTickFixture({
         throw new Error(`unknown closeout entry fixture: ${entry}`);
       }
       report = await engine.closeoutNow({ session, options: {} });
+      if (report.hostUnconfirmed) {
+        if (!report.hostCompletion || Object.keys(report).includes("hostCompletion")) throw new Error("缺少内部完成句柄或句柄暴露给 HTTP");
+        const retry = await engine.closeoutNow({ session, options: {} });
+        if (retry.ok || retry.error !== "收尾仍在进行") throw new Error("宿主未完成就接受了重复收尾");
+        await report.hostCompletion;
+        if (engine.manualCloseouts.has(session.id)) throw new Error("迟到回执未释放会话");
+      }
     }
     // 折痕/收尾断言一律读 flush 后的磁盘 graph.json，不用驻留内存图自证落盘。
     const graphs = Object.fromEntries(specs.map((spec) => [
@@ -3390,10 +3402,27 @@ export async function runAutoBackfillTickFixture({
   }
 }
 
+tests["手动补账的单段收尾在宿主确认之前不得释放会话"] = async (t) => {
+  let ended = false;
+  const { calls } = await runAutoBackfillTickFixture({
+    sessions: [{ id: "single-unconfirmed", events: 60 }], config: { closeoutTimeoutMs: 20 },
+    entry(engine) {
+      engine.compactIfNeeded = async () => {
+        await new Promise(resolve => setTimeout(resolve, 1750));
+        ended = true;
+        return null;
+      };
+    },
+  });
+  t.eq(ended, true);
+  t.eq(calls, []);
+};
+
 tests["R2 分段超时后宽限期内成功只记在线提交，确认取消才转离线"] = async (t) => {
   for (const mode of ["commit", "cancel", "pending"]) {
     const id = `r2-grace-${mode}`;
     let aborted = false;
+    let ended = false;
     const { calls, graphs } = await runAutoBackfillTickFixture({
       sessions: [{ id, events: 300, foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 100_000 }] }],
       config: { closeoutMaxFoldTokens: 150_000, closeoutTimeoutMs: 20 },
@@ -3404,12 +3433,14 @@ tests["R2 分段超时后宽限期内成功只记在线提交，确认取消才�
           await new Promise(resolve => setTimeout(resolve, 70));
           aborted = signal.aborted;
           if (mode === "pending") await new Promise(resolve => setTimeout(resolve, 1600));
+          ended = true;
           if (mode !== "commit") throw signal.reason;
           return original(start, end, agent, signal);
         };
       },
     });
     t.eq(aborted, true, "必须真正经过取消信号");
+    t.eq(ended, true, "分段折叠仍在途");
     t.eq(calls, mode === "cancel" ? [id] : []);
     const graph = graphs[id];
     t.eq(graph.foldMarks.filter(m => m.trigger === "archive-offline").length, mode === "cancel" ? 1 : 0);

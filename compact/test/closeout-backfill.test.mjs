@@ -234,26 +234,57 @@ tests["取消归档、恢复和收尾共用截止时间，慢归档完成后才�
   }
 };
 
-tests["收尾超时保留在途标记，迟到失败只释放标记"] = async (t) => {
+tests["恢复或收尾超时保留在途标记，迟到失败只释放标记"] = async (t) => {
   mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   try {
-    const pending = Promise.withResolvers();
-    let restores = 0;
-    const opts = {
-      items: [{ sessionId: "a" }], perItemMs: 100,
-      registry: { archivedSessionIds: ["a"], unarchiveSession() {}, archiveSession() { restores++; } },
-      resolveAgent: id => ({ session: { id } }), closeout: () => pending.promise,
-    };
-    const first = backfillArchivedSessions(opts);
-    await nextTurn();
-    mock.timers.tick(100);
-    t.eq((await first).restored, 0);
-    opts.closeout = () => ({ folded: true });
-    t.includes((await backfillArchivedSessions(opts)).results[0].error, "在途");
-    pending.reject(new Error("late"));
-    await nextTurn();
-    t.eq(restores, 0);
-    t.eq((await backfillArchivedSessions(opts)).restored, 1);
+    for (const phase of ["resolveAgent", "closeout"]) {
+      const pending = Promise.withResolvers();
+      let restores = 0;
+      const opts = {
+        items: [{ sessionId: "a" }], perItemMs: 100,
+        registry: { archivedSessionIds: ["a"], unarchiveSession() {}, archiveSession() { restores++; } },
+        resolveAgent: id => ({ session: { id } }), closeout: () => ({ folded: true }),
+      };
+      const original = opts[phase];
+      opts[phase] = () => pending.promise;
+      const first = backfillArchivedSessions(opts);
+      await nextTurn();
+      mock.timers.tick(100);
+      t.eq((await first).restored, 0);
+      opts[phase] = original;
+      t.includes((await backfillArchivedSessions(opts)).results[0].error, "在途");
+      pending.reject(new Error("late"));
+      await nextTurn();
+      t.eq(restores, 0);
+      t.eq((await backfillArchivedSessions(opts)).restored, 1);
+    }
+  } finally { mock.timers.reset(); }
+};
+
+tests["超时前后返回的收尾回执均须等待底层任务真正退出"] = async (t) => {
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  try {
+    for (const late of [false, true]) {
+      const host = Promise.withResolvers(), receipt = Promise.withResolvers();
+      let restores = 0;
+      const opts = {
+        items: [{ sessionId: "a" }], perItemMs: 100,
+        registry: { archivedSessionIds: ["a"], unarchiveSession() {}, archiveSession() { restores++; } },
+        resolveAgent: id => ({ session: { id } }), closeout: () => receipt.promise,
+      };
+      const result = backfillArchivedSessions(opts);
+      await nextTurn();
+      if (late) { mock.timers.tick(100); await nextTurn(); }
+      receipt.resolve(Object.defineProperty({ ok: false, hostUnconfirmed: true }, "hostCompletion", { value: host.promise }));
+      t.eq((await result).restored, 0);
+      await nextTurn();
+      opts.closeout = () => ({ folded: true });
+      t.includes((await backfillArchivedSessions(opts)).results[0].error, "在途");
+      host.resolve();
+      await nextTurn();
+      t.eq(restores, 0);
+      t.eq((await backfillArchivedSessions(opts)).restored, 1);
+    }
   } finally { mock.timers.reset(); }
 };
 
