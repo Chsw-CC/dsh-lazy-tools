@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C739 | dsh-lazy-tools 首轮 CodeRabbit 修复：迁移/回灌持久化与配置/UI/关闭收尾边界加固 |
 | C738 | 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作 |
 | C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
 | C736 | CodeRabbit 第二十一轮审查修复：历史交接去实参、待补恢复校正、YAML/补丁结构校验与暂存/doctor 加固 |
@@ -666,6 +667,14 @@
 # 更新记录
 
 ## 未发布
+
+### C739 · dsh-lazy-tools 首轮 CodeRabbit 修复：迁移/回灌持久化与配置/UI/关闭收尾边界加固
+
+- 迁移/回灌：读取基线时重放匹配的 delta 帧并在写新图后清理旧 delta；回滚先校验 manifest 原始字节再原子恢复；`verify` 将坏图与缺失 sidecar/边纳入失败判定；再次归档合并旧 sidecar 并记录批次；CLI `--now` 仅影响归档新鲜度，不再覆盖迁移执行时间。
+- 配置/UI：`closeoutMaxFoldTokens` 正式接入 `resolveConfig` 与引擎白名单；`retainRatio` 修正严格低于阈值；UI 隐藏未在原 preset 中出现的敏感键；模型目录只在存在模型时显示选择器；保存期间的新编辑不再被 `load()` 覆盖；移除初始化/加载阶段的自动联网更新检查。
+- 关闭与补账：`closeoutNow` 仅在本轮真正写入新结局时判定成功，旧结局不再复用，落盘失败返回失败；`dispose` 同步抛错也进入错误处理；`closeout-backfill` 每项与恢复均设独立截止时间并在超时后回收；分段规划按真实 gap 坐标覆盖、未覆盖完全时保留 `partial`。
+- 持久化/解析：delta 成功帧逐帧落盘并原子重写；追加失败强制下次全量重写；`treeWritten` 延后到索引/节点/树与 delta 全部提交后；YAML flow 映射允许行尾注释；工具结果只把 diff 或明确写入回执视为成功；`world` 恢复相对路径按 cwd 归一。
+- 验证：全量 `2780 passed / 25 skipped / 6 failed`（6 条为 Linux 平台既有失败），九道门禁全绿。
 
 ### C738 · 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作
 

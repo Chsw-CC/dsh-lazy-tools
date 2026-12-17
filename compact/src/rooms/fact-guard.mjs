@@ -500,9 +500,15 @@ export function evaluateFactCandidate(candidate, source, state = {}) {
   // ④ 实参当返回值：claim 说「X 返回 Y」，引文里 Y 只出现在调用实参位置。
   const token = returnedValueToken(claim);
   if (token) {
-    const asArgument = new RegExp(`[A-Za-z_$][\\w$.]*\\s*\\([^)]*${escapeRegExp(token)}[^)]*\\)`).test(quoteText);
-    if (asArgument && !hasAny(quoteText, RETURN_SIGNAL)) {
-      reasons.push(reason(REASONS.ARGUMENT_AS_RESULT, `claim 里的返回值 ${token} 在引文中只是调用实参`));
+    const evidenceType = typeof event.eventType === "string" ? event.eventType : "";
+    // 返回值声明必须由 tool/result 支持；tool/call 的展示文本（即便带箭头/等号）只是调用记录。
+    if (evidenceType !== "" && evidenceType !== "tool/result") {
+      reasons.push(reason(REASONS.ARGUMENT_AS_RESULT, `claim 里的返回值 ${token} 来自 ${evidenceType} 调用/非结果事件，不能作为返回值证据`));
+    } else {
+      const asArgument = new RegExp(`[A-Za-z_$][\\w$.]*\\s*\\([^)]*${escapeRegExp(token)}[^)]*\\)`).test(quoteText);
+      if (asArgument && !hasAny(quoteText, RETURN_SIGNAL)) {
+        reasons.push(reason(REASONS.ARGUMENT_AS_RESULT, `claim 里的返回值 ${token} 在引文中只是调用实参`));
+      }
     }
   }
 

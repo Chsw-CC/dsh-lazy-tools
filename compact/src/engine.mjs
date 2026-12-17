@@ -897,23 +897,28 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
       return out;
     };
+    const allHits = [];
+    const addHits = (hits) => {
+      for (const file of hits) if (!allHits.includes(file)) allHits.push(file);
+    };
     for (const home of this.#historyHomes()) {
       let idx = this.#sessionLogIndex(home);
       if (idx.complete) incompleteHomes.delete(home);
       else incompleteHomes.add(home);
       const hits = collect(idx);
-      if (hits.length > 0) return { file: hits[0], files: hits, complete: incompleteHomes.size === 0 && idx.complete };
-      if (refreshOnMiss) {
+      addHits(hits);
+      if (hits.length === 0 && refreshOnMiss) {
         // 30s 缓存里没命中不等于当前文件系统没有：先强制重扫一次，再判断“无日志”。
         // 重扫成功时必须清掉该 home 之前的“不完整”记录，否则权限恢复后也永远确认不了空历史。
         idx = this.#sessionLogIndex(home, { force: true });
         if (idx.complete) incompleteHomes.delete(home);
         else incompleteHomes.add(home);
-        const retried = collect(idx);
-        if (retried.length > 0) return { file: retried[0], files: retried, complete: incompleteHomes.size === 0 && idx.complete };
+        addHits(collect(idx));
       }
+      // 不在首个目录命中就返回：日志头可能指向别的 home，校验交给候选回放逐个判断，
+      // 同时保持 home 优先级顺序（先发现的候选仍在 files 前面）。
     }
-    return { file: null, files: [], complete: incompleteHomes.size === 0 };
+    return { file: allHits[0] ?? null, files: allHits, complete: incompleteHomes.size === 0 };
   }
 
   /**
@@ -1571,15 +1576,23 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         let entry = null;
         try {
           const buf = nodeFs.readFileSync(candidate);
+          let firstSeen = false;
+          let firstWasSessionHeader = false;
           const headers = [];
           const toolResults = [];
           const stats = streamSessionEventsFromBuffer(buf, (event) => {
+            if (!firstSeen) {
+              firstSeen = true;
+              firstWasSessionHeader = event !== null && typeof event === "object" && event.type === "session";
+            }
             if (!event || typeof event !== "object") return;
             if (event.type === "session") { headers.push(event); return; }
             if (event.type === "tool/result") toolResults.push(event);
           });
-          // 与主回放相同的会话头身份校验：错放副本即使 seq/callId 恰好相同也不能结算本会话。
-          if (stats.foreignSessionHeader !== true && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
+          // 与主回放相同的会话头身份校验：必须原始首条记录就是匹配会话头，且没有第二个头；
+          // 错放副本即使 seq/callId 恰好相同也不能结算本会话。
+          if (firstWasSessionHeader && stats.foreignSessionHeader !== true
+              && headers.length === 1 && sessionLogMatchesId(headers, session.id)) entry = { toolResults };
         } catch {
           entry = null;
         }
@@ -2723,11 +2736,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //   都会被算成 `folded: true` ⇒ closeout 写着"折了"，图里一条 foldMark 都没有。
         //   证据只有两种：① 结果自报 `folded > 0`（分段/离线）；② 图里**真的多了一条 mark**（单段）。
         attemptedFold = true;
-        const marksBefore = (g.foldMarks ?? []).length;
+        const beforeLastMark = JSON.stringify((g.foldMarks ?? []).at(-1) ?? null);
+        const beforeCloseout = JSON.stringify(g.closeout ?? null);
         const result = await this.#closeoutFold(agent, source);
-        const marksAfter = (g.foldMarks ?? []).length;
+        const afterLastMark = JSON.stringify((g.foldMarks ?? []).at(-1) ?? null);
         const resultFolded = Number(result?.folded) > 0 || result?.folded === true;
-        folded = resultFolded || marksAfter > marksBefore;
+        // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
+        folded = resultFolded || beforeLastMark !== afterLastMark;
+        this._lastCloseoutWroteState = JSON.stringify(g.closeout ?? null) !== beforeCloseout;
         // ★ C572：分段折叠**不写 foldMark**（走 compactRegion），只靠 `chunkedFolded` 留证据；
         //   这里把它一并写下来，否则"折了但没有证据"会被判成欠账、反复补。
         if (result?.tier === "chunked") {
@@ -2758,30 +2774,40 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
     })();
     const stillGap = Number(debtAfter?.gapEvents ?? 0) > 0;
+    const foldWroteCloseout = this._lastCloseoutWroteState === true;
+    delete this._lastCloseoutWroteState;
     const carried = { ...(g.closeout ?? {}) };
+    if (!foldWroteCloseout) {
+      // 本次未写新结局时清掉上次的 folded/错误/停止原因，不能把旧成功带成本次成功。
+      for (const key of ["folded", "foldAttempted", "chunkedFolded", "chunkedChunks", "chunkStopped", "foldError", "foldNote", "foldOffline", "partial", "offlineCovered"]) delete carried[key];
+    }
     if (!stillGap) {
       delete carried.partial;
       delete carried.offlineUncoveredHead;
       delete carried.offlineUncoveredTail;
     }
+    const thisFolded = foldWroteCloseout ? Math.max(0, Number(carried.folded ?? 0) || 0) : (folded ? 1 : 0);
     g.closeout = {
       ...carried,
       at: Date.now(),
       eventsSinceLastFold,
       folds: (g.foldMarks ?? []).length,
       source,
-      // ★ C575：**保住段数**。`applyOfflineFoldToGraph` 已经写下 `folded: 段数`，
-      //   这里原来是布尔 `folded` ⇒ 把数字覆盖成 `true`（信息丢失，且 `Number(true)=1` 掩盖了段数）。
-      folded: Number(g.closeout?.folded ?? 0) > 0 ? Number(g.closeout.folded) : folded ? 1 : 0,
-      // ★ C575：`foldAttempted` 只在**真的尝试过折叠**时写（以前写在 if 外，"没尝试"也会被标成尝试过）
+      folded: thisFolded,
       ...(attemptedFold ? { foldAttempted: true } : {}),
-      ...(chunkedEvidence ?? {}),
+      ...(folded === false && foldError !== null ? { foldError } : {}),
+      ...(chunkedEvidence && !foldWroteCloseout ? chunkedEvidence : {}),
     };
+    if (!stillGap) delete g.closeout.partial;
     this.closedOutAt.set(session.id, { at: Date.now(), source });
+    let finalFlush = null;
     try {
-      this.#flush(session, { full: true });
-    } catch {
-      /* 同上 */
+      finalFlush = this.#flush(session, { full: true });
+    } catch (error) {
+      return { ok: false, sessionId: session.id, eventsSinceLastFold, folded, foldError, error: `收尾落盘失败：${String(error?.message ?? error).slice(0, 200)}` };
+    }
+    if (finalFlush && typeof finalFlush === "object" && finalFlush.ok === false) {
+      return { ok: false, sessionId: session.id, eventsSinceLastFold, folded, foldError, error: `收尾落盘失败：${String(finalFlush.error ?? "未知错误").slice(0, 200)}` };
     }
     return { ok: true, sessionId: session.id, eventsSinceLastFold, folded, foldError };
   }
@@ -3504,8 +3530,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
    *   这里只做**预检 + 明确日志**，不写 `g.closeout`（写了会永久挡住以后再补，那更糟）。
    *   真正的解是分段折叠（K-15 的第二步），那要改折叠区间规划，另案。
    */
+  #closeoutMaxFoldTokens() {
+    const configured = Number(this.chess.closeoutMaxFoldTokens);
+    return Number.isFinite(configured) && configured > 0 ? configured : CLOSEOUT_MAX_FOLD_TOKENS;
+  }
+
   #closeoutTooBig(graph) {
-    return closeoutExceedsLimit(graph);
+    return closeoutExceedsLimit(graph, this.#closeoutMaxFoldTokens());
   }
 
   async #closeoutFold(target, trigger = "archive") {
@@ -3519,10 +3550,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const graph = typeof id === "string" ? this.graphs.get(id) : undefined;
         // ★ C309：预检 + 切分合成一个纯函数调用（可测），这里只管执行
         // ★ C316：单段上限可配（默认 150k 保守；宿主窗口 1M 时可调大以减少补账轮次）
-        const configuredMax = Number(this.chess.closeoutMaxFoldTokens);
-        const planned = planChunkedCloseout(graph, {
-          maxTokens: Number.isFinite(configuredMax) && configuredMax > 0 ? configuredMax : CLOSEOUT_MAX_FOLD_TOKENS,
-        });
+        const configuredMax = this.#closeoutMaxFoldTokens();
+        const planned = planChunkedCloseout(graph, { maxTokens: configuredMax });
         const chunks = planned?.chunks ?? [];
         const debt = (() => {
           try {
@@ -3538,7 +3567,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           return null;
         }
         this.ctx.logger?.info?.(
-          `chess-context: 归档收尾分段折叠 ${chunks.length} 段（尾巴约 ${Math.round(tooBig.est / 1000)}k tok，单段上限 ${Math.round(CLOSEOUT_MAX_FOLD_TOKENS / 1000)}k）`,
+          `chess-context: 归档收尾分段折叠 ${chunks.length} 段（尾巴约 ${Math.round(tooBig.est / 1000)}k tok，单段上限 ${Math.round(configuredMax / 1000)}k）`,
         );
         // ★ C369：段数多时可能撞单会话超时（真机 p90 19s × 6 段 = 114s > 90s）。
         //   这里只**提醒**，不改用户配置的超时（行为不言自变）。
@@ -3855,7 +3884,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         let detachAbort = null;
         const disposeChild = () => {
           if (disposal === null && activation !== null) {
-            disposal = Promise.resolve(typeof activation.dispose === "function" ? activation.dispose() : undefined).catch((error) => {
+            disposal = (async () => {
+              if (typeof activation.dispose === "function") return activation.dispose();
+              return undefined;
+            })().catch((error) => {
               childError ??= String(error?.message ?? error).slice(0, 300);
             });
           }
@@ -4841,12 +4873,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 后续欠账筛选再也选不到该会话）。把尾缺口显式标出来，保留折痕但继续欠账。
       if (!chosenCoversRange && result && Array.isArray(result.chunks) && result.chunks.length > 0) {
         const coveredEnd = Number(result.coveredEnd ?? result.chunks.at(-1)?.end ?? rangeStart);
-        const uncoveredTail = Math.max(1, Number(result.uncoveredTail) || 0);
+        const tailStart = Number.isFinite(Number(result.uncoveredTailStart)) ? Number(result.uncoveredTailStart) : Math.max(rangeStart, coveredEnd + 1);
+        const tailEnd = Number.isFinite(Number(result.uncoveredTailEnd)) ? Number(result.uncoveredTailEnd) : rangeEnd;
+        // 明确记录日志仅前缀留下的未核实区间（含起止与事件数），写入 closeout 后由欠账筛选继续读取；
+        // 不能只留一个量化的 uncoveredTail=1，否则小尾巴会被普通门槛误当成无需核对。
+        const uncoveredTail = Math.max(Number(result.uncoveredTail) || 0, Math.max(1, tailEnd - tailStart + 1));
         result = {
           ...result,
           uncoveredTail,
-          ...(Number.isFinite(Number(result.uncoveredTailStart)) ? {} : { uncoveredTailStart: Math.max(rangeStart, coveredEnd + 1) }),
-          ...(Number.isFinite(Number(result.uncoveredTailEnd)) ? {} : { uncoveredTailEnd: rangeEnd }),
+          uncoveredTailStart: tailStart,
+          uncoveredTailEnd: tailEnd,
         };
       }
       const outcome = offlineFoldOutcome(result, { rangeStart, rangeEnd, maxSeq: rangeEnd });
@@ -5761,7 +5797,7 @@ const RESOLVE_ORDER = [
   "summaryMode", "thresholdRatio", "firstFoldRatio", "headroomTokens", "retainRatio", "retainTokens",
   "summarizationProvider", "summarizationModel", "maxTokens", "growthFloorTokens", "minFoldTokens",
   "hotLedger", "hotLedgerMaxTokens", "hotLedgerMinEvents", "hotLedgerMinFailureDelta", "hotLedgerMarkers", "hotLedgerTraceRoot", "hotLedgerReplace",
-  "onLedgerBudget", "transposition", "tier2After", "closeoutFold", "closeoutMinEvents", "closeoutTimeoutMs", "graphDir", "worldHashMaxFiles",
+  "onLedgerBudget", "transposition", "tier2After", "closeoutFold", "closeoutMinEvents", "closeoutTimeoutMs", "closeoutMaxFoldTokens", "graphDir", "worldHashMaxFiles",
   // ★ AX-06（2026-11-07）：事实守卫开关（默认 false，语义在 `resolveConfig` 里净化：只有字面 true 才开）。
   //   不加进这张白名单 ⇒ 宿主传进来的 `factGuard` 会被 `resolveChess` 静默丢掉（开关永远打不开）。
   "factGuard",
@@ -5920,8 +5956,9 @@ function collectConstraintText(g) {
 }
 
 function edgeTouchedPaths(edge) {
-  const m = /^(?:write|edit|write_file|edit_file)\(file_path=([^ ]+)/.exec(edge.action ?? "");
-  return m ? [m[1]] : [];
+  const m = /^(?:write|edit|write_file|edit_file)\(file_path=(["'])([\s\S]+?)\1|(?:write|edit|write_file|edit_file)\(file_path=([^,)]+)/.exec(edge.action ?? "");
+  const value = m ? (m[2] ?? m[3] ?? "").trim() : "";
+  return value === "" ? [] : [value];
 }
 
 /** ★ C487：规则摘要每行里 action / error 的字符上限（超出部分可按 evidence seq 回读）。 */

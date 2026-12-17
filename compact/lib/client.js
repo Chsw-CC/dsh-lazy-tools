@@ -241,7 +241,7 @@ const h = React.createElement;
      * @returns {boolean}
      */
     function modelsAvailable(models) {
-      return normalizeModelCatalog(models).length > 0;
+      return normalizeModelCatalog(models).some((group) => Array.isArray(group.models) && group.models.length > 0);
     }
 
     /**
@@ -1351,16 +1351,14 @@ const h = React.createElement;
           setDraft({ ...data.config });
           if (backfillRouteInitialized.current !== true) {
             backfillRouteInitialized.current = true;
-            setBackfillRoute({
-              summarizationProvider: data.config?.summarizationProvider ?? "",
-              summarizationModel: data.config?.summarizationModel ?? "",
-            });
+            // 暂存配置不是本次明确选择：默认跟随实时路由，只有用户主动选择才发送路由对。
+            setBackfillRoute({ summarizationProvider: "", summarizationModel: "" });
           }
           setModels(data.models ?? { providers: [] });
           // ★ U5：首屏只吃 host 的内存缓存（**不发网络**）；没有缓存才在画完之后补一次。
           const cached = data.update ?? null;
           setUpdate(cached);
-          if (cached === null) void runUpdateCheck(false);
+          // 不自动触发版本查询：面板打开只读宿主缓存，不发起任何出站 HTTP。
           return { ok: true };
         } catch (e) {
           const message = String(e.message ?? e);
@@ -1376,6 +1374,9 @@ const h = React.createElement;
         void load();
       }, [load]);
 
+      const latestDraftRef = useRef(draft);
+      useEffect(() => { latestDraftRef.current = draft; }, [draft]);
+
       const dirtyKeys = useMemo(() => {
         if (!state) return [];
         return Object.keys(draft).filter((key) => String(draft[key] ?? "") !== String(state.config?.[key] ?? ""));
@@ -1387,6 +1388,7 @@ const h = React.createElement;
         setSaved(null);
         try {
           const patch = {};
+          const draftAtSubmit = { ...draft };
           for (const key of dirtyKeys) patch[key] = draft[key];
           const checked = thresholdPatchForSave(patch);
           if (!checked.ok) throw new Error(checked.error);
@@ -1467,7 +1469,16 @@ const h = React.createElement;
             result = savedResult;
           }
           setSaved(result);
-          await load();
+          // 保存/刷新期间用户可能继续编辑：把请求发出后的新编辑合并回最新草稿，避免被 load() 整体覆盖。
+          const latestState = await callApi("state");
+          const after = latestDraftRef.current ?? draftAtSubmit;
+          const mergedDraft = { ...(latestState?.config ?? {}) };
+          for (const key of Object.keys(after)) {
+            if (String(after[key] ?? "") !== String(draftAtSubmit[key] ?? "") || !(key in mergedDraft)) mergedDraft[key] = after[key];
+          }
+          setState(latestState);
+          setDraft(mergedDraft);
+          if (latestState?.models) setModels(latestState.models);
         } catch (e) {
           setError(String(e.message ?? e));
         } finally {

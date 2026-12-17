@@ -353,12 +353,15 @@ export function classify({ tool, text, isError = false }) {
   if (cls === "write") {
     const diff = DIFF_RE.exec(body);
     if (diff) return { result: "success", verify: { kind: "diff", summary: `${diff[1]} lines changed` }, errorSnippet: "" };
-    return { result: "success", verify: { kind: "write", summary: firstLine(body).slice(0, 120) }, errorSnippet: "" };
+    if (body.trim() !== "" && (/(?:successfully\s+(?:wrote|written|created|updated|saved)|file (?:written|created|updated|saved)|wrote\b|written\b|created\b|updated\b|saved\b|写入成功|已写入|已创建|创建成功|保存成功|修改成功)/i.test(body) || /<path>[^<]+<\/path>/i.test(body))) {
+      return { result: "success", verify: { kind: "write", summary: firstLine(body).slice(0, 120) }, errorSnippet: "" };
+    }
+    // 没有 diff / 写入回执：不能把空输出或无法识别的文本当成强成功。
   }
 
   return {
     result: "unverified",
-    verify: { kind: readOnly ? "read" : "none", summary: body ? `${body.length} chars` : "empty" },
+    verify: { kind: readOnly ? "read" : "none", summary: body.trim() ? `${body.length} chars` : "empty" },
     errorSnippet: "",
     // S2a：只读工具返回了非空内容，且 ①isError ②退出码 ③测试计数 ④行首错误行 ⑤行首硬错误都没命中。
     // 这是「工具自报无错」，**不是**「有外部验证」⇒ 只给 WORKING 路径用，result 一个字不动。

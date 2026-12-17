@@ -19,6 +19,7 @@ const MAX_STAT_FILES = 200;
 
 export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {}) {
   const touched = new Set();
+  const normalizePath = (p) => nodePath.isAbsolute(p) ? p : nodePath.resolve(cwd || process.cwd(), p);
   return {
     get cwd() {
       return cwd;
@@ -38,7 +39,7 @@ export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {})
       const list = typeof paths === "string" ? [paths] : Array.isArray(paths) ? paths : [];
       for (const p of list) {
         if (typeof p !== "string" || p.length < 2) continue;
-        const abs = nodePath.isAbsolute(p) ? p : nodePath.resolve(cwd || process.cwd(), p);
+        const abs = normalizePath(p);
         if (touched.size < 2000) touched.add(abs);
       }
     },
@@ -68,7 +69,10 @@ export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {})
     },
     /** 从磁盘状态恢复（重启后继续用同一份触碰集合）。 */
     restore(paths) {
-      for (const p of paths ?? []) touched.add(String(p));
+      for (const p of paths ?? []) {
+        if (typeof p !== "string" || p.length < 2) continue;
+        touched.add(normalizePath(p));
+      }
     },
   };
 }

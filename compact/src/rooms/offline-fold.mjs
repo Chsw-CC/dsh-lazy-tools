@@ -295,8 +295,31 @@ export function readDefaultModel(home, profile = "") {
   };
   /** 解析 `{ provider: x, model: y }` 行内 flow 映射（键顺序任意，支持带引号值）。 */
   const parseFlowConfig = (raw) => {
-    const text = String(raw ?? "").trim();
-    if (!text.startsWith("{") || !text.endsWith("}")) return null;
+    let text = String(raw ?? "").trim();
+    if (!text.startsWith("{")) return null;
+    // 找到与开头 { 匹配的 }（跳过引号里的花括号），其后只允许 YAML 行内注释。
+    let scanQuote = null;
+    let scanDepth = 0;
+    let closeAt = -1;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (scanQuote !== null) {
+        if (scanQuote === '"' && ch === "\\") { i += 1; continue; }
+        if (scanQuote === "'" && ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+        if (ch === scanQuote) scanQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { scanQuote = ch; continue; }
+      if (ch === "{") scanDepth += 1;
+      else if (ch === "}") {
+        scanDepth -= 1;
+        if (scanDepth === 0) { closeAt = i; break; }
+      }
+    }
+    if (closeAt < 0) return null;
+    const trailing = text.slice(closeAt + 1);
+    if (!/^[ \t]*(?:#.*)?$/.test(trailing)) return null;
+    text = text.slice(0, closeAt + 1);
     const body = text.slice(1, -1);
     const out = new Map();
     let quote = null;
@@ -2168,11 +2191,26 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       //   这里用 `uncoveredTailStart`（剩余第一条可折的真实 seq）与 `uncoveredTailEnd`。
       const tailStart = Number(result?.uncoveredTailStart);
       const tailEnd = Number(result?.uncoveredTailEnd);
+      const actualHeadFrom = Number(result?.headFrom);
+      const actualHeadTo = Number(result?.headTo);
+      // 尾部优先折叠留下新的前缀缺口时，必须写实际事件坐标 headFrom..headTo，
+      // 不能用请求区间起点和事件条数推算，否则下次预选窗口不含任何欠账消息。
+      if (uncoveredHead > 0 && Number.isFinite(actualHeadFrom) && Number.isFinite(actualHeadTo)) {
+        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining) } };
+      }
       const fallbackFrom = Number.isFinite(prevGap) && prevGap > 0 ? Math.max(gapFrom, Number(result?.coveredEnd ?? gapFrom) + 1) : gapFrom;
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
     })(),
-    ...(uncoveredTail > 0 ? { offlineUncoveredTail: { events: uncoveredTail } } : {}),
+    ...(uncoveredTail > 0
+      ? {
+          offlineUncoveredTail: {
+            ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
+            ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
+            events: uncoveredTail,
+          },
+        }
+      : {}),
   };
   return { marksAdded: chunks.length, partial };
 }

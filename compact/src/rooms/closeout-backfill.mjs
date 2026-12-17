@@ -137,10 +137,27 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   //   但前段（head）那段**从来没被压过**，如果不记着它，这个洞就**永久消失**了
   //   （真机 2026-11-04：8cc34e32 前段 8,000+ 事件就是这样被"折过去了"）。
   //   所以把 `closeout.offlineUncoveredHead` 当成**未结清的欠账**带出来。
-  const gapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
+  const headGapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
   // ★ C523：兼容两种历史写法（`from` 是新的，`start` 是脚本早期写的）—— 两种都要认，否则游标永远是 1
   const gapHead = graph?.closeout?.offlineUncoveredHead ?? {};
-  const gapStart = Number(gapHead.from ?? gapHead.start ?? 1) || 1;
+  // 前缀日志折叠留下的未核实尾部带明确区间时必须进入筛选；普通尾巴（无区间）仍走 tail 门槛。
+  const tailInfo = graph?.closeout?.offlineUncoveredTail ?? {};
+  const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
+  const tailStart = Number(tailInfo.from ?? tailInfo.start);
+  const tailEnd = Number(tailInfo.end ?? tailInfo.to);
+  const explicitTailGap =
+    tailGapEvents > 0 &&
+    Number.isFinite(tailStart) &&
+    Number.isFinite(tailEnd) &&
+    tailStart > 0 &&
+    tailEnd >= tailStart;
+  const gapEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  const gapStart = headGapEvents > 0
+    ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
+    : explicitTailGap ? tailStart : 1;
+  const gapEnd = headGapEvents > 0
+    ? Number(gapHead.end ?? gapHead.to)
+    : explicitTailGap ? tailEnd : NaN;
   const hasGap = gapEvents > 0;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
@@ -160,7 +177,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
    *
    *   判据改成**各自独立**：洞够大算欠，尾巴够大也算欠。两个方向都只会让 `due` **变宽**
    *   （严格放宽，不会把任何原本 due 的会话变回不欠），已有用例语义不变。 */
-  const due = (hasGap && gapEvents >= minEvents) || (!closedOut && tail >= minEvents);
+  const due = (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -174,7 +191,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(Number(gapHead.end ?? gapHead.to)) ? { end: Number(gapHead.end ?? gapHead.to) } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
   };
 }
@@ -326,8 +343,10 @@ export async function runBackfill({
       continue;
     }
     let agent = null;
+    const itemDeadline = Date.now() + perItemMs;
     try {
-      const resolved = await resolveAgent(sessionId);
+      const remainResolve = Math.max(1, itemDeadline - Date.now());
+      const resolved = await withTimeout(Promise.resolve().then(() => resolveAgent(sessionId)), remainResolve, `${sessionId}（恢复会话）`);
       if (resolved && resolved.error !== undefined && resolved.error !== null) {
         const message = resolved.error?.message ?? resolved.error;
         push({ ...base, ok: false, error: String(message).slice(0, 200) });
@@ -344,7 +363,8 @@ export async function runBackfill({
       continue;
     }
     try {
-      const outcome = await withTimeout(Promise.resolve().then(() => closeout(agent)), perItemMs, sessionId);
+      const remainClose = Math.max(1, itemDeadline - Date.now());
+      const outcome = await withTimeout(Promise.resolve().then(() => closeout(agent)), remainClose, sessionId);
       const merged = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
       // ★ C518：以**图上的结局**为准（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
@@ -401,28 +421,35 @@ export async function backfillArchivedSessions({ items = [], registry, resolveAg
       return false; // 归档不回去也不能让补账结果变成失败 —— 账已经补上了
     }
   };
+  const itemLimit = Number.isFinite(Number(perItemMs)) && Number(perItemMs) > 0 ? Number(perItemMs) : DEFAULT_PER_ITEM_MS;
   const resolveWrapped = async (id) => {
     if (!canCycle || !archived.has(id)) return resolveAgent(id);
-    await registry.unarchiveSession(id);
+    const deadline = Date.now() + itemLimit;
+    let unarchived = false;
     try {
-      const resolved = await resolveAgent(id);
+      await withTimeout(Promise.resolve().then(() => registry.unarchiveSession(id)), Math.max(1, deadline - Date.now()), `${id}（取消归档）`);
+      unarchived = true;
+      const remaining = Math.max(1, deadline - Date.now());
+      const resolved = await withTimeout(Promise.resolve().then(() => resolveAgent(id)), remaining, `${id}（恢复会话）`);
       const agent = resolved && typeof resolved === "object" && resolved.session ? resolved : resolved?.agent ?? null;
       if (!agent || !agent.session) throw new Error("resume 没有拿到 live agent");
       return resolved;
     } catch (error) {
-      await restore(id); // 拿不到 agent：原样归档回去，别把会话留成"已取消归档"
+      if (unarchived) await restore(id); // 拿不到 agent：原样归档回去，别把会话留成"已取消归档"
       throw error;
     }
   };
   const closeoutWrapped = async (agent) => {
     const id = agent?.session?.id;
+    const deadline = Date.now() + itemLimit;
     try {
-      return await closeout(agent);
+      return await withTimeout(Promise.resolve().then(() => closeout(agent)), Math.max(1, deadline - Date.now()), `${String(id)}（收尾）`);
     } finally {
       if (id !== undefined) await restore(String(id));
     }
   };
-  const report = await runBackfill({ items, resolveAgent: resolveWrapped, closeout: closeoutWrapped, dryRun, perItemMs, onProgress });
+  // 外层多留还原归档的余量；超时也会等 finally 的归档还原完成再进入下一项。
+  const report = await runBackfill({ items, resolveAgent: resolveWrapped, closeout: closeoutWrapped, dryRun, perItemMs: itemLimit + 1500, onProgress });
   return { ...report, restored, canCycle };
 }
 

@@ -251,7 +251,11 @@ export function findPresetFilesDetailed(home = resolveHome(), profile = "desktop
         continue;
       }
       const text = state.text;
-      if (text === null) continue;
+      if (text === null) {
+        // 活动 bundle 清单已经声明该补丁文件，却读不到内容：发现结果不完整，不能当成“无补丁”。
+        errors.push(`活动 bundle ${bundle} 声明的补丁文件不存在或无法读取：${file}`);
+        continue;
+      }
       const item = { name: bundle, file, text, pendingState: state.pendingState };
       const declaresPreset = text.includes("@deepseek-ai/dsh-agent-preset");
       if (bundle === PKG_NAME) {
@@ -1852,7 +1856,7 @@ export function saveConfig(patch, options = {}) {
       return;
     }
     const restoreTmp = `${filePath}.restore-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
-    nodeFs.writeFileSync(restoreTmp, snapshot.data);
+    nodeFs.writeFileSync(restoreTmp, snapshot.data, { mode: 0o600 });
     if (snapshot.mode !== null && snapshot.mode !== undefined) {
       try { nodeFs.chmodSync(restoreTmp, snapshot.mode); } catch { /* 尽力保留权限 */ }
     }
@@ -1870,8 +1874,8 @@ export function saveConfig(patch, options = {}) {
       const tmpMeta = `${plan.metaPath}.tmp-${stamp}`;
       // 先登记再写：正文写成功、meta 写失败时 catch 也能清掉已落盘的临时正文。
       prepared.push({ plan, tmpPending, tmpMeta });
-      nodeFs.writeFileSync(tmpPending, plan.text, "utf8");
-      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256: plan.liveSha256, pendingSha256: plan.pendingSha256 }), "utf8");
+      nodeFs.writeFileSync(tmpPending, plan.text, { encoding: "utf8", mode: 0o600 });
+      nodeFs.writeFileSync(tmpMeta, JSON.stringify({ version: 1, liveSha256: plan.liveSha256, pendingSha256: plan.pendingSha256 }), { encoding: "utf8", mode: 0o600 });
     }
   } catch (error) {
     for (const item of prepared) { cleanupTemp(item.tmpPending); cleanupTemp(item.tmpMeta); }
@@ -2315,6 +2319,10 @@ function sequenceIdValueAtLine(line) {
 function presetEngineMemberEntries(presetLines, offset = 0) {
   const entries = new Map();
   const found = findCompactionPluginMembers(presetLines);
+  if (found.uncertain === true) {
+    Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    return entries;
+  }
   if (!found.structured) return entries;
   const tracker = createBlockScalarTracker();
   const kinds = presetLines.map((line) => tracker.skipLineKind(line));
@@ -2366,7 +2374,9 @@ function structuralForeignPresetEntries(text, lines, skip) {
     // 用提取器返回的真实起始行号，绝不在全文里按首行文本重定位（块标量里出现同样示例时会错位）。
     const blockStart = Number.isInteger(block.startLine) ? block.startLine : -1;
     if (blockStart < 0 || blockStart >= lines.length) continue;
-    for (const [idIndex, entry] of presetEngineMemberEntries(block.lines, blockStart)) {
+    const blockEntries = presetEngineMemberEntries(block.lines, blockStart);
+    if (blockEntries.uncertain === true) Object.defineProperty(entries, "uncertain", { value: true, enumerable: false });
+    for (const [idIndex, entry] of blockEntries) {
       entries.set(idIndex, entry);
     }
   }
@@ -2421,6 +2431,9 @@ function matchForeignPresetsSpecDetailed(text, options = {}) {
     : options.allowedIdStarts instanceof Set
       ? entriesFromAllowedIdStarts(lines, options.allowedIdStarts)
       : structuralForeignPresetEntries(text, lines, skip);
+  if (allowedEntries.uncertain === true) {
+    return { found: true, value: null, error: "引擎成员结构键无法确认，无法安全读取 config.foreignPresets" };
+  }
   for (const [i, entry] of allowedEntries) {
     if (skip[i]) continue;
     const blockIndent = entry.seqIndent ?? 0;
@@ -2996,7 +3009,8 @@ function applyInner(ctx) {
   const llm = ctx?.llm;
   const catalog = async () => {
     try {
-      return await modelCatalog(llm);
+      // 整个目录共享一个首屏预算，避免多个 provider 各自 4s 超时串行叠加拖住 state。
+      return await withinBudget(modelCatalog(llm), CATALOG_CALL_TIMEOUT_MS, "catalog lookup timed out");
     } catch {
       return { providers: [] };
     }
@@ -3053,6 +3067,11 @@ function applyInner(ctx) {
           if (foreignInfo.source === "preset") presetConfig.foreignPresets = foreignInfo.value;
           else if (foreignInfo.source === "default") delete presetConfig.foreignPresets;
           const effectiveConfig = described.effective;
+          // 面板诊断只需要 schema 白名单键；preset 文件里的任意未知/敏感标量不得随 state 返回。
+          const presetConfigWhitelisted = {};
+          for (const key of Object.keys(effectiveConfig)) {
+            if (Object.prototype.hasOwnProperty.call(presetConfig, key)) presetConfigWhitelisted[key] = presetConfig[key];
+          }
           const fields = describeFields().map((field) => {
             if (field.key !== "foreignPresets") return field;
             if (typeof foreignInfo.error === "string" && foreignInfo.error !== "") {
@@ -3098,8 +3117,8 @@ function applyInner(ctx) {
             // ★ B4：`config` 给的是**引擎生效值**（缺失键补默认、非法值按引擎规则净化）。
             //   页面直接渲染它就不会再把 true/semantic 显示成「未配置/空」。
             config: effectiveConfig,
-            // 文件里实际写了哪些键（诊断用；也是「哪些是用户显式设过」的事实来源）
-            presetConfig,
+            // 文件里实际写了哪些 schema 白名单键（诊断用；未知敏感字段不返回）
+            presetConfig: presetConfigWhitelisted,
             configOrigins:
               foreignInfo.source === "user"
                 ? { ...described.origins, foreignPresets: "user" }

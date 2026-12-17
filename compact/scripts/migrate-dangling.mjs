@@ -72,13 +72,17 @@ function printHelp() {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (!Number.isFinite(opts.now)) {
+    console.error("✗ --now 必须是有限毫秒时间戳");
+    process.exit(2);
+  }
   let result;
   let code = 0;
   try {
     if (opts.mode === "dry-run") {
       result = dryRun(opts.root, { now: opts.now, only: opts.only });
     } else if (opts.mode === "apply") {
-      result = apply(opts.root, { now: opts.now, backupRoot: opts.backupRoot, only: opts.only, maxAgeMs: opts.force ? 0 : undefined });
+      result = apply(opts.root, { now: opts.now, freshNow: Date.now(), backupRoot: opts.backupRoot, only: opts.only, maxAgeMs: opts.force ? 0 : undefined });
     } else if (opts.mode === "merge") {
       result = mergeMany(opts.mergeTarget, { apply: opts.applyMerge, backupRoot: opts.backupRoot, now: opts.now });
       if (!result.ok) code = 1;

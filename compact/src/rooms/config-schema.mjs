@@ -326,6 +326,7 @@ export function resolveConfig(raw = {}) {
     closeoutFold: c.closeoutFold !== false,
     closeoutMinEvents: num(c.closeoutMinEvents, describe("closeoutMinEvents").default),
     closeoutTimeoutMs: num(c.closeoutTimeoutMs, describe("closeoutTimeoutMs").default),
+    closeoutMaxFoldTokens: num(c.closeoutMaxFoldTokens, describe("closeoutMaxFoldTokens").default),
     graphDir: str(c.graphDir, describe("graphDir").default),
     worldHashMaxFiles: num(c.worldHashMaxFiles, describe("worldHashMaxFiles").default),
     // ★ AX-01：默认 false 的开关 —— 只有字面 true 才开（`!== false` 语义在这里是反的，
@@ -335,7 +336,7 @@ export function resolveConfig(raw = {}) {
     queryRecall: c.queryRecall === true,
   };
   // 与 A2-4 之前 engine.mjs 的结尾修正逐字相同：保留尾部不得 ≥ 触发阈值。
-  if (out.retainRatio >= out.thresholdRatio) out.retainRatio = Math.max(0.05, out.thresholdRatio - 0.05);
+  if (out.retainRatio >= out.thresholdRatio) out.retainRatio = Math.max(0.05, Math.min(out.thresholdRatio - 0.05, out.thresholdRatio - 1e-6));
   return out;
 }
 
@@ -395,7 +396,7 @@ export function describeConfig(presetConfig = {}) {
     origins[key] = valid ? "preset" : "sanitized";
   }
   if (typeof effective.retainRatio === "number" && typeof effective.thresholdRatio === "number" && effective.retainRatio >= effective.thresholdRatio) {
-    effective.retainRatio = Math.max(0.05, effective.thresholdRatio - 0.05);
+    effective.retainRatio = Math.max(0.05, Math.min(effective.thresholdRatio - 0.05, effective.thresholdRatio - 1e-6));
     origins.retainRatio = "adjusted";
   }
   const unconfiguredKeys = Object.keys(defaults)

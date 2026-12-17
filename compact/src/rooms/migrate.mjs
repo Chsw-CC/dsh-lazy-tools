@@ -23,7 +23,7 @@
 import nodeFs from "node:fs";
 import nodePath from "node:path";
 import crypto from "node:crypto";
-import { fromJSON, toJSON, renderIndexMd } from "./kifu-model.mjs";
+import { fromJSON, toJSON, renderIndexMd, decodeDeltaFrames, applyDelta } from "./kifu-model.mjs";
 import { graphRoot } from "./kifu-persist.mjs";
 import { classifyDangling, DANGLING_STALE_MS } from "./ledger.mjs";
 
@@ -80,6 +80,26 @@ export function writeFileAtomic(file, text) {
     }
     throw err;
   }
+}
+
+/** 读取会话图并重放与当前基线匹配的有效 delta；无法安全重放则拒绝迁移。 */
+function loadGraphWithDelta(dir, graphFile) {
+  const text = nodeFs.readFileSync(graphFile, "utf8");
+  const base = fromJSON(text);
+  const deltaFile = `${graphFile}.delta.jsonl`;
+  if (!nodeFs.existsSync(deltaFile)) return { g: base, text, deltaFile, deltaApplied: 0 };
+  const dtext = nodeFs.readFileSync(deltaFile, "utf8");
+  if (dtext.trim() === "") return { g: base, text, deltaFile, deltaApplied: 0 };
+  let decoded;
+  try {
+    decoded = decodeDeltaFrames(dtext, sha256(text).slice(0, 16));
+  } catch (error) {
+    throw new Error(`delta 无法解析，拒绝迁移：${String(error?.message ?? error)}`);
+  }
+  if (decoded.badTail || decoded.staleBase) throw new Error("delta 存在坏尾或基线哈希不匹配，无法安全重放");
+  let g = fromJSON(toJSON(base));
+  for (const frame of decoded.frames) applyDelta(g, frame);
+  return { g, text, deltaFile, deltaApplied: decoded.frames.length };
 }
 
 /** 递归列文件（相对路径、字节、sha256），用于备份清单。 */
@@ -196,14 +216,14 @@ export function dryRun(root, { now = Date.now(), only = null } = {}) {
   const perSession = [];
   const badGraphs = [];
   for (const dir of sessions) {
-    const text = nodeFs.readFileSync(nodePath.join(dir, "graph.json"), "utf8");
-    let g;
+    let loaded;
     try {
-      g = fromJSON(text);
+      loaded = loadGraphWithDelta(dir, nodePath.join(dir, "graph.json"));
     } catch (err) {
       badGraphs.push(recordBad(nodePath.basename(dir), err));
       continue;
     }
+    const { g, text } = loaded;
     const plan = planSession(g, { now });
     candidates += plan.candidates.length;
     live += plan.live.length;
@@ -316,15 +336,26 @@ export function rollback(backupDir) {
   if (!nodeFs.existsSync(manifestFile)) throw new Error(`备份缺少 MANIFEST.json：${backupDir}`);
   const manifest = JSON.parse(nodeFs.readFileSync(manifestFile, "utf8"));
   const wanted = new Set(manifest.files.map((f) => f.rel));
+  // 改动任何目标文件前，按清单校验所有源文件的原始字节；任何一项失败都不覆盖当前图。
+  for (const f of manifest.files) {
+    if (f.rel === "MANIFEST.json") continue;
+    const src = nodePath.join(backupDir, f.rel);
+    if (!nodeFs.existsSync(src)) throw new Error(`备份缺少文件：${f.rel}`);
+    const buf = nodeFs.readFileSync(src);
+    const sha = crypto.createHash("sha256").update(buf).digest("hex");
+    if (buf.length !== f.bytes || sha !== f.sha256) throw new Error(`备份源文件哈希不一致：${f.rel}`);
+  }
   let restored = 0;
   for (const f of manifest.files) {
     if (f.rel === "MANIFEST.json") continue;
     const src = nodePath.join(backupDir, f.rel);
     const dst = nodePath.join(manifest.source, f.rel);
     nodeFs.mkdirSync(nodePath.dirname(dst), { recursive: true });
-    nodeFs.copyFileSync(src, dst);
-    const sha = sha256(nodeFs.readFileSync(dst, "utf8"));
-    if (sha !== f.sha256) throw new Error(`恢复后哈希不一致：${f.rel}`);
+    const tmp = `${dst}.rollback-${process.pid}-${Date.now()}`;
+    nodeFs.copyFileSync(src, tmp);
+    const sha = crypto.createHash("sha256").update(nodeFs.readFileSync(tmp)).digest("hex");
+    if (sha !== f.sha256) { nodeFs.rmSync(tmp, { force: true }); throw new Error(`恢复后哈希不一致：${f.rel}`); }
+    nodeFs.renameSync(tmp, dst);
     restored += 1;
   }
   let removed = 0;
@@ -342,10 +373,11 @@ export function rollback(backupDir) {
  * 真执行：新鲜度守卫 → 整目录备份 → 逐会话写 sidecar + 删 residue + 重建 index.md。
  * @throws 有「最近 120s 内被写过」的会话时拒绝执行（插件可能正在跑）
  */
-export function apply(root, { now = Date.now(), backupRoot = backupsRoot(), stamp = new Date(), maxAgeMs = APPLY_FRESHNESS_MS, only = null } = {}) {
+export function apply(root, { now = Date.now(), freshNow = now, backupRoot = backupsRoot(), stamp = new Date(), maxAgeMs = APPLY_FRESHNESS_MS, only = null } = {}) {
+  if (!Number.isFinite(Number(now))) throw new Error("apply: now 必须是有限时间戳");
   // 守卫必须点名**具体文件**：图在 1.9.2 起是增量落盘，只报「graph.json 新鲜」
   // 会让人误以为主图没动就能 apply —— 真正在写的是 delta。
-  const fresh = freshEvidence(root, { now, maxAgeMs, only });
+  const fresh = freshEvidence(root, { now: freshNow, maxAgeMs, only });
   if (fresh.length > 0) {
     const sessions = new Set(fresh.map((hit) => hit.session));
     const detail = fresh.slice(0, 3).map((hit) => `${hit.session} 的 ${hit.file}`).join("、");
@@ -364,30 +396,45 @@ export function apply(root, { now = Date.now(), backupRoot = backupsRoot(), stam
   const badGraphs = [...dry.badGraphs];
   for (const dir of selectedSessions(root, only)) {
     const graphFile = nodePath.join(dir, "graph.json");
-    const text = nodeFs.readFileSync(graphFile, "utf8");
-    let g;
+    let loaded;
     try {
-      g = fromJSON(text);
+      loaded = loadGraphWithDelta(dir, graphFile);
     } catch (err) {
       if (!badGraphs.some((b) => b.session === nodePath.basename(dir))) badGraphs.push(recordBad(nodePath.basename(dir), err));
       continue;
     }
+    const { g, text, deltaFile } = loaded;
     const plan = planSession(g, { now });
     if (plan.residue.length === 0) continue;
     const before = Buffer.byteLength(text);
     const sourceSha = sha256(text);
     const sidecar = buildSidecar(g, plan.residue, { now, sourceSha, sessionId: nodePath.basename(dir) });
     sidecar.source.bytes = before;
-    writeFileAtomic(nodePath.join(dir, SIDECAR_NAME), JSON.stringify(sidecar, null, 1));
+    const sidecarFile = nodePath.join(dir, SIDECAR_NAME);
+    // 同一会话再次归档时保留旧 sidecar 中的边，避免新批次覆盖旧批次的恢复记录。
+    if (nodeFs.existsSync(sidecarFile)) {
+      try {
+        const old = JSON.parse(nodeFs.readFileSync(sidecarFile, "utf8"));
+        if (old && Array.isArray(old.edges)) {
+          const byId = new Map();
+          for (const edge of old.edges) if (edge && typeof edge.id === "string") byId.set(edge.id, edge);
+          for (const edge of sidecar.edges) byId.set(edge.id, edge);
+          sidecar.edges = [...byId.values()];
+          sidecar.batches = [...(Array.isArray(old.batches) ? old.batches : [{ at: old.generatedAt ?? null, edges: old.edges.map((e) => e.id) }]), { at: new Date(now).toISOString(), edges: plan.residue.map((e) => e.id) }];
+        }
+      } catch { /* 旧 sidecar 损坏时仍写本批次，校验阶段会暴露 */ }
+    }
+    writeFileAtomic(sidecarFile, JSON.stringify(sidecar, null, 1));
     const n = removeEdges(g, plan.residue.map((e) => e.id));
     const next = toJSON(g);
     writeFileAtomic(graphFile, next);
+    if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
     writeFileAtomic(nodePath.join(dir, "index.md"), renderIndexMd(g));
     archived += plan.residue.length;
     deleted += n;
     bytesBefore += before;
     bytesAfter += Buffer.byteLength(next);
-    perSession.push({ session: nodePath.basename(dir), archived: plan.residue.length, deleted: n, bytesBefore: before, bytesAfter: Buffer.byteLength(next) });
+    perSession.push({ session: nodePath.basename(dir), archived: plan.residue.length, archivedIds: plan.residue.map((e) => e.id), deleted: n, bytesBefore: before, bytesAfter: Buffer.byteLength(next) });
   }
   const summary = {
     mode: "apply",
@@ -523,11 +570,14 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
 
   let text;
   let g;
+  let deltaFile = `${graphFile}.delta.jsonl`;
   try {
-    text = nodeFs.readFileSync(graphFile, "utf8");
-    g = fromJSON(text);
+    const loaded = loadGraphWithDelta(dir, graphFile);
+    text = loaded.text;
+    deltaFile = loaded.deltaFile;
+    g = loaded.g;
   } catch (error) {
-    result.errors.push(`graph.json 读不出（${String(error?.message ?? error)}）`);
+    result.errors.push(`graph.json/delta 读不出（${String(error?.message ?? error)}）`);
     return result;
   }
   result.graphBytesBefore = Buffer.byteLength(text);
@@ -571,6 +621,7 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   const indexFile = nodePath.join(dir, "index.md");
   if (nodeFs.existsSync(indexFile)) nodeFs.copyFileSync(indexFile, nodePath.join(backupDir, "index.md"));
   writeFileAtomic(graphFile, next);
+  if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
   writeFileAtomic(indexFile, renderIndexMd(g));
   result.indexRebuilt = true;
   writeFileAtomic(
@@ -661,7 +712,18 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   const samples = [];
   const badGraphs = [];
   const backupGraphs = new Map();
+  let applyInfoParsed = null;
+  const applyRecords = new Map();
   if (backupDir && nodeFs.existsSync(backupDir)) {
+    const applyFileEarly = nodePath.join(backupDir, "APPLY.json");
+    if (nodeFs.existsSync(applyFileEarly)) {
+      try {
+        applyInfoParsed = JSON.parse(nodeFs.readFileSync(applyFileEarly, "utf8"));
+        for (const rec of Array.isArray(applyInfoParsed?.perSession) ? applyInfoParsed.perSession : []) {
+          if (rec && typeof rec.session === "string") applyRecords.set(rec.session, rec);
+        }
+      } catch { /* 下面统一报告 */ }
+    }
     for (const dir of listSessions(backupDir)) {
       const p = nodePath.join(dir, "graph.json");
       try {
@@ -685,7 +747,14 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     candidates += plan.candidates.length;
     fromBroken += plan.fromBroken.length;
     const sidecarFile = nodePath.join(dir, SIDECAR_NAME);
-    if (!nodeFs.existsSync(sidecarFile)) continue;
+    const sidecarExists = nodeFs.existsSync(sidecarFile);
+    // 根据 APPLY.json 的逐会话删除记录，缺少 sidecar 也必须报错并核对边 ID。
+    const applyRecord = applyRecords.get(sid);
+    const expectedIds = Array.isArray(applyRecord?.archivedIds) ? applyRecord.archivedIds : [];
+    if (!sidecarExists) {
+      if (expectedIds.length > 0) problems.push(`${sid}: 归档记录含 ${expectedIds.length} 条已删除边，但 sidecar 丢失`);
+      continue;
+    }
     checkedSessions += 1;
     let sidecar;
     try {
@@ -694,23 +763,30 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       problems.push(`${sid}: sidecar 不是合法 JSON（${err.message}）`);
       continue;
     }
-    if (sidecar.format !== SIDECAR_FORMAT || sidecar.version !== SIDECAR_VERSION) problems.push(`${sid}: sidecar 格式/版本不对`);
-    if (!Array.isArray(sidecar.edges)) problems.push(`${sid}: sidecar.edges 不是数组`);
-    const ids = new Set((sidecar.edges ?? []).map((e) => e.id));
+    const validSidecar = sidecar !== null && typeof sidecar === "object";
+    if (!validSidecar || sidecar.format !== SIDECAR_FORMAT || sidecar.version !== SIDECAR_VERSION) problems.push(`${sid}: sidecar 格式/版本不对`);
+    if (!validSidecar || !Array.isArray(sidecar.edges)) {
+      problems.push(`${sid}: sidecar.edges 不是数组`);
+      continue;
+    }
+    const sidecarValidEdges = sidecar.edges.filter((e) => e !== null && typeof e === "object" && typeof e.id === "string" && e.id.length > 0);
+    if (sidecarValidEdges.length !== sidecar.edges.length) problems.push(`${sid}: sidecar 含无效边条目`);
+    const ids = new Set(sidecarValidEdges.map((e) => e.id));
     sidecarEdges += ids.size;
     for (const id of ids) if (g.edges[id]) problems.push(`${sid}: 归档后 graph 仍含 ${id}`);
+    for (const id of expectedIds) if (!ids.has(id)) problems.push(`${sid}: sidecar 缺少本次归档记录中的边 ${id}`);
     if (plan.residue.length !== 0) problems.push(`${sid}: 归档后仍有 ${plan.residue.length} 条 residue`);
     if (backupGraphs.has(sid)) {
       const before = backupGraphs.get(sid);
-      for (const e of sidecar.edges ?? []) {
-        if (!before.edges[e.id]) problems.push(`${sid}: 备份图里找不到 ${e.id}`);
+      for (const e of sidecarValidEdges) {
+        if (!before.edges?.[e.id]) problems.push(`${sid}: 备份图里找不到 ${e.id}`);
       }
     }
   }
   if (backupDir) {
     const applyFile = nodePath.join(backupDir, "APPLY.json");
     if (nodeFs.existsSync(applyFile)) {
-      const applyInfo = JSON.parse(nodeFs.readFileSync(applyFile, "utf8"));
+      const applyInfo = applyInfoParsed ?? JSON.parse(nodeFs.readFileSync(applyFile, "utf8"));
       if (applyInfo.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfo.fromBroken}，现在 ${fromBroken}`);
       if (typeof applyInfo.candidates === "number" && applyInfo.candidates !== candidates) {
         problems.push(`candidates 变了：apply 时 ${applyInfo.candidates}，现在 ${candidates}（P6C-2 要求候选一条不动）`);
@@ -726,8 +802,10 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   for (const dir of sessions) {
     const f = nodePath.join(dir, SIDECAR_NAME);
     if (!nodeFs.existsSync(f)) continue;
-    const sc = JSON.parse(nodeFs.readFileSync(f, "utf8"));
-    for (const e of sc.edges ?? []) all.push({ sid: nodePath.basename(dir), edge: e });
+    let sc;
+    try { sc = JSON.parse(nodeFs.readFileSync(f, "utf8")); } catch { continue; }
+    if (!sc || !Array.isArray(sc.edges)) continue;
+    for (const e of sc.edges) if (e && typeof e === "object" && typeof e.id === "string") all.push({ sid: nodePath.basename(dir), edge: e });
   }
   for (let i = 0; i < Math.min(10, all.length); i += 1) {
     const pick = all[Math.floor(rand() * all.length)];
@@ -754,6 +832,6 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     samples,
     badGraphs,
     problems,
-    ok: problems.length === 0 && residue === 0,
+    ok: problems.length === 0 && residue === 0 && badGraphs.length === 0,
   };
 }

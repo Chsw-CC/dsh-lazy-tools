@@ -248,7 +248,7 @@ export function extractQueryAnchors(queryText) {
   // ★ C702 第二道闸：**病态长游程**才是 O(n²) 的真凶 —— 一个 2 万字符、中间没有空白的长 token
   //   会让「必须含 `/`」的那条正则在其上反复回溯。真实锚点（路径 / 符号）不可能有几百字符，
   //   所以把超长游程整体抹成空格：一遍线性扫描，不回溯，不丢任何有意义的锚点。
-  const raw = bounded.replace(new RegExp(`[^\s]{${MAX_TOKEN_CHARS},}`, "g"), " ");
+  const raw = bounded.replace(new RegExp(`[^\\s]{${MAX_TOKEN_CHARS},}`, "g"), " ");
   const paths = [];
   const symbols = [];
   const seenPath = new Set();

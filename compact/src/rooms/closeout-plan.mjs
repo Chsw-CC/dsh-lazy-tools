@@ -81,23 +81,40 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
   //   不处理的话：`closeoutExceedsLimit` 看到 tail=0 直接返回 null ⇒ 分段计划 0 段 ⇒
   //   这类会话永远补不了（真机 session-example：尾巴 0 事件、缺口 1,043k tok、0 段）。
   const gap = debt?.gap ?? null;
-  const gapEvents = Number(gap?.events ?? 0);
+  const gapEvents = Math.max(0, Number(gap?.events ?? 0));
+  const tailEvents = Math.max(0, Number(debt?.tail ?? 0));
   const tooBig = closeoutExceedsLimit(graph, maxTokens);
   if (tooBig === null && gapEvents === 0) return null;
-  const tailEvents = Math.max(0, Number(tooBig?.tail ?? 0)) + gapEvents;
-  // 起点就用缺口的 `from`（seq 从 1 开始，别减成 0）
-  // ★ C577（复核发现的 off-by-one）：没有缺口时从 `lastFoldSeq` 起，会把**已经折过的那 1 个事件**
-  //   再算一次（`lastFoldSeq` 本身已被覆盖）。起点必须是它的下一个。
-  const fromSeq = gapEvents > 0 ? Math.max(1, Number(gap?.from ?? 1)) : Math.max(1, Number(debt?.lastFoldSeq ?? 0) + 1);
-  const chunks = planCloseoutChunks({
-    fromSeq,
-    tail: tailEvents,
-    tokensPerEvent: debt?.tokensPerEvent ?? null,
-    maxTokens,
-    maxChunks,
-  });
-  const est = tooBig?.est ?? (debt?.tokensPerEvent === null || debt?.tokensPerEvent === undefined ? null : Math.round(gapEvents * debt.tokensPerEvent));
-  return { est, tail: tailEvents, chunks, ...(gapEvents > 0 ? { gap: { from: gap?.from, events: gapEvents } } : {}) };
+  const per = Number(debt?.tokensPerEvent);
+  const chunkEvents = Number.isFinite(per) && per > 0 ? Math.max(1, Math.floor(maxTokens / per)) : Infinity;
+  const maxParts = Math.max(1, Number(maxChunks) || 1);
+  const chunks = [];
+  // 头部缺口优先：有真实 end 坐标时必须按坐标切，不能用事件条数推算终点。
+  if (gapEvents > 0) {
+    const gapFrom = Math.max(1, Number(gap?.from ?? 1));
+    const gapEndRaw = Number(gap?.end ?? gap?.to);
+    if (Number.isFinite(gapEndRaw) && gapEndRaw >= gapFrom) {
+      const span = Math.max(1, gapEndRaw - gapFrom + 1);
+      const parts = Math.min(maxParts, Math.max(1, Math.ceil(gapEvents / chunkEvents)));
+      for (let i = 0; i < parts; i += 1) {
+        const start = Math.round(gapFrom + (span * i) / parts);
+        const end = i === parts - 1 ? gapEndRaw : Math.round(gapFrom + (span * (i + 1)) / parts) - 1;
+        const events = Math.max(1, Math.round((gapEvents * (end - start + 1)) / span));
+        chunks.push({ start, end, estTokens: Number.isFinite(per) ? Math.round(events * per) : 0 });
+      }
+    } else {
+      chunks.push(...planCloseoutChunks({ fromSeq: gapFrom, tail: gapEvents, tokensPerEvent: per, maxTokens, maxChunks: Math.max(1, maxParts - chunks.length) }));
+    }
+  }
+  // 尾巴与缺口分开规划：起点是 lastFoldSeq 的下一个；预算只用于下一段，不超过 maxChunks。
+  const remainingParts = Math.max(0, maxParts - chunks.length);
+  if (tailEvents > 0 && remainingParts > 0) {
+    const tailFrom = Math.max(1, Number(debt?.lastFoldSeq ?? 0) + 1);
+    chunks.push(...planCloseoutChunks({ fromSeq: tailFrom, tail: tailEvents, tokensPerEvent: per, maxTokens, maxChunks: remainingParts }));
+  }
+  const totalEvents = gapEvents + tailEvents;
+  const est = tooBig?.est ?? (!Number.isFinite(per) ? null : Math.round(totalEvents * per));
+  return { est, tail: totalEvents, chunks, ...(gapEvents > 0 ? { gap: { from: gap?.from, events: gapEvents, ...(Number.isFinite(Number(gap?.end)) ? { end: Number(gap.end) } : {}) } } : {}) };
 }
 
 /**
@@ -219,11 +236,14 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     return next;
   }
   if (result.tier === "chunked") {
-    const folded = Number(result.folded) || 0;
-    const chunks = Number(result.chunks) || 0;
+    const folded = Math.max(0, Number(result.folded) || 0);
+    const chunks = Math.max(0, Number(result.chunks) || 0);
     next.folded = folded;
     next.chunkedFolded = folded;
     next.chunkedChunks = chunks;
+    // 只有成功段覆盖全部目标范围才算结清；部分成功必须保留 partial 欠账，不能凭 folded>0 结清。
+    if (folded < chunks) next.partial = true;
+    else if (folded > 0) delete next.partial;
     // ★ C479：分段没折完必须留原因（deadline / error / 其它），否则 closeout 只剩一句 folded:0
     if (typeof result.stopped === "string" && result.stopped !== "") next.chunkStopped = result.stopped;
     if (typeof result.error === "string" && result.error !== "") next.foldError = result.error.slice(0, 300);

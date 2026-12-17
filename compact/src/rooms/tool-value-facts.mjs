@@ -527,7 +527,11 @@ function collectJsonFacts({ jsonText, add }) {
   const valueOf = (member) => {
     if (valueCache.has(member.key)) return valueCache.get(member.key);
     let box;
-    try {
+    const rawValue = jsonText.slice(member.valueStart, member.valueEnd).trim();
+    if (/^-?[0-9]+$/.test(rawValue) && !Number.isSafeInteger(Number(rawValue))) {
+      // 超出安全整数范围的 ID：保留原文数字串，避免 JSON.parse 舍入成别的 ID。
+      box = { ok: true, value: rawValue };
+    } else try {
       const value = JSON.parse(`{${jsonText.slice(member.keyStart, member.valueEnd)}}`)[member.key];
       box = { ok: value !== undefined, value };
     } catch {
