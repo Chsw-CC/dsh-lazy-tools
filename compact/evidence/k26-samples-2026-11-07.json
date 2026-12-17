@@ -1,0 +1,53 @@
+{
+  "schema": "k26-samples-v1",
+  "createdAt": "2026-11-06T19:57:28.848Z",
+  "rule": "main sessions only (no parentSession, origin != subagent), nonempty lastOfflineSummary >=200 chars, latest at first, max 12",
+  "eligible": 925,
+  "scannedCandidates": 339,
+  "excludedSubagents": 327,
+  "selected": 12,
+  "labelsStatus": "EMPTY",
+  "sampleIds": [
+    "3e5184c771fe",
+    "8c678f2713ab",
+    "168afea37985",
+    "bf76bd58e088",
+    "742abd40bb51",
+    "379a3eec3058",
+    "516fa5255293",
+    "5da399a948a1",
+    "4bf0167f42b2",
+    "7332e0114786",
+    "180af4aaf4cd",
+    "ddfadb4244bc"
+  ],
+  "summaryChars": [
+    5331,
+    3856,
+    6734,
+    4171,
+    2453,
+    8711,
+    4938,
+    6403,
+    10547,
+    3607,
+    5561,
+    5645
+  ],
+  "summaryHashes": [
+    "748be8cd702082b5fd464427c4086e296cfe25b1c98d09f25d03cf334313f515",
+    "f82abef2dd547658d7a82eeea33959bbe610973fc9e4e24e68d41ec9dc3f606d",
+    "984ff14b5a0e9f3df8561d17c5151c5a18a0d0a7b4f71cc995f3381b87c39154",
+    "7d47bb4c83dabb31120c8ee961837104d1ca286089528596954e4123e63e7636",
+    "a09ebbfc97dc65714705acd8e33b00e3d788a73be1ad33a9a011a3239625824d",
+    "5f50a47bac8e31ffa604dff1aba537739ee5fc2f8af8d01bc234a6f36b035c46",
+    "35002f4956c2d541c3e8974cb6ae1599f4098214631b9690ef04973db27b258c",
+    "916e3411920dab5b34d847d1f280287095ab30c7285f766fed70a63bd94e6a70",
+    "8438c13b76bc3120eebc45165166172da825a529f963932aad9b244d2a560d37",
+    "f39896ddd044fd9f002189f27c0250c291c789847c90feed4b11f2cf1d963528",
+    "8f06c8dbc3cc87d51337aaf463b1eb0288a2e2654482b2c93b40ea334b622e2e",
+    "ee9b4f85bfb0797220fb893b70c4e433c8efb51a43b880b3f337cf420ca57ae5"
+  ],
+  "note": "Main sessions only. No summary text, sid, path, or human labels are included. K-26 precision remains NOT_RUN."
+}

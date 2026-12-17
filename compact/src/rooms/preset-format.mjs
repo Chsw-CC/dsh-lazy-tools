@@ -1,0 +1,684 @@
+/**
+ * preset-format —— preset 引擎块的**唯一**文本事实（A2-1，2026-10-30）
+ *
+ * 为什么独立成房间：这段代码决定 preset YAML 里的「压缩后端那一块」长什么样 ——
+ * 注释文本、键顺序、缩进、引号规则都是**给人看的契约**（契约文档 §2.9「preset 块」）。
+ * 它同时被两个房间使用：
+ *   · R13 install（scripts/install.mjs）—— 安装器写块；
+ *   · R11 ui-host（src/ui.mjs）—— 设置页保存时按实际值渲染。
+ *
+ * 在此之前 ui-host 反向 import 了 scripts/install.mjs（R-A 唯一红点：src → scripts）。
+ * 搬家只搬位置，**一个字节的块格式都不许变** —— 本文件的每个字符都是逐行搬来的。
+ *
+ * 兼容：scripts/install.mjs 保留同名 re-export（test/ui.test.mjs、test/ui-config.test.mjs、
+ * test/install-link.test.mjs 都从那里取）。删掉那行 re-export **不会**让文件加载失败，
+ * 而是让 `ui`(38/16)、`ui-config`(8/5)、`ui-security`(19/6) 的用例在**运行期**红
+ * （导入得到 `undefined`，不是 SyntaxError）；`install-link` 仍 29/0。
+ */
+
+export const PKG_NAME = "dsh-gokifu-compact";
+import { createBlockScalarTracker, isBlockScalarHeader } from "./yaml-block-scalar.mjs";
+
+export const ENTRY_ID = "gokifu-compact";
+
+/**
+ * 找到 `- id: compaction-basic` 那一块并整块替换（按缩进判断块边界）。
+ * @returns 新文本；找不到返回 null
+ */
+export function replaceCompactionBlock(text, blockLines) {
+  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const scalarTracker = createBlockScalarTracker();
+  // 只排除块标量正文里的伪成员；块标量头本身仍参与缩进边界判断（浅缩进的 suffix: | 必须结束组）。
+  const inBlockScalar = lines.map((line, i) => scalarTracker.skipLineKind(line).blockScalar && !isBlockScalarHeader(line.trimStart()));
+  const startPattern = /^(\s*)- id: compaction-basic\s*$/;
+  let start = -1;
+  let foundIndent = "";
+  for (let i = 0; i < lines.length; i += 1) {
+    if (inBlockScalar[i]) continue;
+    const m = startPattern.exec(lines[i]);
+    if (m) {
+      start = i;
+      foundIndent = m[1];
+      break;
+    }
+  }
+  if (start < 0) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (inBlockScalar[i]) continue;
+    const line = lines[i];
+    if (line.trim().length === 0) continue;
+    if (/^\s*#/.test(line)) continue;
+    const lead = (/^\s*/.exec(line)[0] ?? "").length;
+    if (lead === foundIndent.length && /^-\s/.test(line.trim())) {
+      end = i;
+      break;
+    }
+    if (lead < foundIndent.length) {
+      end = i;
+      break;
+    }
+  }
+  const replacement = blockLines.map((line) => foundIndent + line);
+  return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join(eol);
+}
+
+/** 逐成员替换文件中全部 `compaction-basic` 块；返回 { text, count }。 */
+export function replaceAllCompactionBlocks(text, blockLines) {
+  let current = text;
+  let count = 0;
+  for (let guard = 0; guard < 1000; guard += 1) {
+    const next = replaceCompactionBlock(current, blockLines);
+    if (next === null) break;
+    current = next;
+    count += 1;
+  }
+  return { text: current, count };
+}
+
+/** 在保留原始换行符（含 CRLF）的文本里，按 parseEngineBlock 的行范围替换 raw。 */
+export function replaceEngineBlockRaw(text, parsed, rewrittenRaw) {
+  if (!parsed || typeof parsed.raw !== "string" || !Number.isInteger(parsed.rawStartLine) || !Number.isInteger(parsed.rawEndLine)) return null;
+  const source = String(text);
+  const matches = [...source.matchAll(/\r?\n/g)];
+  const offsetOf = (line) => {
+    if (line <= 0) return 0;
+    if (line === matches.length + 1) return source.length; // 末项独占结束行的 EOF 哨兵
+    if (line > matches.length + 1) return null;
+    return matches[line - 1].index + matches[line - 1][0].length;
+  };
+  const start = offsetOf(parsed.rawStartLine);
+  const end = offsetOf(parsed.rawEndLine);
+  if (start === null || end === null || !(start <= end) || end > source.length) return null;
+  const eol = parsed.rawStartLine < matches.length ? matches[parsed.rawStartLine][0] : (/\r\n/.test(source) ? "\r\n" : "\n");
+  const rewritten = rewrittenRaw.replace(/\n/g, eol);
+  const original = source.slice(start, end);
+  // parsed.raw 自带的空白行/末尾换行属于块本体；原始区间比它多出的换行才是与下一项之间的分隔。
+  // 无论 rewritten 自己是否已以换行结尾，都要把这个分隔原样补回，不能因末尾已有 \n 就吞掉。
+  const countLineBreaks = (value) => (String(value).match(/\r?\n/g) ?? []).length;
+  const trailingLineBreaks = (value) => {
+    const match = /(?:\r?\n)+$/.exec(String(value));
+    return match === null ? { count: 0, text: "" } : { count: countLineBreaks(match[0]), text: match[0] };
+  };
+  const rawTail = trailingLineBreaks(parsed.raw);
+  const originalTail = trailingLineBreaks(original);
+  // original = raw（规范化）覆盖的物理行 + 行尾换行 + 分隔下一项的空白/换行；
+  // raw 尾部的空行数与 original 完整尾部换行数之差只是「raw 没有、但 physical 行需要」的额外分隔。
+  const separatorCount = Math.max(0, originalTail.count - rawTail.count);
+  let tail = "";
+  if (trailingLineBreaks(rewrittenRaw).count === 0) {
+    // 新渲染块不带尾换行：完整继承原块尾部的换行/空行（否则会少一个行尾并粘住下一项）。
+    tail = originalTail.text;
+  } else if (separatorCount > 0) {
+    // rewritten 自带内容尾换行（如 |+ 块标量）：仍要额外补回末尾分隔，不能因已有换行就吞掉。
+    const tokens = [...originalTail.text.matchAll(/\r?\n/g)];
+    tail = tokens.slice(-separatorCount).map((m) => m[0]).join("");
+  }
+  return source.slice(0, start) + rewritten + tail + source.slice(end);
+}
+
+/** 我们的引擎块（不含缩进，缩进由 replaceCompactionBlock 加）。 */
+/**
+ * 检测「用户层 patch 是否把压缩引擎又盖回官方实现」。
+ *
+ * 为什么（2026-11-02 实机事故）：profile 的 `cordis.patch.yml`（用户层）是**最后**应用的一层。
+ * GUI 的预设编辑器/快照会把它整份复制出来（含 `- id: preset-*` 与内层的 compaction 成员）；
+ * 一旦里面写的是 `@deepseek-ai/dsh-compaction-basic`，插件 bundle 层里"换成 engine"的覆盖就被遮蔽 ——
+ * 表现是：插件 UI 正常、工具齐全、doctor 的「压缩后端已接管」还是 ✓，但会话里跑的其实是官方压缩，
+ * keeper 根本没跑（`chess-context/` 不再落盘）。这是静默失效，必须单独检查。
+ *
+ * @param {string} patchText 用户层 patch 文本
+ * @returns {string[]} 被遮蔽的 preset id 列表（空数组 = 没被遮蔽）
+ */
+export function findShadowedUserPresets(patchText) {
+  const LF = String.fromCharCode(10);
+  const CR = String.fromCharCode(13);
+  const lines = String(patchText ?? "")
+    .split(LF)
+    .map((line) => (line.endsWith(CR) ? line.slice(0, -1) : line));
+  const found = [];
+  let current = null;
+  for (const line of lines) {
+    // 只看**顶层** `- id: preset-*`（行首无缩进），缩进的是内层成员
+    const preset = /^-\s*id:\s*(preset-[A-Za-z0-9._-]+)\s*$/.exec(line);
+    if (preset) {
+      current = { id: preset[1], bad: false };
+      found.push(current);
+      continue;
+    }
+    if (current === null) continue;
+    if (/dsh-compaction-basic/.test(line) || /^-\s*id:\s*compaction-basic\s*$/.test(line)) current.bad = true;
+  }
+  return found.filter((item) => item.bad).map((item) => item.id);
+}
+
+export function engineBlock() {
+  return [
+    `# ★ 压缩后端：棋谱式增量 fold（失败记忆 + 手割 + 置换检测）。`,
+    `#   替换掉原来的 @deepseek-ai/dsh-compaction-basic —— 两者会抢同一个 ctx.compaction。`,
+    `#   回滚：dsh-gokifu-compact revert   （恢复 .bak-before-gokifu-* 备份）`,
+    `- id: ${ENTRY_ID}`,
+    `  name: '${PKG_NAME}/engine'`,
+    `  config:`,
+    `    auto: true                # 自动压缩：继承基类的 between-step 压力触发`,
+    `    thresholdRatio: 0.45      # 压力闸：min(窗口×0.45, 窗口−输出预留−64K)`,
+    `    firstFoldRatio: 0.30      # 首折阈值：只作用于本会话第一次 fold（0 = 关闭）`,
+    `    headroomTokens: 65536`,
+    `    retainRatio: 0.16         # 逐字保留的近期尾部`,
+    `    growthFloorTokens: 40000  # 增长闸：距上次 fold 至少新增这么多 token`,
+    `    minFoldTokens: 8000`,
+    `    autoBackfill: true        # 【已停用】引擎不读这一行（真正的开关是下一行）；留着只为老 preset 兼容`,
+    `    autoArchiveBackfill: false # 后台自动补折归档会话尾巴；打开会**产生模型摘要费用**（实测历史上花过 $11.05、真实使用 0 次，故默认关）`,
+    `    summaryMode: hybrid       # hybrid | rules（零模型调用）| llm`,
+    `    summarizationProvider: '' # 留空 = 跟随当前路由`,
+    `    summarizationModel: ''    # 想用免费模型，先确认 provider 模型表里有那个 id`,
+    `    hotLedger: true`,
+    `    hotLedgerMaxTokens: 500`,
+    `    hotLedgerMarkers: semantic`,
+    `    hotLedgerReplace: true`,
+    `    queryRecall: false         # 按当前问题里的文件/符号补已有证据（默认关，零模型调用）`,
+    `    transposition: true`,
+    `    tier2After: 8`,
+    `    closeoutFold: true       # 归档（session/disposed）时补一次折叠，别留未压缩的尾巴`,
+    `    closeoutMinEvents: 40    # 尾巴至少这么多事件才补（太少不值得一次模型调用）`,
+    `    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续`,
+    `    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）`,
+    `    foreignPresets: ''        # 留空 = 只接管官方四个预设；'all' 或 id 列表（preset-ops-ptc,preset-hub）= 连别的插件的 preset 一起接管（写机器级 patch；首次启动尚未读取新覆盖，正常退出时才写入，之后再次启动才应用）`,
+  ];
+}
+
+/**
+ * 解析 preset 文本里我们那一块（`- id: gokifu-compact`）。
+ * raw 覆盖「紧贴 id 行的注释 + 整块」，这样替换时注释不会重复。
+ */
+/** 解析映射行开头的直接键（支持裸键与单/双引号键）。 */
+function parseMappingKeyContent(content) {
+  const source = String(content ?? "");
+  const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(source);
+  const propPrefix = propMatch === null ? "" : propMatch[0];
+  const body = source.slice(propPrefix.length);
+  const m = /^(?:([A-Za-z0-9_.-]+)|'((?:[^']|'')*)'|"(?:[^"\\]|\\.)*")\s*:/.exec(body);
+  if (m === null) return null;
+  let key;
+  if (m[1] !== undefined) key = m[1];
+  else if (m[2] !== undefined) key = m[2].replace(/''/g, "'");
+  else {
+    const token = /^"(?:[^"\\]|\\.)*"/.exec(body)[0];
+    key = token.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  // 原始键 token（含引号，不含冒号后的空白）：未编辑字段写回时保留引号形状。
+  const rawKeyMatch = /^(?:[A-Za-z0-9_.-]+|'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")/.exec(body);
+  const rawKey = rawKeyMatch === null ? null : rawKeyMatch[0];
+  return { key, rawKey, propPrefix, rest: body.slice(m[0].length) };
+}
+
+const KEY_STYLES = Symbol("gokifu.presetKeyStyles");
+
+export function parseEngineBlock(text) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  // 块标量正文（persona suffix 里的示例）不参与 id / config 匹配；头行保留给 config 检查
+  // 以便 `config: |` 仍按不支持的写法报错。
+  const tracker = createBlockScalarTracker();
+  const kinds = lines.map((line) => tracker.skipLineKind(line));
+  const skip = kinds.map((kind, i) => {
+    if (!kind.skip) return false;
+    const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+    return !isBlockScalarHeader(lines[i].slice(lead));
+  });
+  const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  let start = -1;
+  let indent = "";
+  let directFieldIndent = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (skip[i]) continue;
+    const m = idRe.exec(lines[i]);
+    if (m) {
+      start = i;
+      indent = m[1];
+      directFieldIndent = m[1].length + m[2].length;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  // 往上吞掉同缩进的注释行（它们属于这一块）
+  let first = start;
+  while (first > 0 && /^\s*#/.test(lines[first - 1]) && /^(\s*)/.exec(lines[first - 1])[1].length === indent.length) first -= 1;
+  // 往下找块尾：同缩进的下一个条目，或更浅的层级
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim().length === 0) continue;
+    if (/^\s*#/.test(line)) continue;
+    const lead = /^(\s*)/.exec(line)[1].length;
+    if (lead <= indent.length && /^-\s/.test(line.trim())) {
+      end = i;
+      break;
+    }
+    if (lead < indent.length) {
+      end = i;
+      break;
+    }
+  }
+  const raw = lines.slice(first, end).join("\n");
+  // 原始行号：调用方需在带 CRLF 的原文中按同一行范围定位，不能拿归一化后的 raw 做子串替换。
+  const rawStartLine = first;
+  const rawEndLine = end;
+  const config = {};
+  const keyStyles = {};
+  let configIndent = -1;
+  let fieldIndent = -1;
+  let configError = null;
+  for (let i = start + 1; i < end; i += 1) {
+    const propCandidate = kinds[i]?.propertyLine === true && !isBlockScalarHeader(lines[i].slice((/^[ \t]*/.exec(lines[i]) ?? [""])[0].length));
+    if (skip[i] && !propCandidate) continue;
+    const line = lines[i];
+    if (line.trim().length === 0) continue;
+    const lead = /^(\s*)/.exec(line)[1].length;
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (configIndent < 0) {
+      // 只把引擎条目自己的直接字段当成引擎 config；metadata.config 等嵌套键必须跳过。
+      if (lead !== directFieldIndent) continue;
+      const entry = parseMappingKeyContent(content);
+      if (entry === null || entry.key !== "config") continue;
+      if (propCandidate) {
+        // `config: &cfg` 这类节点属性行不能被跳过器静默当成普通行，否则会返回空配置。
+        configError = `config 带节点属性（${content.slice(0, 60)}），无法安全保留其它字段`;
+        break;
+      }
+      const rest = entry.rest.trim();
+      if (rest !== "" && !rest.startsWith("#")) {
+        // 内联 flow mapping 无法在不重写其它字段的情况下安全保留，拒绝暂存。
+        configError = "config 不是块映射（内联写法无法安全保留其它字段）";
+        break;
+      }
+      configIndent = lead;
+      continue;
+    }
+    if (lead <= configIndent) break;
+    if (fieldIndent < 0) fieldIndent = lead;
+    if (lead > fieldIndent) {
+      // 嵌套内容/块标量正文：无法安全 round-trip 时拒绝保存，避免丢字段。
+      configError = "config 含嵌套结构或块标量，无法安全保留其它字段";
+      break;
+    }
+    if (lead < fieldIndent) continue;
+    const field = parseMappingKeyContent(content);
+    if (field === null) {
+      configError = `无法解析 config 行：${content.slice(0, 60)}`;
+      break;
+    }
+    const fieldName = field.key;
+    if (field.rawKey !== null && field.rawKey !== fieldName) keyStyles[fieldName] = field.rawKey;
+    const rawValue = field.rest.trim();
+    if (rawValue === "" || rawValue.startsWith("#") || isBlockScalarHeader(rawValue) || /^[!&]/.test(rawValue)) {
+      configError = `config 字段 ${fieldName} 是嵌套/块标量或节点属性，无法安全保留`;
+      break;
+    }
+    // 只有 foreignPresets 保留历史空集合兼容规则（`[]`/`{}` → 空串）；其它字段的 YAML
+    // 集合值若强行转成字符串会改掉类型（如 modelPolicies: [] 被写成 ''），暂存前明确拒绝。
+    if (/^[\[{]/.test(rawValue) && fieldName !== "foreignPresets") {
+      configError = `config 字段 ${fieldName} 是 YAML 集合/嵌套结构（${rawValue.slice(0, 24)}），无法安全保留类型`;
+      break;
+    }
+    let value;
+    const quotedValue = rawValue.startsWith("'") || rawValue.startsWith('"');
+    if (fieldName === "foreignPresets" && !quotedValue && rawValue.startsWith("[")) {
+      const close = rawValue.indexOf("]");
+      if (close < 0 || rawValue.slice(close + 1).replace(/#.*$/, "").trim() !== "") {
+        configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
+        break;
+      }
+      const inner = rawValue.slice(1, close).trim();
+      if (inner === "") value = "";
+      else {
+        const items = inner.split(",").map((item) => {
+          const parsedItem = parseScalar(item);
+          if (typeof parsedItem !== "string") return null;
+          return parsedItem.trim();
+        });
+        if (items.some((item) => item === null || item === "" || /[\[\]{}]/.test(item))) {
+          configError = "无法解析 config 字段 foreignPresets 的 YAML 列表";
+          break;
+        }
+        value = items.join(",");
+      }
+    } else {
+      value = parseScalar(field.rest);
+    }
+    if (value === undefined) {
+      configError = `无法解析 config 字段 ${fieldName}`;
+      break;
+    }
+    config[fieldName] = value;
+  }
+  if (Object.keys(keyStyles).length > 0) {
+    Object.defineProperty(config, KEY_STYLES, { value: keyStyles, enumerable: true });
+  }
+  return configError === null
+    ? { indent, raw, rawStartLine, rawEndLine, config, commentLines: [] }
+    : { indent, raw, rawStartLine, rawEndLine, config, commentLines: [], configError };
+}
+
+/** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */
+function rewriteNameValueInBlock(lines, start, idIndent, blockEnd) {
+  let fieldIndent = null;
+  for (let i = start + 1; i < blockEnd; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "" || /^\s*#/.test(line)) continue;
+    const lead = (/^\s*/.exec(line) ?? [""])[0].length;
+    if (lead <= idIndent) break;
+    if (fieldIndent === null) fieldIndent = lead;
+    if (lead !== fieldIndent) continue;
+    const content = line.slice(lead);
+    const entry = parseMappingKeyContent(content);
+    if (entry === null || entry.key !== "name") continue;
+    // 精确切开 name 键与冒号后的空白/节点属性，只替换标量值本体。
+    const propMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(content);
+    const propPrefix = propMatch === null ? "" : propMatch[0];
+    const body = content.slice(propPrefix.length);
+    const keyMatch = /^(?:name|'name'|"name")[ \t]*:/.exec(body);
+    if (keyMatch === null) return { status: "error" };
+    const rest = body.slice(keyMatch[0].length);
+    const gap = (/^[ \t]*/.exec(rest) ?? [""])[0];
+    const afterGap = rest.slice(gap.length);
+    const valuePropMatch = /^(?:(?:[!&]\S+)[ \t]+)*/.exec(afterGap);
+    const valueProps = valuePropMatch === null ? "" : valuePropMatch[0];
+    const valueTail = afterGap.slice(valueProps.length);
+    const prefix = `${" ".repeat(lead)}${propPrefix}${keyMatch[0]}${gap}${valueProps}`;
+    const currentNew = `'${PKG_NAME}/engine'`;
+    const stripOuterComment = (text) => {
+      let quote = null;
+      for (let k = 0; k < text.length; k += 1) {
+        const ch = text[k];
+        if (quote !== null) {
+          if (quote === "'" && ch === "'" && text[k + 1] === "'") k += 1;
+          else if (quote === '"' && ch === "\\") k += 1;
+          else if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === "'" || ch === '"') { quote = ch; continue; }
+        if (ch === "#" && k > 0 && /[ \t]/.test(text[k - 1])) return { value: text.slice(0, k).trimEnd(), comment: ` ${text.slice(k).trim()}` };
+      }
+      return { value: text.trimEnd(), comment: "" };
+    };
+    // 多行带引号标量：整段替换（保留值节点属性，如 &anchor）。
+    if (/^['"]/.test(valueTail.trimStart())) {
+      const trimmedLead = (/^[ \t]*/.exec(valueTail) ?? [""])[0];
+      const quoted = valueTail.slice(trimmedLead.length);
+      const quote = quoted[0];
+      let scanLine = i;
+      let text = quoted;
+      let k = 1;
+      let closed = false;
+      let closeLine = -1;
+      while (scanLine < blockEnd) {
+        for (; k < text.length; k += 1) {
+          const ch = text[k];
+          if (quote === "'" && ch === "'" && text[k + 1] === "'") { k += 1; continue; }
+          if (quote === '"' && ch === "\\") { k += 1; continue; }
+          if (ch === quote) { closed = true; closeLine = scanLine; break; }
+        }
+        if (closed) break;
+        scanLine += 1;
+        if (scanLine >= blockEnd) break;
+        const next = lines[scanLine];
+        if (next.trim() !== "" && (/^\s*/.exec(next) ?? [""])[0].length <= idIndent) break;
+        text = next;
+        k = 0;
+      }
+      if (!closed) return { status: "error" };
+      const tail = text.slice(k + 1);
+      if (!/^[ \t]*(?:#.*)?$/.test(tail)) return { status: "error" };
+      const comment = /^[ \t]*#/.test(tail) ? ` ${tail.trim()}` : "";
+      const current = quote === "'" ? quoted.slice(0, k + 1) : null;
+      if (current === currentNew && tail.trim() === "") return { status: "none" };
+      lines.splice(i, closeLine - i + 1, `${prefix}'${PKG_NAME}/engine'${comment}`);
+      return { status: "changed" };
+    }
+    const { value, comment } = stripOuterComment(valueTail);
+    const plain = value.trim();
+    if (/^[\[{]/.test(plain)) return { status: "error" };
+    if (/^[|>]/.test(plain)) {
+      let end = i + 1;
+      while (end < blockEnd) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
+        end += 1;
+      }
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+      lines.splice(i, end - i, `${prefix}'${PKG_NAME}/engine'${comment}`);
+      return { status: "changed" };
+    }
+    if (plain === "") {
+      // 只有值节点属性（&anchor/!tag）单独留在键行、值在下一缩进行时才可按属性行替换；
+      // 裸 `name:` 后接更深缩进映射/序列无法确认标量值边界，返回错误让调用方保留实时文件。
+      if (valueProps.trim() === "") return { status: "error" };
+      let end = i + 1;
+      while (end < blockEnd) {
+        const next = lines[end];
+        if (next.trim() === "") { end += 1; continue; }
+        if ((/^\s*/.exec(next) ?? [""])[0].length <= lead) break;
+        end += 1;
+      }
+      if (end === i + 1) return { status: "error" };
+      while (end > i + 1 && lines[end - 1].trim() === "") end -= 1;
+      lines.splice(i, end - i, `${prefix.trimEnd()} '${PKG_NAME}/engine'${comment}`);
+      return { status: "changed" };
+    }
+    // 普通标量后若还有更深缩进行，无法确认值边界：让安装器保留实时文件。
+    for (let j = i + 1; j < blockEnd; j += 1) {
+      const next = lines[j];
+      if (next.trim() === "" || /^\s*#/.test(next)) continue;
+      if ((/^\s*/.exec(next) ?? [""])[0].length > lead) return { status: "error" };
+      break;
+    }
+    if (plain === currentNew || plain === `"${PKG_NAME}/engine"`) {
+      if (comment === "") return { status: "none" };
+    }
+    lines[i] = `${prefix}'${PKG_NAME}/engine'${comment}`;
+    return { status: "changed" };
+  }
+  return { status: "none" };
+}
+
+/**
+ * 旧版预设迁移：处理文件中每个 `id: gokifu-compact` 成员的直接 `name:` 值。
+ * 返回 { ok, text, changed }；任一块无法确认值边界时 ok=false（调用方保留实时文件）。
+ */
+export function rewriteEngineNamesDetailed(raw) {
+  const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
+  const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = idRe.exec(lines[i]);
+    if (m === null) continue;
+    const idIndent = m[1].length;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() === "" || /^\s*#/.test(line)) continue;
+      const lead = (/^\s*/.exec(line) ?? [""])[0].length;
+      if (lead <= idIndent && /^-\s+/.test(line.trim())) { end = j; break; }
+      if (lead < idIndent) { end = j; break; }
+    }
+    blocks.push({ start: i, end, idIndent });
+    i = end - 1;
+  }
+  if (blocks.length === 0) return { ok: true, text: null, changed: false };
+  let changed = false;
+  // 从后往前改，避免前面的增删行改变尚未处理块的行号。
+  for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+    const block = blocks[bi];
+    const result = rewriteNameValueInBlock(lines, block.start, block.idIndent, block.end);
+    if (result.status === "error") return { ok: false, text: null, changed: false };
+    if (result.status === "changed") changed = true;
+  }
+  return { ok: true, text: changed ? lines.join("\n") : null, changed };
+}
+
+/** 向后兼容的单块入口：只返回改写后的文本（无需/无法迁移时 null）。 */
+export function rewriteEngineName(raw) {
+  const result = rewriteEngineNamesDetailed(raw);
+  return result.ok && result.changed ? result.text : null;
+}
+
+/** 解析单行 YAML 标量（引号、转义、行尾注释；不把注释当值）。 */
+export function parseScalar(raw) {
+  const text = String(raw ?? "").replace(/^[ \t]+/, "");
+  if (text === "" || text.startsWith("#")) return undefined;
+  const quote = text[0];
+  if (quote === "'" || quote === '"') {
+    let value = "";
+    let i = 1;
+    let closed = false;
+    for (; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote === "'" && ch === "'" && text[i + 1] === "'") {
+        value += "'";
+        i += 1;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+        const esc = text[i + 1];
+        const map = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "\\": "\\", "/": "/", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+        if (esc === "x" && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 2, i + 4))) {
+          value += String.fromCharCode(parseInt(text.slice(i + 2, i + 4), 16));
+          i += 3;
+          continue;
+        }
+        if (esc === "u" && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+          value += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
+          i += 5;
+          continue;
+        }
+        if (esc === "U" && /^[0-9a-fA-F]{8}$/.test(text.slice(i + 2, i + 10))) {
+          const cp = Number.parseInt(text.slice(i + 2, i + 10), 16);
+          if (cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+            value += String.fromCodePoint(cp);
+            i += 9;
+            continue;
+          }
+          return undefined;
+        }
+        value += Object.prototype.hasOwnProperty.call(map, esc) ? map[esc] : esc;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        break;
+      }
+      value += ch;
+    }
+    if (!closed) return undefined;
+    const tail = text.slice(i + 1);
+    if (!/^[ \t]*(?:#.*)?$/.test(tail)) return undefined;
+    return value;
+  }
+  const hash = text.search(/[ \t]#/);
+  const plain = (hash >= 0 ? text.slice(0, hash) : text).trim();
+  if (plain === "") return undefined;
+  if (plain === "[]" || plain === "{}") return "";
+  if (plain === "true") return true;
+  if (plain === "false") return false;
+  if (plain === "null" || plain === "~") return null;
+  if (/^-?\d+(\.\d+)?$/.test(plain)) return Number(plain);
+  return plain;
+}
+
+function formatScalar(value) {
+  if (typeof value === "boolean") return String(value);
+  if (typeof value === "number") return String(value);
+  if (value === null || value === undefined) return "''";
+  if (typeof value === "object") throw new Error("配置值包含集合/嵌套类型，无法安全写回");
+  const text = String(value);
+  if (text.length === 0) return "''";
+  // 含换行/控制/行分隔符的字符串若继续用单引号写回，会变成真实换行破坏 YAML 语义；
+  // 改用 YAML 双引号转义，保证“只改阈值”的保存对未编辑字段严格往返。
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text)) {
+    let out = "";
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (ch === '"') out += '\\"';
+      else if (ch === "\\") out += "\\\\";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (ch === "\b") out += "\\b";
+      else if (ch === "\f") out += "\\f";
+      else if (ch === "\0") out += "\\0";
+      else if (cp === 0x07) out += "\\a";
+      else if (cp === 0x0b) out += "\\v";
+      else if (cp === 0x1b) out += "\\e";
+      else if (cp === 0x85) out += "\\N";
+      else if (cp === 0x2028) out += "\\L";
+      else if (cp === 0x2029) out += "\\P";
+      else if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) out += `\\x${cp.toString(16).toUpperCase().padStart(2, "0")}`;
+      else out += ch;
+    }
+    return `"${out}"`;
+  }
+  if (/^[A-Za-z0-9._/-]+$/.test(text)) return "'" + text + "'";
+  return "'" + text.replace(/'/g, "''") + "'";
+}
+
+/** 每个键后面带的短注释（写回 preset 时保留可读性）。 */
+export const KEY_COMMENTS = {
+  auto: "自动压缩（between-step 压力触发）",
+  thresholdRatio: "压力闸：min(窗口×该值, 窗口−输出预留−余量)",
+  // ★ C254：模板里有 `firstFoldRatio` 却漏了这条注释 ⇒ UI 保存后那一行会**丢掉解释**。
+  //   这里补齐，并加守卫测试：模板里每个键都必须有注释。
+  firstFoldRatio: "首折阈值：只作用于本会话第一次 fold（0 = 关闭）",
+  headroomTokens: "路由输出预留之外的额外余量",
+  retainRatio: "逐字保留的近期尾部",
+  growthFloorTokens: "增长闸：距上次 fold 增至该值才再次 fold",
+  minFoldTokens: "被遮蔽内容少于该值不 fold",
+  autoBackfill: "【已停用】引擎不读这个键（真正开关是 autoArchiveBackfill）",
+  autoArchiveBackfill: "后台自动补折归档会话尾巴（默认关；打开会产生摘要模型费用）",
+  summaryMode: "hybrid | rules（零模型调用）| llm",
+  summarizationProvider: "留空 = 跟随当前路由",
+  summarizationModel: "留空 = 跟随当前路由",
+  maxTokens: "摘要输出上限",
+  hotLedger: "每步注入失败清单",
+  hotLedgerMaxTokens: "清单 token 上限",
+  hotLedgerMarkers: "semantic | terse | off",
+  hotLedgerReplace: "就地替换旧清单（surface 永远一条）",
+  queryRecall: "按当前问题里的文件/符号从棋谱补已有证据（默认关，零模型调用）",
+  transposition: "置换检测",
+  tier2After: "checkpoint 超过该值合并最老的两段",
+  closeoutFold: "归档时补一次收尾折叠（避免 kifu 留尾巴）",
+  closeoutMinEvents: "收尾折叠的最小事件数",
+  closeoutTimeoutMs: "收尾折叠硬超时（ms）",
+  closeoutMaxFoldTokens: "分段收尾的单段输入上限（tokens）",
+  foreignPresets: "留空 = 只接管官方四个预设；all 或 id 列表 = 连第三方插件的 preset 一起接管（首次启动尚未读取新覆盖，正常退出时才写入，之后再次启动才应用）",
+  graphDir: "棋谱目录；留空 = <DSH_HOME>/chess-context",
+  worldHashMaxFiles: "世界状态哈希最多 stat 多少文件",
+};
+
+/**
+ * 用一份配置对象渲染我们那一块（含注释）。缩进由调用方给。
+ * 与 engineBlock() 的区别：后者是固定模板（安装器用），这个按实际值渲染（UI 保存用）。
+ */
+export function renderEngineBlock(config, indent = "") {
+  const lines = [
+    "# ★ 压缩后端：棋谱式增量 fold（失败记忆 + 手割 + 置换检测）。",
+    "#   替换掉原来的 @deepseek-ai/dsh-compaction-basic —— 两者会抢同一个 ctx.compaction。",
+    "#   回滚：dsh-gokifu-compact revert   （恢复 .bak-before-gokifu-* 备份）",
+    "- id: " + ENTRY_ID,
+    "  name: '" + PKG_NAME + "/engine'",
+    "  config:",
+  ];
+  const keyStyles = config?.[KEY_STYLES] ?? {};
+  for (const [key, value] of Object.entries(config ?? {})) {
+    const note = KEY_COMMENTS[key];
+    const pad = " ".repeat(Math.max(1, 20 - key.length));
+    let keyText = key === "" ? "''" : key;
+    if (Object.prototype.hasOwnProperty.call(keyStyles, key)) keyText = keyStyles[key];
+    else if (!/^[A-Za-z0-9_.-]+$/.test(key)) keyText = JSON.stringify(key);
+    lines.push("    " + keyText + ": " + formatScalar(value) + (note ? pad + "# " + note : ""));
+  }
+  return lines.map((line) => indent + line).join("\n");
+}
