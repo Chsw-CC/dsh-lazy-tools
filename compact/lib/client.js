@@ -1480,6 +1480,7 @@ const h = React.createElement;
                 if (String(after[key] ?? "") !== String(draftAtSubmit[key] ?? "") || !(key in mergedDraft)) mergedDraft[key] = after[key];
               }
               setState(latestState);
+              setLoadError(null);
               setDraft(mergedDraft);
               if (latestState.models) setModels(latestState.models);
             }

@@ -38,6 +38,10 @@ test('host-deferred tools stay lazy and are marked for the panel label', () => {
   assert.equal(deferred.protected, true)
   assert.equal(deferred.hostDeferred, true)
   assert.equal(tools.find(tool => tool.name === 'ordinary').hostDeferred, undefined)
+  const shown = buildGroups(index, ['host_deferred'], 'toolbox', [], new Map(), new Set(['host_deferred']))
+    .flatMap(row => row.tools).find(tool => tool.name === 'host_deferred')
+  assert.equal(shown.mode, 'eager')
+  assert.equal(shown.hostDeferred, true)
 })
 
 test('costs skip locked entries, respect the hint switch and fail closed on incomplete schemas', () => {

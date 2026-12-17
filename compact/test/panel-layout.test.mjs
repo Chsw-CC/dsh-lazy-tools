@@ -599,6 +599,7 @@ export const tests = {
     t.eq(T.compressionStatus(fixture({ error: "host state failed" }), null).kind, "error", "state.error 仍 = 出错");
     t.includes(SOURCE, "compressionStatus(state, loadError)", "总览只消费state加载错误，不消费保存/模型目录错误");
     t.includes(SOURCE, "setLoadError(message)", "load catch 必须真的写入loadError");
+    t.eq(/setState\(latestState\);\s*setLoadError\(null\);/.test(SOURCE), true, "保存后成功刷新状态应清除过期的加载错误");
   },
 
   "⑤b T90 输入-only 裁切判正常并保留计数；真实 host 卡与错误/未知对照同步验证"(t) {
