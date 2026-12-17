@@ -1252,6 +1252,33 @@ test('plugins falls back to the tool registry when no inventory service exists',
   assert.ok(result.text.includes('from the tool registry'))
 })
 
+test('legacy skill lookups and plugin inventory describe the running contract', async () => {
+  const toolbox = mount({ toolName: 'my_box' })
+  const { default: manifest } = await import('../package.json', { with: { type: 'json' } })
+  for (const args of [{ action: 'plugins' }, { action: 'list', query: 'defer_execute_tool' },
+    { action: 'list', query: 'tool_search' }]) {
+    const { text } = await toolbox.execute(args, makeExec(undefined))
+    assert.ok(text.includes(`${manifest.name} v${manifest.version}`))
+    assert.match(text, /my_box list\/schema\/call/)
+    assert.match(text, /new sessions/)
+  }
+})
+
+test('schema continuation refuses malformed, stale, ambiguous and out-of-range cursors', async () => {
+  const toolbox = mount()
+  const args = { action: 'schema', tools: ['read'], query: 'page' }
+  const invoke = overrides => toolbox.execute({ ...args, ...overrides }, makeExec(undefined))
+  const page = JSON.parse((await invoke({})).text)
+  assert.equal(page.next, null)
+  assert.equal(page.chunk, (await invoke({ query: undefined })).text)
+  assert.equal(page.chunk, (await invoke({ query: 'read' })).text)
+  await assert.rejects(invoke({ tools: ['bash', 'read'] }), /one tool/)
+  for (const suffix of ['0', '-1', '1.5', '01', '1:2', page.chunk.length]) {
+    await assert.rejects(invoke({ query: `page:${page.sha256}:${suffix}` }), /cursor/)
+  }
+  await assert.rejects(invoke({ tools: ['bash'], query: `page:${page.sha256}:1` }), /stale/)
+})
+
 test('a large nested payload is returned whole, not clipped', async () => {
   const toolbox = mount()
   globalThis.__nestedText = 'x'.repeat(40000)

@@ -6,14 +6,15 @@ import SystemPrompt, { renderPrompt, renderContextSnapshot } from '@deepseek-ai/
 import { ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry, NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as lazy from '../lib/index.js'
 import { compactToolPrompt } from '../compact/src/rooms/lazy-recall.mjs'
 import { createUsage } from '../lib/usage.js'
 import { agentPreset } from '../lib/presets.js'
-import { writeSelection } from '../lib/panel.js'
+import { readSelection, writeSelection } from '../lib/panel.js'
 import { rmSync } from 'node:fs'
 
 const testHome = join(tmpdir(), 'lazy-registry-' + randomUUID())
@@ -54,6 +55,10 @@ async function verify(mode) {
   root.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
   root.provide('agents', { list: () => agents })
   root.provide('connection', { requestRejection() {} })
+  const spills = []
+  root.provide('spillStore', { async saveText({ content }) {
+    return { locator: 'memory:' + spills.push(content) }
+  } })
   async function panel() {
     let body
     await routes.get('/lazy-tools/api')({ method: 'GET', url: '/lazy-tools/api' }, {
@@ -76,6 +81,11 @@ async function verify(mode) {
         language: 'typescript', resolve: input => ({ ...input, timeoutMs: null }),
         async run(spec) {
           const sdk = spec.bindings[0].functions, args = JSON.parse(spec.program)
+          if (args.expandId) {
+            const { value } = await sdk.save_token_expand({ id: args.expandId })
+            assert.equal(value.text, spills.at(-1))
+            return { output: [{ type: 'text', text: 'verified in SDK' }] }
+          }
           if (args.printTests) {
             const { value } = await sdk.ops_bash({ command: 'PATH=/opt/node/bin:$PATH; bun test' })
             assert.equal(value.stderr.text, report)
@@ -150,7 +160,7 @@ async function verify(mode) {
       ctx.on('tools/execute', usage.track)
       const plugin = root.plugin(lazy, { eager: ['ops_bash'], kifuTools: true })
       await plugin.await()
-      const agent = { id: mode, session: { id: mode, header: { agentPreset: 'writer' }, firstLiveSeq: 0, append() {} } }
+      const agent = { id: mode, session: { id: mode, header: { id: mode, agentPreset: 'writer' }, firstLiveSeq: 0, append() {} } }
       agent.ctx = createScope(ctx, agent).ctx
       agents.push(agent)
       active.set(agent, ['conditional_fixture'])
@@ -358,6 +368,80 @@ async function verify(mode) {
         await removeExtra()
         assert.ok(!(await step()).names.includes('weather'))
       }
+      // #13: verify the rendered root result, including run_code's outer policy.
+      const field = '参数😀"\\'.repeat(15)
+      const parameters = Object.fromEntries(Array.from({ length: 170 }, (_, i) =>
+        ['field_' + i, { type: 'string', description: field }]))
+      const removeLarge = ctx.tools.register(fixture('large_fixture', { parameters }))
+      const removeExpand = process.env.TEST_SAVE_TOKEN_ENTRY ? undefined : ctx.tools.register(fixture('save_token_expand'))
+      const querySchema = { action: 'schema', tools: ['large_fixture'] }
+      const clean = (await invoke(await step(), querySchema)).text
+      assert.ok(Buffer.byteLength(clean) > 33000)
+      assert.equal(JSON.parse(clean).parameters.properties.field_169.description, field)
+      // CI uses a content-replacing policy. An optional isolated integration run
+      // can mount the unmodified save-token npm package with an in-memory store.
+      const external = process.env.TEST_SAVE_TOKEN_ENTRY
+      const policy = external ? root.plugin(await import(pathToFileURL(external).href)) : undefined
+      await policy?.await()
+      const unhook = policy ? undefined : ctx.on('tools/post-execute', async (exec, result, next) => {
+        const decision = await next()
+        if (exec.parent || decision.kind !== 'accept' || exec.name !== (ptc ? 'run_code' : 'toolbox')) return decision
+        const text = (decision.content ?? result.content)[0]?.text
+        if (text !== clean || Buffer.byteLength(text) < 1400) return decision
+        spills.push(text)
+        return { kind: 'accept', content: [{ type: 'text', text: '[save-token #fixture compressed]' }] }
+      }, { prepend: true })
+      const guarded = await step()
+      const clipped = (await invoke(guarded, querySchema)).text
+      const marker = clipped.match(/\[save-token #([a-z0-9]+)/)
+      assert.ok(marker, clipped.slice(-160))
+      assert.throws(() => JSON.parse(clipped))
+      assert.equal(spills.at(-1), clean)
+      assert.ok(guarded.names.includes('save_token_expand'), 'expand must be directly callable by default')
+      if (policy) {
+        if (ptc) assert.equal((await invoke(guarded, { expandId: marker[1] })).text, 'verified in SDK')
+        else assert.equal((await invokeDirect(guarded, 'save_token_expand', { id: marker[1] })).text, clean)
+      }
+      let query = 'page', rebuilt = '', pages = 0
+      const digest = createHash('sha256').update(clean).digest('hex')
+      do {
+        const result = await invoke(guarded, { ...querySchema, query })
+        assert.ok(Buffer.byteLength(result.text) < 1400 && ++pages < 200)
+        const page = JSON.parse(result.text)
+        assert.equal(page.sha256, digest)
+        assert.equal(page.offset, rebuilt.length)
+        rebuilt += page.chunk
+        query = page.next
+        if (pages === 1) {
+          const restore = agent.ctx.tools.restrict({ deny: ['large_fixture'] })
+          assert.doesNotMatch((await invoke(guarded, { ...querySchema, query })).text, /"chunk"|field_/)
+          await restore()
+        }
+      } while (query !== null)
+      assert.equal(rebuilt, clean)
+      console.log(mode, policy ? 'save-token' : 'fixture', Buffer.byteLength(clean), 'bytes, restored in', pages, 'pages')
+      await unhook?.()
+      await policy?.dispose()
+      await removeLarge()
+      await removeExpand?.()
+      // Append synchronously so the two roots never preselect each other's tools.
+      const savedName = 'new_session_' + mode
+      const unregister = ctx.tools.register(fixture(savedName))
+      assert.ok(!(await step()).names.includes(savedName))
+      const saved = readSelection()
+      writeSelection([...saved.eager, savedName], {}, {}, {}, undefined, {}, saved.presets, saved)
+      assert.ok(!(await step()).names.includes(savedName))
+      const fresh = { id: mode + '-new', session: { ...agent.session, id: mode + '-new',
+        header: { ...agent.session.header, id: mode + '-new' } } }
+      fresh.ctx = createScope(ctx, fresh).ctx
+      root.emit('agent/created', { agent: fresh })
+      const visible = () => (ptc ? registry.bindings(fresh) : ctx.tools.getAll(fresh)).some(t => t.name === savedName)
+      assert.ok(visible())
+      const release = fresh.ctx.tools.restrict({ deny: [savedName] })
+      assert.ok(!visible())
+      await release()
+      root.emit(scopeTarget(ctx, fresh), 'agent/disposed', { agent: fresh })
+      await unregister()
       await plugin.dispose()
       const restored = await step()
       assert.ok(restored.names.includes('weather'), 'unloading restores the host tool surface')
