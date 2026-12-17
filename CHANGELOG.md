@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.12.0
+
+- Cooperate with DSH's native lazy tool mechanisms. Tools marked `deferLoading: true` are routed through `toolbox` even when `guidance`, `autoEager` or an eager rule would normally keep them direct; their guidance is withheld and the panel labels them as deferred by DSH. DSH's own on-demand MCP loaders and their guidance stay direct, loaded agent-scoped tools stay visible, and loader calls no longer inflate work-call statistics.
+- Extend the real DSH registry integration test to cover a native on-demand MCP load/loaded-tool flow and a host-deferred tool in both native and PTC modes.
+
 ## 1.11.1
 
 - Refresh the About page content to cover workspace rules, runtime classification, native skills and action cards, and DSH 0.2 / 0.3 native and PTC support. Add capability badges and expand the feature grid to eight cards, with matching English copy.

@@ -26,6 +26,20 @@ test('the panel explains direct-call risks even when automatic protection is off
   }
 })
 
+test('host-deferred tools stay lazy and are marked for the panel label', () => {
+  const index = new Map([
+    ['host_deferred', { name: 'host_deferred', description: 'Deferred by the host.', deferLoading: true, parameters: {} }],
+    ['ordinary', { name: 'ordinary', description: 'An ordinary tool.', parameters: {} }],
+  ])
+  const tools = buildGroups(index, ['ordinary'], 'toolbox', [], new Map(), new Set(['host_deferred']))
+    .flatMap(row => row.tools)
+  const deferred = tools.find(tool => tool.name === 'host_deferred')
+  assert.equal(deferred.mode, 'lazy')
+  assert.equal(deferred.protected, true)
+  assert.equal(deferred.hostDeferred, true)
+  assert.equal(tools.find(tool => tool.name === 'ordinary').hostDeferred, undefined)
+})
+
 test('costs skip locked entries, respect the hint switch and fail closed on incomplete schemas', () => {
   const index = new Map([
     ['a', { name: 'a', description: '读取完整说明', parameters: { city: { type: 'string' } } }],

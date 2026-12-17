@@ -78,6 +78,10 @@ async function verify(mode) {
             assert.equal(value.stderr.text, report)
             return { output: ['start\n', report + '\n', 'end\n'].map(text => ({ type: 'text', text })) }
           }
+          if (args.loadDocs) {
+            const { value } = await sdk.mcp__docs__load_tools({ tools: ['search'] })
+            return { output: [{ type: 'text', text: String(value) }] }
+          }
           const value = await sdk.toolbox(args)
           return { output: [{ type: 'text', text: value.value.text }] }
         },
@@ -87,14 +91,29 @@ async function verify(mode) {
       else ctx.tools.setRoot(registry)
       const active = new AgentToolRegistry()
       let ran = 0
+      let deferredCalls = 0
       active.register(fixture('conditional_fixture', { execute: async () => { ran++; return 'active' } }))
       ctx.tools.include(active)
+      let removeLoaded
       ctx.tools.register(fixture('mcp__docs__load_tools', {
+        parameters: { tools: { type: 'array', required: true, items: { type: 'string' } } },
         guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'On-demand docs fixture' },
+        execute: async (_args, exec) => {
+          if (!removeLoaded) removeLoaded = exec.agent.ctx.tools.register(fixture('mcp__docs__search', {
+            description: 'Search docs through the native on-demand loader.',
+            execute: async () => 'docs-found',
+          }))
+          return 'Loaded: mcp__docs__search.'
+        },
       }))
       ctx.tools.register(fixture('skill'))
       ctx.tools.register(fixture('timeline_tasks'))
       ctx.tools.register(fixture('get_goal', { host: 'independent' }))
+      ctx.tools.register(fixture('host_deferred', {
+        deferLoading: true,
+        guidance: { section: 'host:deferred', order: 'MCP_SERVERS', text: 'HOST DEFERRED GUIDANCE' },
+        execute: async () => { deferredCalls++; return 'deferred-ok' },
+      }))
       const removeWeather = ctx.tools.register(fixture('weather', { execute: async (_, exec) => {
         assert.ok(exec.parent)
         ran++
@@ -138,6 +157,12 @@ async function verify(mode) {
       async function invoke({ toolStep }, args) {
         const input = ptc ? { code: JSON.stringify(args), description: 'Exercise the official SDK binding' } : args
         const calls = [{ type: 'tool-call', id: 'probe-' + ++sequence, name: ptc ? 'run_code' : 'toolbox', arguments: JSON.stringify(input) }]
+        const { results } = await ctx.tools.execute({ calls, agent, signal, toolStep })
+        const { result } = results[0]
+        return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
+      }
+      async function invokeDirect({ toolStep }, name, args) {
+        const calls = [{ type: 'tool-call', id: 'direct-' + ++sequence, name, arguments: JSON.stringify(args) }]
         const { results } = await ctx.tools.execute({ calls, agent, signal, toolStep })
         const { result } = results[0]
         return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
@@ -188,6 +213,11 @@ async function verify(mode) {
         assert.equal((await invoke(initial, { action: 'recall', query })).text, report + '\n')
         assert.equal((await panel()).stats[0].recalls, 1)
       }
+      assert.ok(!initial.names.includes('host_deferred'), 'deferLoading tools stay out of direct schemas and the SDK')
+      assert.doesNotMatch(renderPrompt(initial.prompt), /HOST DEFERRED GUIDANCE/, 'hiding a host-deferred tool also hides its guidance')
+      assert.match((await invoke(initial, { action: 'list', query: 'host_deferred' })).text, /host_deferred/)
+      assert.deepEqual(await invoke(initial, call('host_deferred')), { failed: false, text: 'deferred-ok' })
+      assert.equal(deferredCalls, 1, 'the toolbox is the activation path for a host-deferred tool')
       const listed = async name => (await panel()).tools.find(row => row.name === name)
       assert.equal((await listed('weather')).mode, 'lazy', 'our mask must not remove a deferred entry from the panel')
       assert.equal((await listed('conditional_fixture')).protected, true)
@@ -220,6 +250,18 @@ async function verify(mode) {
       assert.ok((await step()).names.includes('mcp__docs__read'))
       await removeLocal()
       assert.ok(!(await step()).names.includes('mcp__docs__read'))
+
+      const loaded = ptc ? await invoke(initial, { loadDocs: true })
+        : await invokeDirect(initial, 'mcp__docs__load_tools', { tools: ['search'] })
+      assert.equal(loaded.failed, false, loaded.text)
+      const loadedStep = await step()
+      assert.ok(loadedStep.names.includes('mcp__docs__search'), 'tools loaded by the native MCP loader stay visible')
+      const nestedLoaded = await invoke(loadedStep, call('mcp__docs__search'))
+      assert.ok(nestedLoaded.failed && /directly/i.test(nestedLoaded.text), 'a loaded tool is called directly, not through toolbox')
+      assert.ok(!usage.snapshot().find(row => row.preset === 'writer').calls
+        .some(([name]) => name === 'mcp__docs__load_tools'), 'native loader is not counted as a work call')
+      await removeLoaded?.()
+      assert.ok(!(await step()).names.includes('mcp__docs__search'))
 
       await removeWeather()
       ctx.tools.register(fixture('weather', { description: 'Replacement', execute: async () => 'new forecast' }))

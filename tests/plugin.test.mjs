@@ -855,6 +855,35 @@ test('autoEager: false leaves classification to the explicit eager list', () => 
   assert.ok(toolbox !== undefined)
 })
 
+test('host-deferred tools route through the toolbox even with guidance or eager rules', async () => {
+  const toolbox = mount({ eager: ['host_guidance'], autoEager: true })
+  definitions = liveDefinitions().concat([
+    { name: 'host_guidance', description: 'A tool whose definition is deferred by the host.', parameters: {}, deferLoading: true,
+      guidance: { section: 'host:guidance', order: 'MCP_SERVERS', text: 'Host deferred guidance' } },
+    { name: 'host_plain', description: 'Another host-deferred tool.', parameters: {}, deferLoading: true },
+    { name: 'host_routed', description: 'A host-routed tool.', parameters: {}, deferLoading: true, resolveHost() {} },
+    { name: 'mcp__docs__load_tools', description: 'Load native on-demand tools.', parameters: {}, deferLoading: true,
+      guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'On-demand docs fixture' } },
+  ])
+  handlers.get('tools/change')?.()
+  const agent = makeAgent('agent-host-deferred')
+  step(agent)
+  const { allow } = restricted.at(-1)
+  assert.ok(!allow.includes('host_guidance'), 'guidance must not keep a host-deferred tool resident')
+  assert.ok(!allow.includes('host_plain'), 'explicit eager and host deferLoading conflict must favor the toolbox path')
+  assert.ok(allow.includes('host_routed'), 'host routing stays direct')
+  assert.ok(allow.includes('mcp__docs__load_tools'), 'native MCP loaders always stay direct')
+
+  const exec = makeExec(agent)
+  const listing = await toolbox.execute({ action: 'list' }, exec)
+  assert.match(listing.text, /host_guidance/)
+  assert.match(listing.text, /host_plain/)
+  assert.doesNotMatch(listing.text, /host_routed|mcp__docs__load_tools/)
+  const result = await toolbox.execute({ action: 'call', tool: 'host_guidance', arguments: {} }, exec)
+  assert.equal(result.ok, true)
+  assert.equal(prepared.at(-1).name, 'host_guidance')
+})
+
 test('an image-returning tool stays eager, because the wrapper would flatten it', () => {
   // The toolbox answers with text: an image block sent back through it arrives
   // as JSON and the picture is lost. Such a tool must be called directly.

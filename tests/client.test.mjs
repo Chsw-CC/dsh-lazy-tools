@@ -235,6 +235,16 @@ test('protected core tools keep their badge without a red risk alert', async () 
   assert.equal(document.querySelector(selector + ' .lazy-advice'), null)
 })
 
+test('host-deferred tools keep their dedicated DSH badge', async () => {
+  const { document, click } = await boot([{ name: 'host_deferred', protected: true, mode: 'lazy', hostDeferred: true }])
+  const selector = '[data-plugin="host-tools"]'
+  click('[data-action="expand"][data-id="plugin:host-tools"]')
+  const row = document.querySelector(selector + ' [data-tool="host_deferred"]')
+  assert.ok(row)
+  assert.match(row.textContent, /DSH 延迟加载/)
+  assert.doesNotMatch(row.textContent, /受保护/)
+})
+
 test('hint advice uses exact ratios before rounding and stays independent of direct-call warnings', async () => {
   const cases = [
     [3499, 10000, null], [35, 100, 'green', '35%'], [4999, 10000, 'green', '49.9%'],
