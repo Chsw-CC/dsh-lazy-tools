@@ -8,6 +8,7 @@
  * 所以这里把**纯逻辑**搬进 `src/rooms/`：脚本和引擎共用同一份，
  * 避免"脚本修了、引擎没修"（这周已经栽过两次：单段/分段、账本/引擎）。
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { evidenceSpan, isTruncatedFinish } from "./kifu-model.mjs";
@@ -1453,6 +1454,32 @@ export function applyOfflineGuard(envelope, rawText) {
   return { text: [guardMarkerLine(record), text].filter((part) => part !== "").join("\n\n"), record, verdict, reasons };
 }
 
+// 只有本进程能等到流的最终账单。图上只保存关联 ID、已知调用次数和待确认标记。
+const LATE_USAGE = Symbol("lateUsage");
+
+/** 同一套结算规则处理正常返回、取消和 TRANSPORT 重试耗尽，包括宽限期外的回执。 */
+async function callAmplified(callModel, prompt, options) {
+  try {
+    const response = await callModel(prompt, options);
+    return { response, calls: response?.billedCalls, usage: response?.billedUsage ?? response?.usage };
+  } catch (error) {
+    return { calls: error?.offlineSummaryBilledCalls, usage: error?.offlineSummaryBilledUsage };
+  }
+}
+
+function attemptCount(calls) {
+  const count = Math.floor(Number(calls));
+  return Number.isSafeInteger(count) && count > 0 ? count : 1;
+}
+
+/** 宽限期外只交回绝对累计值。无可核实用量就让折痕保持未确认，不把它当作零。 */
+async function lateUsageReceipt(attempt, firstUsage, firstCalls) {
+  const { usage, calls } = await attempt;
+  const retryUsage = normalizeUsage(usage);
+  if (retryUsage?.totalTokens == null) return null;
+  return { billedCalls: firstCalls + attemptCount(calls), usage: sumFoldUsage(firstUsage, retryUsage) };
+}
+
 /**
  * ★ C496：**离线折叠的编排**（一次或多次），逻辑与 HTTP 解耦。
  *
@@ -1594,7 +1621,9 @@ export async function runOfflineFold({
     // callModel 内部可能已做过 TRANSPORT 重试：usage 仍是被采用那次，billedUsage 才是所有 attempt 之和。
     let billed = out?.billedUsage ?? out?.usage ?? null;
     /** 这一段真的发出去过几次调用；没有 usage 的 attempt 也计数，但不凭空造 token。 */
-    let billedCalls = Math.max(1, Math.floor(Number(out?.billedCalls) || 1));
+    let billedCalls = attemptCount(out?.billedCalls);
+    let hasAggregate = billedCalls > 1;
+    let lateUsage = null;
     // ★ C522：**被截断的摘要不能当完整**。真机 8cc34e32：completion_tokens 正好 4000（撞上限），
     //   摘要停在半句话上，后面的「已验证事实 / 未验证 / 原始坐标」全没了，而账上却记成成功。
     //   这里先放大 2× 重试一次；还截断就明确标 `truncated`，让 doctor/图能看见。
@@ -1650,31 +1679,27 @@ export async function runOfflineFold({
                 }, retryLimitMs);
                 retryTimer?.unref?.();
               });
-          const bigger = await Promise.race([
-            callModel(prompt, { maxTokens: retryBudget, signal: retryAbort.signal }),
-            timed,
-          ]);
-          if (bigger) {
-            // ★ T49：这一次**真的发出去了** ⇒ 无论采不采用（还判截断 / 正文是空）都要记账。
-            //   `sumFoldUsage` 先归一化再相加（两次调用的形状可能一个 `prompt_tokens`、一个 `inputTokens`）。
-            billed = sumFoldUsage(billed, bigger?.billedUsage ?? bigger?.usage ?? null);
-            billedCalls += Math.max(1, Math.floor(Number(bigger?.billedCalls) || 1));
-          }
-          if (bigger && !retryAbort.signal.aborted) {
-            if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
-              out = bigger;
-              truncated = false;
+          const firstCalls = billedCalls;
+          const attempt = callAmplified(callModel, prompt, { maxTokens: retryBudget, signal: retryAbort.signal });
+          billedCalls += 1; // 派发即计一次，收到回执再按实际传输次数校正。
+          const receipt = await Promise.race([attempt, timed]);
+          if (receipt === null) {
+            lateUsage = lateUsageReceipt(attempt, billed, firstCalls).catch(() => null);
+          } else {
+            billedCalls = firstCalls + attemptCount(receipt.calls);
+            // T49⑤：重试未报告用量时仍保留已知账单，不凭空生成合计。
+            if (receipt.response || receipt.usage != null) {
+              billed = sumFoldUsage(billed, receipt.usage);
+              hasAggregate = true;
+            }
+            const bigger = receipt.response;
+            if (bigger && !retryAbort.signal.aborted) {
+              if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
+                out = bigger;
+                truncated = false;
+              }
             }
           }
-        } catch (error) {
-          // callModel 在 TRANSPORT 重试耗尽时也会带出每个失败 assembler 已报告的 usage。
-          // 直接注入的 callModel 若没有这个字段，维持 T49⑤ 原契约：只记成功返回的那次。
-          const failedCalls = Math.max(0, Math.floor(Number(error?.offlineSummaryBilledCalls) || 0));
-          if (failedCalls > 0) {
-            billed = sumFoldUsage(billed, error?.offlineSummaryBilledUsage ?? null);
-            billedCalls += failedCalls;
-          }
-          /* 重试失败就保留第一次的结果，并标记截断；已报告的失败 attempt 用量仍进账。 */
         } finally {
           if (retryTimer !== null) clearTimeout(retryTimer);
         }
@@ -1773,7 +1798,9 @@ export async function runOfflineFold({
       quality,
       // ★ T49：**记账口径 = 这一段花了几次调用**（`billed` 见上面的注释）。
       //   只在**真的重试过**时出现 ⇒ 99% 的单次调用折痕形状逐字不变。
-      ...(billedCalls > 1 ? { billedUsage: billed, billedCalls } : {}),
+      ...(billedCalls > 1 ? { billedCalls } : {}),
+      ...(hasAggregate || lateUsage ? { billedUsage: billed } : {}),
+      ...(lateUsage ? { usagePending: true, [LATE_USAGE]: lateUsage } : {}),
       usage: out?.usage ?? null,
       model: out?.model ?? null,
       // ★ C650：**上游是怎么结束的**（`length` / `max-tokens` / `stop`…）。`callModel` 的契约里
@@ -2085,6 +2112,10 @@ export function foldMarkSummaryText(graph, mark) {
   return "";
 }
 
+/**
+ * 有超时未确认的重试时另返 pendingUsage。仅在折痕提交后，由持久化方按 billingId
+ * 对当前图补记绝对总量。等待回执不阻塞本次写回，也不会在后台修改候选图。
+ */
 export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const chunks = Array.isArray(result?.chunks) ? result.chunks : [];
   const now = Number.isFinite(meta.now) ? meta.now : Date.now();
@@ -2121,6 +2152,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   }
   /** 补回后的正文（最后一段原样进 `lastOfflineSummary` —— 它的折痕只存引用，不存副本）。 */
   const texts = [];
+  const pending = [];
   for (const [index, chunk] of chunks.entries()) {
     const isLast = index === chunks.length - 1;
     // ★ C641：**补回接在写回点**（见 `repairFailuresInText` 的注释）。这里是所有
@@ -2129,6 +2161,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     const filled = repairFailuresInText(graphRef, { start: chunk.start, end: chunk.end }, chunk.text);
     const text = filled.text;
     texts.push(text);
+    const billingId = chunk.usagePending ? randomUUID() : null;
+    if (billingId && chunk[LATE_USAGE]) {
+      pending.push(chunk[LATE_USAGE].then(receipt => receipt && { billingId, ...receipt }));
+    }
     graphRef.foldMarks.push({
       at: now,
       seqStart: chunk.start,
@@ -2143,6 +2179,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       //   （T44① 钉着它），重试过的那一段会把两次调用之和放在 `chunk.billedUsage` 里 ⇒ 这里优先取它。
       //   于是：折痕的 `usage` 始终 = 「这一段的钱」，而两个调用者的语义各自不变。
       usage: normalizeUsage(chunk.billedUsage ?? chunk.usage),
+      ...(chunk.billedCalls > 1 ? { billedCalls: chunk.billedCalls } : {}),
+      ...(billingId ? { billingId, usagePending: true } : {}),
       // ★ C650：**怎么结束的**。`callModel` 没给就**不写这个键** —— 写 `"unknown"` / `null` 都会把
       //   「不可判」伪装成「已采集」（三态里的第三态就再也认不出来了）。旧 mark 没有该键照常读：
       //   所有读取点都是 `mark?.finishReason`（doctor / 面板 / 三个审计器），缺键 = 不知道。
@@ -2257,5 +2295,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         }
       : {}),
   };
-  return { marksAdded: chunks.length, partial };
+  return {
+    marksAdded: chunks.length, partial,
+    ...(pending.length ? { pendingUsage: Promise.all(pending).then(receipts => receipts.filter(Boolean)) } : {}),
+  };
 }
