@@ -2179,14 +2179,14 @@ tests["C222 K-2 已否决：工具结果清理不许挪到每一步（只在 ove
 };
 tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后只收尾一次"] = async () => {
   const { Engine, graphDir } = await load();
-  for (const accepted of [false, true]) {
-    const id = `mode-archive-${accepted}`;
+  for (const inherited of [false, true]) for (const accepted of [false, true]) {
+    const id = `mode-archive-${accepted}-${inherited}`;
     let finish;
     const decision = new Promise(resolve => { finish = resolve; });
     class Embedded extends Engine {
       static pendingArchive(key) { if (key === id) return decision; }
     }
-    const ctx = makeCtx({ measureTotal: () => 300_000 });
+    const ctx = makeCtx({ measureTotal: () => 300_000, services: { workspaceRegistry: { archivedSessionIds: inherited ? [id] : [] } } });
     const engine = new Embedded(ctx, { graphDir: nodePath.join(graphDir, id), auto: false, growthFloorTokens: 0, minFoldTokens: 0, retainRatio: 0.1, closeoutMinEvents: 5 });
     const session = await p22Session(ctx, id);
     await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
@@ -2194,7 +2194,7 @@ tests["换模式复核前不发摘要，撤销后不留补折欠账，确认后�
     await ctx.emitRaw("domain/changed", archived);
     await ctx.emitRaw("domain/changed", archived);
     if (engine.everArchived.has(id) || engine.closedOutAt.has(id)) throw new Error("未确认就开始收尾");
-    // A failed undo can leave the durable archive present. It is not consent.
+    // The decision represents the host state after any attempted rollback.
     finish(accepted);
     await decision;
     if (engine.everArchived.has(id) !== accepted || engine.closedOutAt.has(id) !== accepted) throw new Error("未遵从最终归档决定");

@@ -346,17 +346,20 @@ test('falls back to a read-only SessionData open and forks the persisted cut', a
 })
 
 test('embedded closeout waits for the final archive decision, including failed undo', async () => {
-  for (const scenario of ['success', 'changed', 'undo', 'write']) {
+  for (const scenario of ['success', 'changed', 'undo', 'undo-after-write', 'write']) {
     let decision
     const host = makeHost({ duringArchive(data) {
       decision = pendingArchive('session-old')
       if (scenario === 'write') throw new Error('write failed')
       if (scenario !== 'success') data.seq++
     } })
-    if (scenario === 'undo') host.registry.unarchiveSession = async () => { throw new Error('undo failed') }
+    if (scenario.startsWith('undo')) host.registry.unarchiveSession = async () => {
+      host.registry.archivedSessionIds = scenario === 'undo' ? ['session-old'] : []
+      throw new Error('undo failed')
+    }
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
-    assert.equal(await decision, scenario === 'success')
-    assert.equal(result.archived, await decision)
+    assert.equal(await decision, scenario === 'success' || scenario === 'undo', scenario)
+    assert.equal(result.archived, scenario === 'success')
     assert.equal(pendingArchive('session-old'), undefined)
   }
 })

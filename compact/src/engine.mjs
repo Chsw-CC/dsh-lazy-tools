@@ -607,7 +607,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const known = this.#workspaceRegistry()?.archivedSessionIds;
       if (Array.isArray(known)) {
         this.archivedIds = new Set(known.map(String));
-        this.everArchived = new Set([...this.archivedIds].filter(id => !this.constructor.pendingArchive?.(id)));
+        for (const id of this.archivedIds) {
+          if (!this.#awaitArchiveDecision(id, true)) this.everArchived.add(id);
+        }
         this.archivedBaselineKnown = true;
       }
     } catch {
@@ -2677,17 +2679,19 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (parsed.trusted) this.archivedBaselineKnown = true;
     // ★ C328：差分逻辑也是纯函数（`newlyArchived`），这里只做副作用
     for (const id of newlyArchived(previous, current)) {
-      const decision = this.constructor.pendingArchive?.(id);
-      if (decision) {
-        // Do not block domain/changed: the host must finish the write before
-        // mode-copy can verify it. A reverted archive incurs no closeout debt.
-        void decision.then(accepted => {
-          if (accepted && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown);
-        }).catch(error => this.ctx.logger?.warn?.(`chess-context: 归档复核失败：${String(error)}`));
-      } else {
-        this.#confirmedArchive(id, baselineKnown);
-      }
+      if (!this.#awaitArchiveDecision(id, baselineKnown)) this.#confirmedArchive(id, baselineKnown);
     }
+  }
+
+  // A replacement engine may observe the tentative write in its initial
+  // snapshot. Subscribe there too, without blocking the host's write queue.
+  #awaitArchiveDecision(id, baselineKnown) {
+    const decision = this.constructor.pendingArchive?.(id);
+    if (!decision) return false;
+    void decision.then(accepted => {
+      if (accepted && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown);
+    }).catch(error => this.ctx.logger?.warn?.(`chess-context: 归档复核失败：${String(error)}`));
+    return true;
   }
 
   #confirmedArchive(id, baselineKnown) {
