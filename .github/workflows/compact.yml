@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: ['compact/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'review/**']
     paths: ['compact/**']
 
 permissions:
