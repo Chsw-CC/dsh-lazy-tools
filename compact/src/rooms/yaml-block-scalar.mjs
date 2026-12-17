@@ -543,12 +543,27 @@ export function hasExternalAnchorReference(blockText, referenced = undefined) {
     }
     return false;
   };
+  let plainParent = null;
   for (const line of lines) {
     const kind = tracker.skipLineKind(line);
     if (kind.skip) {
       // 块标量正文（propertyLine=false）整行不扫；只扫 `suffix: &prompt |` 这类真实属性/头行。
+      plainParent = null;
       if (kind.propertyLine && scanTokens(line, false)) return true;
       continue;
+    }
+    // A more deeply indented continuation of a plain block value is text,
+    // even when it starts with an explicit-key indicator such as `? *name`.
+    if (!flowDepth && !quoteState.quote) {
+      const content = line.trimStart();
+      if (!content || content.startsWith("#")) continue;
+      const indent = line.length - content.length;
+      if (plainParent !== null && indent > plainParent) continue;
+      plainParent = null;
+      const { pos, rest } = splitSeqPrefix(content);
+      const pair = parseYamlMappingKey(rest);
+      const value = pair?.rest?.trimStart();
+      if (value && !/^[!&*'"#|>{}\[\],%@`]|^[-?:](?:\s|$)/.test(value)) plainParent = indent + pos;
     }
     if (scanTokens(line, true)) return true;
   }

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { hasExternalAnchorReference } from "../src/rooms/yaml-block-scalar.mjs";
 import os from "node:os";
 import path from "node:path";
 import { buildOverrideRows, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
@@ -296,6 +297,8 @@ tests["自愈同时替换两个子组的原生成员，保留锚点、标签、�
       .replace("id: compaction-basic", "id: gokifu-compact").replaceAll("@deepseek-ai/dsh-compaction-basic", "dsh-gokifu-compact/engine"));
   }
   const prior = planHomePatch(base, "").next;
+  t.eq(hasExternalAnchorReference("description: first\n  ? *missing"), false);
+  t.eq(hasExternalAnchorReference("description: first\n  more\n  ? *missing\nmetadata:\n  ? *pkg\n  : name"), true);
   for (const alias of ["*basic", "*engine", "{ originalPackage: *engine }", "\n    ? *engine\n    : package", "{ ? *basic : id }"]) {
     const text = base + group("b", `id: &basic compaction-basic${name}`) + `  metadata: ${alias}\n`;
     const plan = planHomePatch(text, prior);
