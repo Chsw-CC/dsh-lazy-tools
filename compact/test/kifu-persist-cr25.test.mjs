@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -175,6 +176,7 @@ for (const tail of ["bad", "stale"]) {
     assert.equal(store.flush(session, loaded.graph).wroteBaseline, true);
     const result = createPersistStore({ root }).load(session);
     assert.equal(result.incomplete, tail === "bad");
+    assert.deepEqual(deltaBackups(p), tail === "bad" ? [Buffer.from(before)] : []);
     assert.deepEqual(result.graph.order, ["n1", "n2", "n3"]);
   });
 }
@@ -193,6 +195,55 @@ function poisonDelta(root, p) {
 function deltaBackups(p) {
   return fs.readdirSync(p.dir).filter(name => name.startsWith(`${path.basename(p.deltaFile)}.bad-`))
     .map(name => fs.readFileSync(path.join(p.dir, name)));
+}
+
+for (const retry of [false, true]) {
+  for (const blocked of [false, true]) {
+    tests[`坏尾${retry ? " EIO 恢复" : "加载"}先备份完整原件，备份${blocked ? "失败时禁止提交" : "成功后保留原字节前缀"}`] = () => fixture((root, p, port) => {
+      const base = seed(root);
+      const baseline = fs.readFileSync(p.graphFile);
+      fs.appendFileSync(p.deltaFile, "\n" + encodeDeltaFrame(base, { v: 1, scalars: { foldCount: 7 } }));
+      const prefix = fs.readFileSync(p.deltaFile);
+      fs.appendFileSync(p.deltaFile, `${base}\t-1\t{"v":1}\n`);
+      fs.appendFileSync(p.deltaFile, Buffer.from([255]));
+      const original = fs.readFileSync(p.deltaFile);
+      if (retry) port.readFileSync = (file, ...args) => {
+        if (file === p.deltaFile) throw new Error("EIO");
+        return fs.readFileSync(file, ...args);
+      };
+      if (blocked) port.writeFileSync = (file, ...args) => {
+        if (file.startsWith(`${p.deltaFile}.bad-`)) throw new Error("blocked-backup");
+        fs.writeFileSync(file, ...args);
+      };
+      const store = createPersistStore({ root, port });
+      const loaded = store.load(session);
+      const { graph } = loaded;
+      assert.equal(loaded.deltaUnreadable, retry || blocked);
+      assert.equal(loaded.deltaCleanupFailed, !retry && blocked);
+      port.readFileSync = fs.readFileSync;
+      if (blocked) {
+        add(graph, 3);
+        const result = store.flush(session, graph, { full: true });
+        assert.equal(result.ok, false);
+        assert.match(result.error, /blocked-backup/);
+        assert.equal(peekDirty(graph).empty, false);
+        assert.deepEqual(fs.readFileSync(p.graphFile), baseline);
+        assert.deepEqual(fs.readFileSync(p.deltaFile), original);
+        port.writeFileSync = fs.writeFileSync;
+      }
+      if (retry || blocked) assert.equal(store.retryDeltaRecovery(session, graph).recovered, true);
+      assert.equal(store.isHistoryTruncated(graph), true);
+      assert.equal(graph.foldCount, 7);
+      assert.deepEqual(deltaBackups(p), [original]);
+      assert.deepEqual(fs.readFileSync(p.deltaFile), prefix);
+      assert.equal(store.flush(session, graph).wroteBaseline, true);
+      assert.deepEqual(deltaBackups(p), [original]);
+      const cold = createPersistStore({ root }).load(session);
+      assert.equal(cold.incomplete, true);
+      assert.equal(cold.graph.nodes.n2.text, "node-2");
+      if (blocked) assert.equal(cold.graph.nodes.n3.text, "node-3");
+    });
+  }
 }
 
 for (const retry of [false, true]) {
@@ -337,6 +388,35 @@ tests["CR25 多帧成功重放的整图序列化次数与帧数无关"] = () => 
     return copies;
   };
   for (const retry of [false, true]) assert.equal(run(200, retry), run(1, retry));
+});
+
+tests["根包降级预检命令只读检查，拒绝缺参、v3 和坏尾，放行完整 v1"] = () => fixture((root, p) => {
+  const run = (...args) => spawnSync(process.execPath, ["lib/check-kifu-rollback.js", ...args], {
+    cwd: new URL("../../", import.meta.url), encoding: "utf8",
+  });
+  assert.notEqual(run().status, 0);
+  seed(root);
+  const baseline = fs.readFileSync(p.graphFile);
+  const ok = run(root);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout), { ok: true, checked: 1 });
+  fs.appendFileSync(p.deltaFile, "bad");
+  const original = fs.readFileSync(p.deltaFile);
+  const names = fs.readdirSync(p.dir);
+  const bad = run(root);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /禁止降级.*delta/);
+  assert.deepEqual(fs.readFileSync(p.deltaFile), original);
+  assert.deepEqual(fs.readFileSync(p.graphFile), baseline);
+  assert.deepEqual(fs.readdirSync(p.dir), names);
+  const graph = fresh();
+  graph.historyHandoffs = [{ edgeId: "e1", callId: "c1" }];
+  assert.equal(createPersistStore({ root }).flush(session, graph, { full: true }).wroteBaseline, true);
+  const v3 = fs.readFileSync(p.graphFile);
+  const denied = run(root);
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /禁止降级.*基线版本 3/);
+  assert.deepEqual(fs.readFileSync(p.graphFile), v3);
 });
 
 tests["CR25 只读降级检查拒绝 v3，重启后交接结算触发普通提交重写 v1"] = () => fixture((root, p) => {

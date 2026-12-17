@@ -344,7 +344,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
   }
 
   /** 先保留原件，再原子替换活动日志。读方即使从不 flush，下一次加载也能重放成功前缀。 */
-  function quarantineBadDelta(p, raw, applied) {
+  function quarantineBadDelta(p, raw, applied, replayError) {
+    const reason = replayError === null ? "delta 尾部有坏帧" : `delta 重放失败（${String(replayError?.message ?? replayError)}）`;
     try {
       // 重试复用逐字节相同的备份。已有证据（包括中断写入的残件）一律不覆盖。
       const name = `${p.deltaFile}.bad-${base16(raw)}`;
@@ -359,16 +360,18 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
       // decodeDeltaFrames 跳过空行。按实际应用的非空行数切原始字节，保留原校验和及编码。
       let end = 0;
-      while (applied > 0) {
+      let remaining = applied;
+      while (remaining > 0) {
         const newline = raw.indexOf(10, end);
         if (newline < 0) throw new Error("无法定位 delta 成功前缀");
-        if (newline > end) applied--;
+        if (newline > end) remaining--;
         end = newline + 1;
       }
       writeDeltaAtomic(p.deltaFile, raw.subarray(0, end), raw);
-      return { ok: true, badPath };
+      warn(`chess-context: ${reason}，原件已备份到 ${nodePath.basename(badPath)}，保留 ${applied} 帧`);
+      return { ok: true };
     } catch (error) {
-      return { ok: false, error: String(error?.message ?? error) };
+      return { ok: false, error: `${reason}，隔离未完成（保留原 delta 并阻止追加）：${String(error?.message ?? error)}` };
     }
   }
 
@@ -423,45 +426,21 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         //   （实测：baseline 2 节点 → 读到 0 节点 → flush 后文件 1042→442 字节）。
         //   基线坏了是基线的事，delta 坏了只是 delta 的事 —— 分开处理。
         let applied = 0;
+        let badTail = false;
+        let replayError = null;
         try {
-          const { frames, badTail, staleBase } = decodeDeltaFrames(deltaRaw, base);
-          const replay = replayFrames(graph, text, frames);
+          const decoded = decodeDeltaFrames(deltaRaw, base);
+          const replay = replayFrames(graph, text, decoded.frames);
           graph = replay.graph;
           applied = replay.applied;
-          if (replay.error !== null) throw replay.error;
-          let markError = null;
-          if (badTail) {
-            truncatedFrames = 1;
-            historyTruncated = true;
-            deltaDamagedThisLoad = true;
-            // 截断前先持久化“历史不完整”。标记写失败时保留基线与原 delta，不执行破坏性截断。
-            try { markHistoryIncomplete(p); } catch (error) { markError = String(error?.message ?? error); }
-            if (markError !== null) {
-              graphUnreadable = true;
-              graphUnreadableReason = `历史不完整标记写入失败（保留原 delta）：${markError}`;
-              deltaDropped = graphUnreadableReason;
-              warn(`chess-context: delta 尾部有坏帧，但${graphUnreadableReason}，本次只加载好前缀并禁止破坏性清理`);
-            } else {
-              // 截到最后一个好帧（防止后续追加接在半帧后面）。清理写入失败不能退回原基线：
-              // 已验证并应用的好帧（如 n2）保留在内存图中，标记为不可自动追加/待恢复，由持久层上报清理错误。
-              const good = frames.map((f) => encodeDeltaFrame(base, f)).join("");
-              try {
-                writeDeltaAtomic(p.deltaFile, good);
-                warn(`chess-context: delta 尾部有坏帧，已截断到第 ${frames.length} 帧（半写不污染图）`);
-              } catch (cleanupError) {
-                deltaCleanupFailed = true;
-                graphUnreadable = true;
-                graphUnreadableReason = `delta 尾部截断清理写入失败（保留已应用好帧并阻止追加）：${String(cleanupError?.message ?? cleanupError)}`;
-                deltaDropped = graphUnreadableReason;
-                warn(`chess-context: ${graphUnreadableReason}`);
-              }
-            }
-          } else if (staleBase) {
+          badTail = decoded.badTail;
+          replayError = replay.error;
+          if (decoded.staleBase && replayError === null) {
             // 基线已重写留下的旧帧不是坏帧、也不代表历史缺失（重命名成功但清理 delta 失败时会见到）：
             // 只丢弃旧基线帧并保留下当前基线的好帧，不标 incomplete/historyTruncated，
             // 保证重载后仍可继续补折并在下一次全量提交时清空 delta。
             staleBaseSeen = true;
-            const keep = frames.map((f) => encodeDeltaFrame(base, f)).join("");
+            const keep = decoded.frames.map((f) => encodeDeltaFrame(base, f)).join("");
             try {
               writeDeltaAtomic(p.deltaFile, keep);
               warn("chess-context: 基线已重写，忽略旧 delta 帧（不是坏帧）");
@@ -474,26 +453,28 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
               warn(`chess-context: ${graphUnreadableReason}`);
             }
           }
-        } catch (deltaError) {
+        } catch (error) {
+          replayError = error;
+        }
+        if (badTail || replayError !== null) {
           deltaDamagedThisLoad = true;
-          // C702：隔离毒帧及其后缀，活动日志与内存图都保留已成功重放的帧。
+          // 解码坏尾与重放失败均须先标记、备份原字节，再原子替换为成功前缀。
           historyTruncated = true;
           truncatedFrames = 1;
-          deltaDropped = String(deltaError?.message ?? deltaError);
+          if (replayError !== null) deltaDropped = String(replayError?.message ?? replayError);
           let markError = null;
           try { markHistoryIncomplete(p); } catch (error) { markError = String(error?.message ?? error); }
           if (markError !== null) {
             graphUnreadable = true;
-            graphUnreadableReason = `delta 不可用（${deltaDropped}），且历史不完整标记写入失败（保留原 delta）：${markError}`;
+            graphUnreadableReason = `delta 不可用（${deltaDropped ?? "尾部有坏帧"}），且历史不完整标记写入失败（保留原 delta）：${markError}`;
+            deltaDropped = graphUnreadableReason;
             warn(`chess-context: ${graphUnreadableReason}`);
           } else {
-            const rotated = quarantineBadDelta(p, deltaRaw, applied);
-            if (rotated.ok) {
-              warn(`chess-context: delta 重放失败（${deltaDropped}），原件已备份到 ${nodePath.basename(rotated.badPath)}，保留 ${applied} 帧`);
-            } else {
+            const rotated = quarantineBadDelta(p, deltaRaw, applied, replayError);
+            if (!rotated.ok) {
               deltaCleanupFailed = true;
               graphUnreadable = true;
-              graphUnreadableReason = `delta 重放失败（${deltaDropped}），隔离未完成（保留原 delta 并阻止追加）：${rotated.error}`;
+              graphUnreadableReason = rotated.error;
               deltaDropped = graphUnreadableReason;
               warn(`chess-context: ${graphUnreadableReason}`);
             }
@@ -658,22 +639,23 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const base = base16(baseText);
       const activeIncompleteMarker = () => historyMarkerState(p, base) === "incomplete";
       let incomplete = activeIncompleteMarker();
+      let badTail = false;
       let replayError = null;
       try {
         const decoded = decodeDeltaFrames(deltaRaw, base);
         frames = decoded.frames ?? [];
         // staleBase 只是基线重写后没来得及清的旧帧，不丢历史，不算 incomplete；
         // 但本次坏尾状态必须与磁盘上已有的不完整标记合并，不能覆盖解除保护。
-        incomplete = incomplete || decoded.badTail === true;
+        badTail = decoded.badTail;
       } catch (error) {
         replayError = error;
       }
       // diskBase 仍用于后续标量合并。所有重放只操作独立的磁盘图，不污染常驻图。
       const { graph: disk, error, applied } = replayFrames(fromJSON(baseText), baseText, frames);
       replayError ??= error;
-      if (replayError !== null) incomplete = true;
+      const damaged = badTail || replayError !== null;
+      if (damaged) incomplete = true;
       if (incomplete) {
-        // badTail 尚未移动原文件，但仍会在后续全量提交时清空 delta；标记必须成功后才能继续。
         // 已经存在的有效标记不重复覆盖（重试 ENOENT 场景下它是唯一留存的不完整证据）。
         try {
           if (!activeIncompleteMarker()) markHistoryIncomplete(p);
@@ -681,11 +663,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
           return { ok: false, error: `delta 只读到不完整前缀，且历史不完整标记写入失败：${String(error?.message ?? error)}` };
         }
       }
-      if (replayError !== null) {
-        const rotated = quarantineBadDelta(p, deltaRaw, applied);
-        const reason = String(replayError?.message ?? replayError);
-        if (!rotated.ok) return { ok: false, error: `delta 重放失败（${reason}），隔离未完成：${rotated.error}` };
-        warn(`chess-context: delta 重放失败（${reason}），原件已备份到 ${nodePath.basename(rotated.badPath)}，保留 ${applied} 帧`);
+      if (damaged) {
+        const rotated = quarantineBadDelta(p, deltaRaw, applied, replayError);
+        if (!rotated.ok) return rotated;
       }
       const local = fromJSON(toJSON(graph));
       const gst = recoveryState(graph);
