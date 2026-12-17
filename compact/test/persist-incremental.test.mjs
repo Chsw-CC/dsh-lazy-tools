@@ -115,6 +115,13 @@ tests["崩溃：基线重写后旧帧被忽略（不会把新基线倒退）"] =
   //   调用方因此既打误导日志、又按"半写"处理。现在两者分开：基线换了是 staleBase，文件坏了才是 badTail。
   t.eq(staleBase, true, "基线已重写 ⇒ staleBase");
   t.eq(badTail, false, "基线换了不是坏帧 —— 不许冒充 badTail");
+  const current = encodeDeltaFrame("bbbbbbbbbbbbbbbb", deltaFromDirty(smallGraph()));
+  for (const tail of ["broken", current]) {
+    const mixed = decodeDeltaFrames(current + oldFrame + tail, "bbbbbbbbbbbbbbbb");
+    t.eq(mixed.frames.length, 1, "只重放连续当前帧");
+    t.eq(mixed.badTail, true, "旧帧不能遮蔽损坏或交错尾部");
+    t.eq(mixed.staleBase, false, "交由损坏备份路径处理");
+  }
 };
 
 /* ── 5. index 增量 ────────────────────────────────────────── */

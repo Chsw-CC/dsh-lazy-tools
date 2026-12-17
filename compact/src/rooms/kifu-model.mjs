@@ -1753,6 +1753,11 @@ export function decodeDeltaFrames(text, baseHash) {
         break;
       }
       staleBase = true;
+      // 后续仍要验完整性。旧帧后若有残帧或又接上当前基线，不能按普通旧帧静默清理。
+      continue;
+    }
+    if (staleBase) {
+      badTail = true;
       break;
     }
     const sum = Number(line.slice(p1 + 1, p2));
@@ -1768,7 +1773,7 @@ export function decodeDeltaFrames(text, baseHash) {
       break;
     }
   }
-  return { frames, badTail, staleBase };
+  return { frames, badTail, staleBase: staleBase && !badTail };
 }
 
 /* ── index.md 增量追加（fold / 首次写全量；其余每次只追加新内容） ── */
