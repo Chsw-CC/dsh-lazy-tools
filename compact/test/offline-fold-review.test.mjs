@@ -52,6 +52,17 @@ tests["日志结束于请求区间之前时，缺失范围不越过请求起点"
   t.eq(result.uncoveredTail, 6);
 };
 
+tests["已知未折消息与日志缺尾累加，不把日志内的非消息算入缺口"] = (t) => {
+  const events = [message(90), stepEnd(91), message(95), stepEnd(100)];
+  const range = { rangeStart: 90, rangeEnd: 120 };
+  const result = uncoveredFoldable(events, { ...range, coveredStart: 90, coveredEnd: 90 });
+  t.eq(result.uncoveredTail, 21);
+  t.eq(result.uncoveredTailStart, 95);
+  t.eq(result.uncoveredTailEnd, 120);
+  t.eq(result.totalFoldable, 2);
+  t.eq(uncoveredFoldable(events, { ...range, coveredStart: null, coveredEnd: null }).uncoveredTail, 22);
+};
+
 tests["日志完整但仍有可折消息时，保留真实起点与消息数"] = (t) => {
   const result = uncoveredFoldable([message(100), stepEnd(101), message(103), stepEnd(105)], {
     rangeStart: 100, rangeEnd: 105, coveredStart: 100, coveredEnd: 100,

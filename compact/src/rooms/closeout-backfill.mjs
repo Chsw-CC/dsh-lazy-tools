@@ -25,8 +25,12 @@ export const DEFAULT_MIN_EVENTS = 40;
 /** 一次请求最多补几个 —— 每个都是一次 resume + 一次模型调用，不能一把梭。 */
 export const DEFAULT_LIMIT = 20;
 
-/** 单个会话的硬超时（含 closeout 内部超时；这层是给「resume 卡死」兜底）。 */
+/** 单个会话的收尾预算。还原归档另有同样长的等待上限。 */
 export const DEFAULT_PER_ITEM_MS = 180_000;
+
+// 批次可超时返回，宿主写操作不可取消。同一 registry 的后续批次必须避开在途会话。
+const archiveCycles = new WeakMap();
+class BackfillTimeout extends Error {}
 
 /**
  * 判一笔债务。
@@ -269,7 +273,7 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
  * @param {(agent: object) => Promise<object>} options.closeout 对 live agent 做一次收尾（生产接引擎 `closeoutNow`）
  * @param {boolean} [options.dryRun] 只回报「会补哪些」，不 resume、不调用模型
  * @param {(progress: object) => void} [options.onProgress] 每算完一条回调一次（面板/脚本用它打印进度）
- * @param {number} [options.perItemMs] 单个会话的硬超时
+ * @param {number} [options.perItemMs] 取消归档、恢复会话和收尾共用的时限，清理另有等长时限
  * @returns {Promise<{total:number, done:number, folded:number, failed:number, dryRun:boolean, results:object[]}>}
  */
 /**
@@ -329,7 +333,7 @@ export async function runBackfill({
    * @type {((sessionId: string) => object|null) | undefined}
    */
   readGraph,
-  // 归档批次可在恢复会话前取消归档，并交回必须等完的清理函数。
+  // 归档批次可在恢复会话前取消归档，并交回还原归档的清理函数。
   prepareSession,
   dryRun = false,
   onProgress = () => {},
@@ -362,9 +366,11 @@ export async function runBackfill({
     }
     const itemDeadline = Date.now() + Number(perItemMs);
     let cleanup = null;
+    let preparing = Boolean(prepareSession);
     let record;
     try {
       if (prepareSession) cleanup = await prepareSession(sessionId, itemDeadline);
+      preparing = false;
       const resolved = await beforeDeadline(() => resolveAgent(sessionId), itemDeadline, `${sessionId}（恢复会话）`);
       if (resolved && resolved.error !== undefined && resolved.error !== null) {
         throw resolved.error;
@@ -381,9 +387,18 @@ export async function runBackfill({
       }
     } catch (error) {
       record = { ...base, ok: false, error: String(error?.message ?? error).slice(0, 200) };
+      if (preparing && error instanceof BackfillTimeout) record.archiveStatus = "unarchive-pending";
     } finally {
-      // 清理不参与超时竞争。等归档还原后才可发布进度、开始下一项。
-      await cleanup?.();
+      // 收尾可能已经用尽预算，仍需给归档一次有界等待。仅在期限内收到成功回执才计入 restored。
+      if (cleanup) {
+        try {
+          await withinLimit(cleanup, Number(perItemMs), `${sessionId}（还原归档）`);
+          record.archiveStatus = "restored";
+        } catch (error) {
+          record.archiveStatus = error instanceof BackfillTimeout ? "restore-pending" : "restore-failed";
+          record.archiveError = String(error?.message ?? error).slice(0, 200);
+        }
+      }
     }
     push(record);
   }
@@ -404,63 +419,72 @@ export async function runBackfill({
  *
  * 为什么需要这一圈：归档会话能不能直接 resume 取决于宿主实现（`ArchivedSessionGate` 只拦
  * `agent/pre-step`，但 `sessionController.resolveAgent` 对归档会话的行为没有承诺）。
- * 既然「补完必须回到归档状态」是确定的，那就显式走一圈：先取消归档拿到 live agent，
- * 补完再原样归档回去 —— 失败也还原，绝不把用户的会话留在半途状态。
+ * 取消归档按时完成后，收尾失败也尝试还原。宿主不提供归属令牌，迟到的取消归档
+ * 无法与用户主动启用区分，报告 unarchive-pending，禁止在批次返回后追发归档。
  *
  * @param {object} options
  * @param {Array<{sessionId:string, tail?:number}>} options.items
- * @param {{archivedSessionIds?: unknown[], unarchiveSession: Function, archiveSession: Function}} options.registry
+ * @param {{archivedSessionIds?: unknown[], pinnedSessionIds?: unknown[], unarchiveSession: Function, archiveSession: Function}} options.registry
  *       宿主的 workspace registry（`ctx.get("workspaceRegistry")`）
  * @param {Function} options.resolveAgent
  * @param {Function} options.closeout
  * @param {boolean} [options.dryRun]
  * @param {number} [options.perItemMs]
  * @param {(progress: object) => void} [options.onProgress]
- * @returns {Promise<object>} 与 {@link runBackfill} 同形，另加 `restored`（成功归档回去的条数）
+ * @returns {Promise<object>} 与 {@link runBackfill} 同形，另加 `restored`（按时确认归档的条数）。
+ *   逐项 `archiveStatus` 为 unarchive-pending、restored、restore-pending 或 restore-failed，独立于折叠结果。
  */
 export async function backfillArchivedSessions({ items = [], registry, resolveAgent, closeout, dryRun = false, perItemMs = DEFAULT_PER_ITEM_MS, onProgress = () => {} } = {}) {
-  const archived = new Set((registry?.archivedSessionIds ?? []).map(String));
   const canCycle = Boolean(registry && typeof registry.unarchiveSession === "function" && typeof registry.archiveSession === "function");
-  let restored = 0;
-  const restore = async (id) => {
-    if (!canCycle || !archived.has(id)) return false;
-    try {
-      await registry.archiveSession(id, {});
-      restored += 1;
-      return true;
-    } catch {
-      return false; // 归档不回去也不能让补账结果变成失败 —— 账已经补上了
-    }
-  };
+  if (canCycle && !archiveCycles.has(registry)) archiveCycles.set(registry, new Set());
+  const inFlight = archiveCycles.get(registry);
   const itemLimit = Number.isFinite(Number(perItemMs)) && Number(perItemMs) > 0 ? Number(perItemMs) : DEFAULT_PER_ITEM_MS;
   const prepareSession = async (id, deadline) => {
-    if (!canCycle || !archived.has(id)) return null;
+    if (!canCycle) return null;
+    if (inFlight.has(id)) throw new Error(`会话归档操作仍在途：${id}`);
+    // 前一项可能耗时很久，到本项再读归档状态，避免把用户刚启用的会话归档回去。
+    if (!registry.archivedSessionIds?.some(value => String(value) === id)) return null;
+    inFlight.add(id);
+    const release = () => inFlight.delete(id);
     let unarchiving;
     try {
       await beforeDeadline(() => {
         unarchiving = Promise.resolve(registry.unarchiveSession(id));
         return unarchiving;
       }, deadline, `${id}（取消归档）`);
-      return () => restore(id);
     } catch (error) {
-      // 宿主不支持取消操作。超时只结束等待，迟到的成功仍需还原，失败则无须处理。
-      unarchiving?.then(() => restore(id), () => {});
+      if (unarchiving) unarchiving.then(release, release);
+      else release();
       throw error;
     }
+    return async () => {
+      try {
+        // 归档会清除置顶。临时启用后被用户置顶的会话已经交还给用户。
+        if (registry.pinnedSessionIds?.includes(id)) throw new Error(`会话已被置顶，跳过归档：${id}`);
+        // 由宿主在写队列内检查活动，绝不请求停止用户的工作。
+        await registry.archiveSession(id, { stopActivity: false });
+      } finally {
+        release();
+      }
+    };
   };
   const report = await runBackfill({ items, prepareSession, resolveAgent, closeout, dryRun, perItemMs: itemLimit, onProgress });
+  const restored = report.results.filter(row => row.archiveStatus === "restored").length;
   return { ...report, restored, canCycle };
 }
 
 /** 单条超时：超时按失败记，但**不**中断后面的会话。 */
 function beforeDeadline(start, deadline, sessionId) {
-  const limit = deadline - Date.now();
+  return withinLimit(start, deadline - Date.now(), sessionId);
+}
+
+function withinLimit(start, limit, sessionId) {
   if (limit <= 0) throw new Error(`补做收尾超时：${sessionId}`);
   const promise = Promise.resolve().then(start);
   if (!Number.isFinite(limit)) return promise;
   let timer = null;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`补做收尾超时（${limit}ms）：${sessionId}`)), limit);
+    timer = setTimeout(() => reject(new BackfillTimeout(`补做收尾超时（${limit}ms）：${sessionId}`)), limit);
     if (typeof timer?.unref === "function") timer.unref();
   });
   return Promise.race([promise, timeout]).finally(() => {
