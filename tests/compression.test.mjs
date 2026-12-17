@@ -201,6 +201,11 @@ test('PTC skips transformed, truncated, redacted and superseded output, includin
 
 test('downstream policy changes win and an overridden proposal is never retrievable', async () => {
   const { policy, exec, emit } = fixture()
+  const changed = result(tests)
+  assert.equal(await policy.post(exec(), changed, async () => {
+    changed.content[0].text = tests.replaceAll('formats', 'redacts')
+    return accepted
+  }), accepted)
   for (const decision of [{ kind: 'block', feedback: [] }, { kind: 'accept', content: [] }, { kind: 'accept', value: 'private' }]) {
     assert.equal((await emit(exec(), result(tests), decision)).decision, decision)
   }
@@ -308,6 +313,134 @@ test('the ninth output evicts only the oldest item of this agent and disabling c
   assert.equal((await emit(exec(), result(tests))).decision, accepted)
   policy.configure(null)
   assert.throws(() => policy.recall(exec(), keys.at(-1)), /unavailable/)
+})
+
+test('the 4 MiB UTF-16 budget is shared, inclusive and independent of agent counts', async () => {
+  const { policy, exec, emit } = fixture()
+  const raw = ('PASS ' + 'x'.repeat(250) + '\n').repeat(1024)
+  assert.equal(raw.length, 256 * 1024)
+  const first = exec()
+  const id = ticket((await emit(first, result(raw))).text)
+  const other = { session: { id: 's2' } }
+  const keys = []
+  for (let i = 0; i < 7; i++) keys.push(ticket((await emit(exec('bash', { agent: other }), result(raw))).text))
+  assert.equal(policy.recall(first, id).text, raw)
+  const next = ticket((await emit(exec(), result(tests))).text)
+  assert.throws(() => policy.recall(first, id), /unavailable/)
+  assert.equal(policy.recall(first, next).text, tests)
+  assert.equal(policy.recall(exec('bash', { agent: other }), keys[0]).text, raw)
+  policy.dispose()
+})
+
+test('enabled edits invalidate unfinished work but keep IDs already offered to DSH', async () => {
+  for (const mode of ['threshold', 'exclusion', 'disable', 'dispose']) {
+    const { policy, exec, emit } = fixture()
+    const previous = ticket((await emit(exec(), result(tests))).text)
+    const before = policy.snapshot()
+    const call = exec(), outer = exec('run_code'), nested = exec('run_code')
+    const decision = await policy.post(call, result(tests), async () => accepted)
+    const id = ticket(decision.content[0].text)
+    await emit(exec('bash', { parent: outer.token }), result(tests))
+    const child = exec('bash', { parent: nested.token })
+    await policy.post(child, result(tests), async () => accepted)
+    const interrupted = await policy.post(exec(), result(tests), async () => {
+      if (mode === 'threshold') policy.configure({ ...before, minChars: 65536 })
+      if (mode === 'exclusion') policy.configure({ ...before, exclude: ['bash'] })
+      if (mode === 'disable') policy.configure({ ...before, enabled: false })
+      if (mode === 'dispose') policy.dispose()
+      policy.configure(null)
+      return accepted
+    })
+    assert.equal(interrupted, accepted, mode)
+    policy.observe(call, { ...result(tests), content: decision.content })
+    policy.observe(child, result(tests))
+    for (const parent of [outer, nested]) assert.equal((await emit(parent, result(tests))).decision, accepted, mode)
+    if (mode === 'disable' || mode === 'dispose') {
+      assert.deepEqual(policy.snapshot().rows, before.rows)
+      for (const key of [id, previous]) assert.throws(() => policy.recall(call, key), /unavailable/, mode)
+    } else {
+      assert.equal(policy.snapshot().rows[0].count, 2)
+      for (const key of [id, previous]) assert.equal(policy.recall(call, key).text, tests)
+    }
+    assert.equal(Boolean(ticket((await emit(exec(), result(tests))).text)), mode !== 'dispose')
+    policy.dispose()
+  }
+})
+
+test('the same named registration cannot take over a dispatch or a pending footer', async () => {
+  const { policy, exec, emit, scope } = fixture()
+  for (const name of ['bash', 'toolbox']) {
+    const original = scope.get(name)
+    const call = exec()
+    const decision = await policy.post(call, result(tests), async () => {
+      scope.set(name, { name })
+      return accepted
+    })
+    assert.equal(decision, accepted)
+    if (name === 'bash') {
+      assert.equal((await emit(exec('bash', { definition: original }), result(tests))).decision, accepted)
+      const outer = exec('run_code')
+      await emit(exec('bash', { definition: original, parent: outer.token }), result(tests))
+      assert.equal((await emit(outer, result(tests))).decision, accepted)
+    }
+    scope.set(name, original)
+  }
+  assert.deepEqual(policy.snapshot().rows, [])
+  policy.dispose()
+})
+
+test('accepted IDs remain bound to their original access and session, aborted or truncated results are dropped', async () => {
+  const { policy, exec, agent, scope } = fixture()
+  const bash = scope.get('bash'), toolbox = scope.get('toolbox')
+  let committed = 0
+  for (const mode of ['source revoked', 'source replaced', 'toolbox revoked', 'toolbox replaced', 'finalizer', 'session', 'excluded', 'aborted', 'truncated']) {
+    const call = exec(), raw = result(tests)
+    const decision = await policy.post(call, raw, async () => accepted)
+    const id = ticket(decision.content[0].text)
+    if (mode === 'source revoked') scope.delete('bash')
+    if (mode === 'source replaced') scope.set('bash', { name: 'bash' })
+    if (mode === 'toolbox revoked') scope.delete('toolbox')
+    if (mode === 'toolbox replaced') scope.set('toolbox', { name: 'toolbox' })
+    if (mode === 'finalizer') bash.finalizeContent = () => []
+    if (mode === 'session') agent.session.id = 'changed'
+    if (mode === 'excluded') policy.configure({ ...policy.snapshot(), exclude: ['bash'] })
+    if (mode === 'aborted') call.signal = { aborted: true }
+    if (mode === 'truncated') raw.value = { outputTruncated: true }
+    policy.observe(call, { ...raw, content: decision.content })
+    assert.throws(() => policy.recall(exec(), id), /unavailable/, mode)
+    policy.configure(null)
+    scope.set('bash', bash)
+    scope.set('toolbox', toolbox)
+    delete bash.finalizeContent
+    agent.session.id = 's1'
+    if (mode === 'aborted' || mode === 'truncated') assert.throws(() => policy.recall(exec(), id), /unavailable/, mode)
+    else {
+      assert.equal(policy.recall(exec(), id).text, tests, mode)
+      committed++
+    }
+    assert.equal(policy.snapshot().rows[0].count, committed, mode)
+  }
+  policy.dispose()
+})
+
+test('a temporary revocation blocks access without breaking accepted PTC footer IDs', async () => {
+  const { policy, exec, emit, scope } = fixture()
+  const outer = exec('run_code'), bash = scope.get('bash')
+  const logs = [tests, tests.replaceAll('formats', 'checks')]
+  await emit(exec('bash', { parent: outer.token }), result(logs[0]))
+  await emit(exec('run_tests', { parent: outer.token }), result(logs[1]))
+  const input = { ...result(logs.join('')), value: { logs } }
+  const proposal = await policy.post(outer, input, async () => accepted)
+  const ids = Array.from(proposal.content[0].text.matchAll(/query:"([a-f\d]{24})"/g), match => match[1])
+  assert.equal(ids.length, 2)
+  scope.delete('bash')
+  policy.observe(outer, { ...input, content: proposal.content })
+  assert.throws(() => policy.recall(outer, ids[0]), /unavailable/)
+  assert.equal(policy.recall(outer, ids[1]).text, logs[1])
+  scope.set('bash', bash)
+  assert.equal(policy.recall(outer, ids[0]).text, logs[0])
+  assert.deepEqual(policy.snapshot().rows.map(row => row.tool), ['bash', 'run_tests'])
+  policy.dispose()
 })
 
 test('include lists are exact, exclusions win and invalid settings do not break the plugin', async () => {

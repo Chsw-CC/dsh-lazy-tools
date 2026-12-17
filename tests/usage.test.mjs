@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'bun:test'
+import { registerPanel } from '../lib/panel-routes.js'
 import { createUsage } from '../lib/usage.js'
 
 const pass = async () => ({ ok: true })
@@ -33,6 +37,92 @@ test('read renamed, delegated and cached session titles without exposing headers
   assert.equal(title(), '早期版本')
   services.sessionProjections = null
   assert.equal(title(), undefined)
+})
+
+test('share labels within one snapshot across presets, but never across reused session IDs or polls', async () => {
+  const usage = createUsage('lookup', agent => agent.preset)
+  const session = { id: 'shared', header: { createdAt: 1 } }
+  const resumed = { id: 'shared', header: { createdAt: 2 } }
+  for (const [preset, observed] of [['old', session], ['writer', resumed], ['code', resumed]]) {
+    await usage.track({ agent: { preset, session: observed }, name: preset }, pass)
+  }
+  let queries = 0, title = 'new'
+  const services = {
+    sessions: { get: () => resumed },
+    sessionTitle: { get: s => { queries++; return { title: s === session ? 'old' : title } } },
+  }
+  const ctx = { get: key => services[key] }
+  assert.deepEqual(usage.snapshot(ctx).map(row => row.title), ['new', 'new', 'old'])
+  assert.equal(queries, 2)
+  title = 'renamed'
+  assert.deepEqual(usage.snapshot(ctx, 'writer').map(row => [row.title, row.calls]), [['renamed', [['writer', 1]]]])
+  assert.equal(queries, 3)
+  title = ''
+  assert.deepEqual(usage.snapshot(ctx).map(row => row.title), [undefined, undefined, 'old'])
+  assert.equal(queries, 5)
+})
+
+test('panel retains historical preset choices and only reads titles for requested usage', async () => {
+  const usage = createUsage('lookup', agent => agent.preset)
+  for (let i = 0; i < 98; i++) {
+    usage.beginTurn({ preset: 'archive', session: { id: 'private-' + i } }, 1)
+  }
+  const agent = { preset: 'writer', session: { id: 'shared' } }
+  usage.beginTurn(agent, 1)
+  await usage.track({ agent, name: 'write' }, pass)
+  agent.preset = 'code'
+  usage.beginTurn(agent, 2)
+  await usage.track({ agent, name: 'read' }, pass)
+  assert.deepEqual(usage.presetRows(), [{ preset: 'code' }, { preset: 'writer' }, { preset: 'archive' }])
+  const lookups = [], projections = []
+  const services = {
+    connection: { requestRejection: req => req.authorized ? undefined : { status: 403 } },
+    agentPresets: { list: () => [{ id: 'unused' }] },
+    sessions: { get: id => { lookups.push(id); return { id } } },
+    sessionProjections: { getProjections(s) { projections.push(s.id); return { values: { title: s.id } } } },
+  }
+  const routes = new Map()
+  registerPanel({
+    get: key => services[key],
+    inject: (_, register) => register({
+      webServer: { register: route => routes.set(route.path, route.handler) },
+      effect: factory => factory(),
+    }),
+  }, {
+    usage, toolName: 'lookup', toolIndex: () => new Map(), currentAllow: () => [], protectedToolNames: () => new Set(),
+    readScope: () => ({ tools: [] }), compression: { snapshot: () => ({}) },
+  })
+  async function request(query = '', authorized = true, expected = 200) {
+    let status, body
+    await routes.get('/lazy-tools/api')({ method: 'GET', url: '/lazy-tools/api' + query, authorized }, {
+      writeHead(code) { status = code }, end(value) { body = JSON.parse(value) },
+    })
+    assert.equal(status, expected, body.message)
+    return body
+  }
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = join(tmpdir(), randomUUID())
+  try {
+    const publicView = await request('', false)
+    for (const key of ['usage', 'presets', 'preset', 'storage', 'compression']) assert.ok(!(key in publicView))
+    await request('?preset=writer', false, 403)
+    await request('?preset=missing', true, 400)
+    assert.deepEqual((await request('?presets=available')).choices, [{ id: 'unused', name: 'unused' }])
+    assert.deepEqual((await request('?preset=unused')).usage, [])
+    assert.deepEqual(lookups, [])
+    assert.deepEqual(projections, [])
+    const writer = await request('?preset=writer')
+    assert.deepEqual(writer.presets.map(p => p.id), ['unused', 'code', 'writer', 'archive'])
+    assert.deepEqual(writer.usage.map(r => [r.id, r.preset, r.turns]), [['shared', 'writer', [[1, [['write', 1]]]]]])
+    assert.deepEqual(lookups, ['shared'])
+    assert.deepEqual(projections, ['shared'])
+    assert.equal((await request()).usage.length, 100)
+    assert.equal(lookups.length, 1 + 99)
+    assert.deepEqual(projections, lookups)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
 })
 
 test('count allowed executions once per session without retaining arguments or results', async () => {
@@ -69,6 +159,18 @@ test('count concurrent native and nested calls, excluding wrappers from both par
   const error = new Error('dispatch failed')
   await assert.rejects(track(call('s', 'failed'), async () => { throw error }), e => e === error)
   assert.deepEqual(Object.fromEntries(snapshot()[0].calls), { forecast: 1, read: 2, run_code: 1, failed: 1 })
+})
+
+test('do not count the host on-demand MCP loader as a work call', async () => {
+  const { track, snapshot } = createUsage('lookup')
+  const nativeLoader = { definition: { guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'catalog' } } }
+  await track(call('s', 'mcp__docs__load_tools', nativeLoader),
+    () => track(call('s', 'mcp__docs__search', { parent: { token: 'loader' } }), pass))
+  await track(call('s', 'mcp__static__load_tools'), pass)
+  assert.deepEqual(Object.fromEntries(snapshot()[0].calls), {
+    mcp__docs__search: 1,
+    mcp__static__load_tools: 1,
+  })
 })
 
 test('retain the most recently used sessions and merge resumed agents under their original session ID', async () => {

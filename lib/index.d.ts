@@ -5,7 +5,7 @@ export interface Config {
   toolName?: string
   /**
    * Tools kept directly callable in the native registry or PTC SDK. `*` is the only wildcard.
-   * Defaults to read, write, edit, apply_patch, glob, grep, bash, ops_bash, ops_inspect_local_file,
+   * Defaults to read, write, edit, apply_patch, glob, grep, bash, pwsh, ops_bash, ops_inspect_local_file,
    * todo_write and run_code when available. Pass false to clear the explicit list.
    * Host-managed paths stay protected.
    */
@@ -16,7 +16,7 @@ export interface Config {
    * Keep session entry points (Timeline, goals, team tasks, subagents, user prompts, plan exit, OPS loader, host
    * selection and computer use), UI, image and context-compression tools direct by default.
    * Disabling this still preserves conditional tools, run_code, skill, propose_action,
-   * MCP loaders, guidance and host routing.
+   * MCP loaders, non-deferred guidance and host routing.
    */
   autoEager?: boolean
   /** Characters of each description kept in a catalog line (default 96). */

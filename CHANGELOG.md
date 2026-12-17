@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.12.0
 
 - Merge the companion `dsh-gokifu-compact` plugin into `compact/` while keeping it independently installable and preserving its history.
 - Share the lazy recall footer formatter as `recallFooter` and `MAX_RECALL_REFS`, so the compaction plugin preserves the latest recall references verbatim when it folds older messages.
 - Add cross-plugin contract tests for the footer parser, deduplication and cache bound.
+- Test DSH 0.3.0-rc.3 alongside rc.1 and 0.2.2-rc.5. Respect web-only Chat scopes and keep the Windows `pwsh` entry direct by default.
+- Share registry policy and schema work across agents. Reuse complete listings only within the same permission view and recover after transient registry errors.
+- Filter usage by preset before projecting session titles. Keep historical preset choices and separate call counts for each preset.
+- Bound recall storage by agent, age and bytes. Verify access before offering summaries and on every recall. Preserve accepted IDs across enabled configuration edits and temporary permission changes.
+- With `hideOthers` enabled, route ordinary `deferLoading: true` tools through `toolbox` after workspace rules and pins. Recheck replaced definitions in existing sessions. Protocol, conditional, host-routed and native MCP loader entries stay direct. Loader calls are excluded from work statistics. With `hideOthers: false`, the host retains control of declarations and guidance.
+- Preserve finalized image blocks and captions when calling a tool through `toolbox`.
+- Extend the real DSH registry integration test to cover a native on-demand MCP load/loaded-tool flow and a host-deferred tool in both native and PTC modes.
 
 ## 1.11.1
 

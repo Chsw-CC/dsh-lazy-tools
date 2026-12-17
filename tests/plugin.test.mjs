@@ -248,6 +248,15 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(pinned.mode, 'eager')
     assert.equal(pinned.protected, true)
     assert.equal((await request('POST', { tool: 'weather_now', mode: 'lazy' })).status, 400)
+    const currentWeather = definitions.find(tool => tool.name === 'weather_now')
+    currentWeather.deferLoading = true
+    handlers.get('tools/change')()
+    const deferredPin = (await request('GET')).body.groups.flatMap(group => group.tools).find(t => t.name === 'weather_now')
+    assert.equal(deferredPin.mode, 'lazy')
+    assert.equal(deferredPin.hostDeferred, true)
+    assert.equal((await request('POST', { tool: 'weather_now', mode: 'eager' })).status, 400)
+    delete currentWeather.deferLoading
+    handlers.get('tools/change')()
     assert.equal(changed.body.compression.enabled, false)
     assert.deepEqual(changed.body.usage, usage)
     assert.equal(changed.body.compression.minChars, 4096)
@@ -807,14 +816,14 @@ test('a plugin selected in Settings keeps its tools eager by name roots', () => 
   loaderEntries = []
 })
 
-test('the default OPS shell and file reader stay direct unless the core list is replaced', () => {
+test('PowerShell, the OPS shell and file reader stay direct unless the core list is replaced', () => {
   for (const options of [{}, { eager: false }]) {
     mount(options)
-    definitions.push({ name: 'ops_bash' }, { name: 'ops_inspect_local_file' }, { name: 'ops_batch' })
+    definitions.push({ name: 'pwsh' }, { name: 'ops_bash' }, { name: 'ops_inspect_local_file' }, { name: 'ops_batch' })
     handlers.get('tools/change')()
     step(makeAgent())
     const { allow } = restricted.at(-1)
-    for (const name of ['ops_bash', 'ops_inspect_local_file']) assert.equal(allow.includes(name), options.eager !== false, name)
+    for (const name of ['pwsh', 'ops_bash', 'ops_inspect_local_file']) assert.equal(allow.includes(name), options.eager !== false, name)
     assert.ok(!allow.includes('ops_batch'))
   }
 })
@@ -855,9 +864,64 @@ test('autoEager: false leaves classification to the explicit eager list', () => 
   assert.ok(toolbox !== undefined)
 })
 
-test('an image-returning tool stays eager, because the wrapper would flatten it', () => {
-  // The toolbox answers with text: an image block sent back through it arrives
-  // as JSON and the picture is lost. Such a tool must be called directly.
+test('host-deferred tools route through the toolbox even with guidance or eager rules', async () => {
+  const toolbox = mount({ eager: ['host_guidance'], autoEager: true })
+  definitions = liveDefinitions().concat([
+    { name: 'host_guidance', description: 'A tool whose definition is deferred by the host.', parameters: {}, deferLoading: true,
+      guidance: { section: 'host:guidance', order: 'MCP_SERVERS', text: 'Host deferred guidance' } },
+    { name: 'host_plain', description: 'Another host-deferred tool.', parameters: {}, deferLoading: true },
+    { name: 'host_routed', description: 'A host-routed tool.', parameters: {}, deferLoading: true, resolveHost() {} },
+    { name: 'mcp__docs__load_tools', description: 'Load native on-demand tools.', parameters: {}, deferLoading: true,
+      guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'On-demand docs fixture' } },
+  ])
+  handlers.get('tools/change')?.()
+  const agent = makeAgent('agent-host-deferred')
+  step(agent)
+  const { allow } = restricted.at(-1)
+  assert.ok(!allow.includes('host_guidance'), 'guidance must not keep a host-deferred tool resident')
+  assert.ok(!allow.includes('host_plain'), 'explicit eager and host deferLoading conflict must favor the toolbox path')
+  assert.ok(allow.includes('host_routed'), 'host routing stays direct')
+  assert.ok(allow.includes('mcp__docs__load_tools'), 'native MCP loaders always stay direct')
+
+  const exec = makeExec(agent)
+  const listing = await toolbox.execute({ action: 'list' }, exec)
+  assert.match(listing.text, /host_guidance/)
+  assert.match(listing.text, /host_plain/)
+  assert.doesNotMatch(listing.text, /host_routed|mcp__docs__load_tools/)
+  const result = await toolbox.execute({ action: 'call', tool: 'host_guidance', arguments: {} }, exec)
+  assert.equal(result.ok, true)
+  assert.equal(prepared.at(-1).name, 'host_guidance')
+})
+
+test('registry refresh reapplies frozen choices to replacement definitions in both directions', async () => {
+  const toolbox = mount({ eager: ['forecast'] })
+  const agent = makeAgent()
+  for (const deferLoading of [false, true, false]) {
+    definitions = liveDefinitions().concat({ name: 'forecast', parameters: {}, deferLoading })
+    handlers.get('tools/change')()
+    step(agent)
+    assert.equal(restricted.at(-1).allow.includes('forecast'), !deferLoading)
+    const list = await toolbox.execute({ action: 'list' }, makeExec(agent))
+    assert.equal(list.text.includes('forecast'), deferLoading)
+    if (deferLoading) assert.equal((await toolbox.execute({ action: 'call', tool: 'forecast', arguments: {} }, makeExec(agent))).ok, true)
+  }
+})
+
+test('image-only results preserve attachment blocks without serializing them as text', async () => {
+  const box = mount()
+  definitions.push({ name: 'generate_image', parameters: {}, deferLoading: true })
+  const agent = makeAgent()
+  step(agent)
+  const previous = nestedOutcome.content
+  try {
+    nestedOutcome.content = [{ type: 'image', attachment: { attachmentId: 'image-1' } }]
+    const result = await box.execute({ action: 'call', tool: 'generate_image', arguments: {} }, makeExec(agent))
+    assert.equal(result.text, '')
+    assert.deepEqual(box.output.render({}, result), nestedOutcome.content)
+  } finally { nestedOutcome.content = previous }
+})
+
+test('an image-returning tool stays eager by default', () => {
   const agent = makeAgent()
   mount()
   definitions = [
@@ -879,6 +943,58 @@ test('the view is installed once, so the prompt prefix cannot churn', () => {
   step(agent)
   step(agent)
   assert.equal(restricted.length, 1, 'a second step must not re-restrict')
+})
+
+test('a failing scope disposer cannot prevent other agents from unloading', () => {
+  const ctx = makeContext()
+  const cleanups = new Map()
+  ctx.effect = (factory, name) => cleanups.set(name, factory())
+  definitions = liveDefinitions()
+  apply(ctx, {})
+  const disposed = []
+  for (const id of ['first', 'second']) {
+    const agent = makeAgent(id)
+    agent.ctx.tools.restrict = () => () => {
+      disposed.push(id)
+      if (id === 'first') throw new Error('already detached')
+    }
+    step(agent)
+  }
+  cleanups.get('lazy-tools: agent masks')()
+  assert.deepEqual(disposed, ['first', 'second'])
+})
+
+test('a registry event allows recovery after bounded restriction failures', () => {
+  const agent = makeAgent()
+  mount()
+  let attempts = 0
+  agent.ctx.tools.restrict = filter => {
+    if (++attempts <= 3) throw new Error('scope rebuilding')
+    restricted.push(filter)
+    return () => {}
+  }
+  for (let i = 0; i < 6; i++) step(agent)
+  assert.equal(attempts, 3)
+  handlers.get('tools/change')()
+  step(agent)
+  assert.deepEqual(restricted, [{ allow: ['toolbox', 'read', 'bash'] }])
+})
+
+test('transient registry read failures do not cache an empty view', () => {
+  const ctx = makeContext()
+  let reads = 0
+  ctx.tools.definitions = () => {
+    if (!reads++) throw new Error('temporarily unavailable')
+    return definitions
+  }
+  definitions = liveDefinitions()
+  restricted.length = 0
+  apply(ctx, {})
+  const agent = makeAgent()
+  step(agent)
+  assert.equal(restricted.length, 0)
+  step(agent)
+  assert.equal(restricted.length, 1)
 })
 
 test('eager: [] defers everything to the toolbox', () => {
@@ -1326,7 +1442,8 @@ test('project overrides follow committed roots, freeze choices and keep global p
     const ctx = makeContext()
     const service = { get: s => s.actual, host: s => s.remote }
     ctx.get = key => key === 'workingDirectory' ? service : undefined
-    definitions = liveDefinitions().concat(['research_a', 'weather', 'extra', 'pin_one'].map(name => ({ name })))
+    definitions = liveDefinitions().concat(['research_a', 'weather', 'extra', 'pin_one'].map(name => ({ name })),
+      { name: 'research_deferred', deferLoading: true }, { name: 'pin_deferred', deferLoading: true })
     restricted.length = 0
     apply(ctx, {})
     const agent = makeAgent('first')
@@ -1336,6 +1453,7 @@ test('project overrides follow committed roots, freeze choices and keep global p
       await handlers.get('agent/pre-step')({ agent }, async () => ({}))
       const names = restricted.at(-1).allow
       for (const name of ['read', 'pin_one', 'toolbox']) assert.ok(names.includes(name), name)
+      assert.ok(!names.includes('research_deferred') && !names.includes('pin_deferred'))
       assert.deepEqual(names.filter(n => ['research_a', 'weather', 'extra'].includes(n)).sort(), expected, cwd)
     }
     await check(agent.session.actual, ['research_a'])
@@ -1360,6 +1478,24 @@ test('project overrides follow committed roots, freeze choices and keep global p
     else process.env.DSH_HOME = previous
     mount()
   }
+})
+
+test('full listings are scoped to one view and never reused for queries or older steps', async () => {
+  const { createToolCatalog } = await import('../lib/tool-catalog.js')
+  const catalog = createToolCatalog({}, { toolName: 'toolbox', summaryChars: 80, catalogTokenBudget: 500 })
+  const foo = { name: 'foo', description: 'First', parameters: {} }
+  const bar = { name: 'bar', description: 'Second', parameters: {} }
+  const prior = new Map([['foo', foo]])
+  const current = new Map([...prior, ['bar', bar]])
+  const full = catalog.listing(current, current, undefined, () => [foo, bar])
+  assert.equal(catalog.listing(current, current, '', () => assert.fail('cache miss')), full)
+  const filtered = catalog.listing(current, current, 'bar', () => [foo, bar])
+  assert.doesNotMatch(filtered.tools.text, /foo/)
+  const oldStep = catalog.listing(current, prior, undefined, () => [foo])
+  assert.doesNotMatch(oldStep.tools.text, /bar/)
+  assert.equal(oldStep.withheld, catalog.listing(prior, prior, '', () => [foo]).withheld)
+  assert.ok(oldStep.withheld < full.withheld)
+  assert.equal(catalog.listing(current, current, '', () => assert.fail('evicted')), full)
 })
 
 test('schema cost is shared across agents but revoked at tools/change', async () => {
