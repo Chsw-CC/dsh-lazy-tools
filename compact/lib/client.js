@@ -235,6 +235,16 @@ const h = React.createElement;
       return map;
     }
 
+    function draftWithSaveEdits(state, edits, base = state?.config) {
+      const next = { ...base };
+      if (!edits) return next;
+      const fields = fieldsByKey(state);
+      for (const [key, value] of Object.entries(edits)) {
+        if (fields[key]?.readOnly !== true) next[key] = value;
+      }
+      return next;
+    }
+
     /**
      * 模型目录是否可用于两级下拉（为空 ⇒ 降级自由文本输入）。
      * @param {any} models
@@ -1341,6 +1351,8 @@ const h = React.createElement;
         }
       }, []);
 
+      // 只由字段输入事件记录保存期间的新编辑，恢复暂存时写入的实时基线不算用户输入。
+      const saveEditsRef = useRef(null);
       const load = useCallback(async () => {
         setBusy(true);
         setError(null);
@@ -1348,7 +1360,7 @@ const h = React.createElement;
         try {
           const data = await callApi("state");
           setState(data);
-          setDraft({ ...data.config });
+          setDraft(draftWithSaveEdits(data, saveEditsRef.current));
           if (backfillRouteInitialized.current !== true) {
             backfillRouteInitialized.current = true;
             // 暂存配置不是本次明确选择：默认跟随实时路由，只有用户主动选择才发送路由对。
@@ -1374,9 +1386,6 @@ const h = React.createElement;
         void load();
       }, [load]);
 
-      const latestDraftRef = useRef(draft);
-      useEffect(() => { latestDraftRef.current = draft; }, [draft]);
-
       const dirtyKeys = useMemo(() => {
         if (!state) return [];
         return Object.keys(draft).filter((key) => String(draft[key] ?? "") !== String(state.config?.[key] ?? ""));
@@ -1386,9 +1395,9 @@ const h = React.createElement;
         setBusy(true);
         setError(null);
         setSaved(null);
+        saveEditsRef.current = {};
         try {
           const patch = {};
-          const draftAtSubmit = { ...draft };
           for (const key of dirtyKeys) patch[key] = draft[key];
           const checked = thresholdPatchForSave(patch);
           if (!checked.ok) throw new Error(checked.error);
@@ -1399,14 +1408,7 @@ const h = React.createElement;
           } catch (firstError) {
             if (!firstError.canReloadLive) throw firstError;
             const liveChanged = firstError.code === "pending-live-changed";
-            const oldStateConfig = state?.config ?? {};
-            // 记录用户相对原配置的未保存编辑；后续每次刷新最新实时配置都只重放这些编辑，
-            // 已变为只读的字段不再重放，避免覆盖宿主强调的只读值。
-            const userEdits = {};
-            for (const key of Object.keys(draft)) {
-              if (String(draft[key] ?? "") === String(oldStateConfig[key] ?? "")) continue;
-              userEdits[key] = draft[key];
-            }
+            // 恢复请求只重放点击保存时的改动，后续输入只留在表单中。
             let pendingFirstError = firstError;
             let savedResult = undefined;
             for (let recoveryAttempt = 0; recoveryAttempt < 3; recoveryAttempt += 1) {
@@ -1417,16 +1419,13 @@ const h = React.createElement;
                 throw new Error(`无法获取最新实时配置，未丢弃旧暂存：${String(refreshError?.message ?? refreshError)}`);
               }
               const latestConfig = latest?.config ?? {};
-              const readonlyKeys = new Set((Array.isArray(latest?.fields) ? latest.fields : []).filter((field) => field && field.readOnly === true && typeof field.key === "string").map((field) => field.key));
-              const nextDraft = { ...latestConfig };
+              const nextDraft = draftWithSaveEdits(latest, patch);
               const replayPatch = {};
-              for (const [key, value] of Object.entries(userEdits)) {
-                if (readonlyKeys.has(key)) continue;
-                nextDraft[key] = value;
+              for (const [key, value] of Object.entries(nextDraft)) {
                 if (String(value ?? "") !== String(latestConfig[key] ?? "")) replayPatch[key] = value;
               }
               setState(latest);
-              setDraft(nextDraft);
+              setDraft(draftWithSaveEdits(latest, saveEditsRef.current, nextDraft));
               if (latest && latest.models) setModels(latest.models);
               const checkedLatest = thresholdPatchForSave(replayPatch);
               if (!checkedLatest.ok) throw new Error(checkedLatest.error);
@@ -1474,20 +1473,17 @@ const h = React.createElement;
           try {
             const latestState = await callApi("state");
             if (latestState && typeof latestState === "object") {
-              const after = latestDraftRef.current ?? draftAtSubmit;
-              const mergedDraft = { ...(latestState.config ?? {}) };
-              for (const key of Object.keys(after)) {
-                if (String(after[key] ?? "") !== String(draftAtSubmit[key] ?? "") || !(key in mergedDraft)) mergedDraft[key] = after[key];
-              }
+              const mergedDraft = draftWithSaveEdits(latestState, saveEditsRef.current);
               setState(latestState);
               setLoadError(null);
-              setDraft(mergedDraft);
+              setDraft((prev) => ({ ...prev, ...mergedDraft }));
               if (latestState.models) setModels(latestState.models);
             }
           } catch { /* 保存结果已确认；下次打开面板会读取最新状态 */ }
         } catch (e) {
           setError(String(e.message ?? e));
         } finally {
+          saveEditsRef.current = null;
           setBusy(false);
         }
       }, [dirtyKeys, draft, load, state]);
@@ -1728,7 +1724,10 @@ const h = React.createElement;
         gridStyle: fieldGrid.style,
         // 脏标记：与底部「未保存：…」同源（dirtyKeys），右侧 2px 竖线 + 标签加粗。
         dirty: dirtyKeys.includes(field.key),
-        onChange: (key, value) => setDraft((prev) => ({ ...prev, [key]: value })),
+        onChange: (key, value) => {
+          if (saveEditsRef.current) saveEditsRef.current[key] = value;
+          setDraft((prev) => ({ ...prev, [key]: value }));
+        },
       });
       // ★ C688：手写表 + host 下发的新键（已手写的键零变化，只补面板漏掉的）
       // ★ C690：手写表先与 host 的 range 对齐（数值域以 host 为准），再补面板缺的键。

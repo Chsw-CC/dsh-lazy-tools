@@ -41,8 +41,13 @@ export const ADVANCED_FIELD_KEYS = Object.freeze([
 /** 只实现本 client 用到的 React 接口；每个组件实例有独立 hook 槽，事件后能真实重渲染。 */
 function createReactRuntime() {
   const stores = new Map();
+  const effects = [];
   let current = null;
   let root = null;
+
+  function changed(previous, deps) {
+    return !previous || !deps || previous.length !== deps.length || deps.some((value, i) => !Object.is(value, previous[i]));
+  }
 
   const react = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -62,8 +67,18 @@ function createReactRuntime() {
       if (!(index in current.store)) current.store[index] = { current: initial };
       return current.store[index];
     },
-    useEffect() {},
-    useCallback: (callback) => callback,
+    useEffect(effect, deps) {
+      // 只执行页面更新后的同步逻辑，跳过已用 seed 替代的挂载请求及子组件 DOM 监听。
+      const index = current.index++;
+      const previous = current.store[index];
+      current.store[index] = deps;
+      if (current.isRoot && previous && changed(previous, deps)) effects.push(effect);
+    },
+    useCallback(callback, deps) {
+      const index = current.index++;
+      if (changed(current.store[index]?.deps, deps)) current.store[index] = { callback, deps };
+      return current.store[index].callback;
+    },
     useMemo: (factory) => factory(),
   };
 
@@ -79,7 +94,7 @@ function createReactRuntime() {
       const store = stores.get(componentPath) ?? [];
       stores.set(componentPath, store);
       const previous = current;
-      current = { store, index: 0 };
+      current = { store, index: 0, isRoot: path === "" };
       let output;
       try {
         output = node.type({ ...node.props, children: node.children.length === 0 ? undefined : node.children.length === 1 ? node.children[0] : node.children });
@@ -102,6 +117,7 @@ function createReactRuntime() {
     },
     render(component, props = {}) {
       root = renderNode({ type: component, props, children: [] }, "");
+      for (const effect of effects.splice(0)) effect();
       return root;
     },
     tree() {
@@ -576,6 +592,57 @@ export const tests = {
     } finally {
       if (originalFetch === undefined) delete globalThis.fetch;
       else globalThis.fetch = originalFetch;
+    }
+  },
+
+  async "④c 保存恢复只合并用户新输入，实时基线不得覆盖服务端规整值"(t) {
+    const initial = fixture({ config: { ...DEFAULTS, thresholdRatio: 0.65, retainRatio: 0.2 } });
+    const panel = panelRenderer(initial, SOURCE, { thresholdRatio: "0.45" });
+    clickTab(panel, "config");
+    const render = () => panel.runtime.render(panel.T.Page);
+    const field = (key) => findAll(panel.runtime.tree(), (node) => node.props?.["data-field-key"] === key)[0];
+    const input = (key) => findAll(field(key), (node) => node.type === "input" || node.type === "select")[0].props;
+    const requests = [];
+    const replies = [
+      { error: "实时预设变化", code: "pending-live-changed", canReloadLive: true },
+      fixture({ config: { ...initial.config, retainRatio: 0.6 }, pendingRecoveryVersion: "v1" }),
+      { ok: true, changed: ["fixture"] },
+      fixture({ config: { ...initial.config, thresholdRatio: 0.45, retainRatio: 0.4 } }),
+      { ok: true, changed: ["fixture"] },
+      fixture({ config: { ...initial.config, thresholdRatio: 0.5, retainRatio: 0.4, maxTokens: 4096 } }),
+    ];
+    const originalFetch = globalThis.fetch;
+    const originalWindow = globalThis.window;
+    try {
+      globalThis.window = { confirm: () => true };
+      globalThis.fetch = async (_, options) => {
+        const reply = replies[requests.length];
+        requests.push(JSON.parse(options.body));
+        render();
+        if (requests.length === 2) input("maxTokens").onChange({ target: { value: "4096" } });
+        if (requests.length === 4) input("thresholdRatio").onChange({ target: { value: "0.5" } });
+        render();
+        return { ok: !reply.error, text: async () => JSON.stringify(reply) };
+      };
+      await findAll(panel.runtime.tree(), (node) => node.type === "button" && textOf(node) === "保存（1 项改动）")[0].props.onClick();
+      render();
+      t.eq(requests.map((r) => r.action), ["save", "state", "save", "state"], "完成恢复和保存后刷新");
+      t.eq(requests[2].patch, { thresholdRatio: 0.45 }, "恢复只重放提交时的改动");
+      t.eq(input("retainRatio").value, 0.4, "最终有效值优先于恢复时读到的 0.6");
+      t.eq(field("retainRatio").props["data-field-dirty"], "false", "程序性刷新不能虚报未保存");
+      t.eq(input("maxTokens").value, "4096", "等待恢复基线期间的输入不能丢失");
+      t.eq(input("thresholdRatio").value, "0.5", "保存后刷新期间对同一字段的再次编辑仍保留");
+      const nextSave = findAll(panel.runtime.tree(), (node) => node.type === "button" && textOf(node) === "保存（2 项改动）")[0];
+      await nextSave.props.onClick();
+      render();
+      t.eq(requests[4].patch, { thresholdRatio: 0.5, maxTokens: "4096" }, "下次保存只提交这两处新输入");
+      t.eq(input("maxTokens").value, 4096, "下次保存成功后应采用服务端数值，不再叠加上次输入的字符串");
+      t.eq(findAll(panel.runtime.tree(), (node) => node.props?.["data-field-dirty"] === "true").length, 0, "再次保存后没有未保存字段");
+    } finally {
+      if (originalFetch === undefined) delete globalThis.fetch;
+      else globalThis.fetch = originalFetch;
+      if (originalWindow === undefined) delete globalThis.window;
+      else globalThis.window = originalWindow;
     }
   },
 
