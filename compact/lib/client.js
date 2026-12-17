@@ -1470,15 +1470,20 @@ const h = React.createElement;
           }
           setSaved(result);
           // 保存/刷新期间用户可能继续编辑：把请求发出后的新编辑合并回最新草稿，避免被 load() 整体覆盖。
-          const latestState = await callApi("state");
-          const after = latestDraftRef.current ?? draftAtSubmit;
-          const mergedDraft = { ...(latestState?.config ?? {}) };
-          for (const key of Object.keys(after)) {
-            if (String(after[key] ?? "") !== String(draftAtSubmit[key] ?? "") || !(key in mergedDraft)) mergedDraft[key] = after[key];
-          }
-          setState(latestState);
-          setDraft(mergedDraft);
-          if (latestState?.models) setModels(latestState.models);
+          // 刷新失败不能把已经成功的保存报成失败。
+          try {
+            const latestState = await callApi("state");
+            if (latestState && typeof latestState === "object") {
+              const after = latestDraftRef.current ?? draftAtSubmit;
+              const mergedDraft = { ...(latestState.config ?? {}) };
+              for (const key of Object.keys(after)) {
+                if (String(after[key] ?? "") !== String(draftAtSubmit[key] ?? "") || !(key in mergedDraft)) mergedDraft[key] = after[key];
+              }
+              setState(latestState);
+              setDraft(mergedDraft);
+              if (latestState.models) setModels(latestState.models);
+            }
+          } catch { /* 保存结果已确认；下次打开面板会读取最新状态 */ }
         } catch (e) {
           setError(String(e.message ?? e));
         } finally {

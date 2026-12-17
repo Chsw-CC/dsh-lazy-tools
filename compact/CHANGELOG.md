@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C740 | 首轮后续修复：跨 profile 自愈隔离、索引重试、整轮补账截止时间与在线取消确认 |
 | C739 | dsh-lazy-tools 首轮 CodeRabbit 修复：迁移/回灌持久化与配置/UI/关闭收尾边界加固 |
 | C738 | 合并进 dsh-lazy-tools：保留 lazy-tools 回看引用的摘要协作 |
 | C737 | CodeRabbit 第二十二轮审查修复：zstd 损帧重同步、回退/快照与持久化原子边界、YAML/离线解析与 U… |
@@ -667,6 +668,15 @@
 # 更新记录
 
 ## 未发布
+
+### C740 · 首轮后续修复：跨 profile 自愈隔离、索引重试、整轮补账截止时间与在线取消确认
+
+- 跨 profile 自愈隔离：扫描共享 `DSH_HOME` 下其它 profile 的 patch；发现同 preset ID 时拒绝复制到机器级配置，避免整项覆盖其它 profile 的 persona/工具成员。
+- 迁移/回灌索引重试：`apply` 即使主图已无 residue 也核对并修复陈旧 `index.md`；`mergeSidecar` 幂等分支同样修复陈旧索引；`verify` 成功率与坏图/索引一致性联动。
+- 整轮补账截止时间：`runBackfill` 的整轮绝对截止时间传给 `#offlineCloseoutFold`，离线调用与重试取整轮/单次较早截止；`outcomeFromGraph` 只接受本次新写入的结局（旧 `at` 不再复用）。
+- 在线收尾取消：单段与分段 `compactRegion`/`compactIfNeeded` 共享同一截止时间的 AbortSignal；超时后等待宿主确认在线操作不会提交（未确认则跳过离线回退），再启动离线补账。
+- 摘要清洗与落盘：`summarize()` 将清洗后的模型文本块写回实际返回摘要並保持机械段落原样；异步收尾结局统一走 `#flush`，失败登记 `fullFlushPending`；保存后刷新失败不再反报保存失败。
+- 验证：全量 `2780 passed / 25 skipped / 6 failed`（6 条为 Linux 平台既有失败），九道门禁全绿。
 
 ### C739 · dsh-lazy-tools 首轮 CodeRabbit 修复：迁移/回灌持久化与配置/UI/关闭收尾边界加固
 

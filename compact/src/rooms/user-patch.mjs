@@ -343,6 +343,32 @@ function extractSelfRows(homeText) {
  * 安全核对 `<home>/profiles/<name>` 是否存在：用于发现已移除/改名的归属 profile 留下的孤儿覆盖。
  * 名字含路径穿越时按不存在处理；读到异常时保守认为存在（宁可不删）。
  */
+/** 列出共享 DSH_HOME 下其它 profile 也定义了该 preset ID 的 profile 名（用于阻止机器级自愈跨 profile 覆盖）。 */
+export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
+  if (typeof home !== "string" || home === "" || typeof id !== "string" || id === "") return [];
+  const dir = nodePath.join(home, "profiles");
+  let entries;
+  try {
+    entries = nodeFs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const names = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isSafeProfileName(entry.name) || entry.name === currentProfile) continue;
+    let text = "";
+    try {
+      text = nodeFs.readFileSync(nodePath.join(dir, entry.name, "cordis.patch.yml"), "utf8");
+    } catch {
+      continue;
+    }
+    for (const block of splitTopLevelBlocks(text).blocks) {
+      if (parsePresetRowId(block.lines[0] ?? "") === id) { names.push(entry.name); break; }
+    }
+  }
+  return names.sort();
+}
+
 export function profileExistsUnderHome(home, name) {
   if (
     typeof home !== "string" ||
@@ -389,6 +415,15 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const selfHealFailures = Array.isArray(rows.failures) ? rows.failures : [];
   const failedSelfIds = new Set(selfHealFailures.map((failure) => failure.id));
   const existingSelfRows = extractSelfRows(homePatchText);
+  // 机器级 patch 会按 preset ID 对所有 profile 生效：其它 profile 也定义同 ID 时拒绝把它复制到 home 层，
+  // 否则本 profile 的 persona/工具成员会整项覆盖另一方。纯函数未提供探测函数时按无冲突处理。
+  const profileDefiner = typeof extra?.otherProfilesWithPreset === "function" ? extra.otherProfilesWithPreset : () => [];
+  const idsToCheck = new Set([...rows.map((row) => row.id), ...existingSelfRows.map((row) => row.id)]);
+  const selfProfileConflictIds = [...idsToCheck].filter((id) => {
+    const others = profileDefiner(id);
+    return Array.isArray(others) && others.length > 0;
+  });
+  const selfProfileConflictSet = new Set(selfProfileConflictIds);
   const existingSelfOwner = selfOwnerOf(homePatchText);
   const selfOwnerStillExists =
     existingSelfOwner === null ||
@@ -409,7 +444,8 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
     ? existingForeignRows.filter((row) => userIds.has(row.id)).map((row) => row.id)
     : [];
   const conflictingIdSet = new Set(conflictingIds);
-  const effectiveRows = conflictingIdSet.size > 0 ? selfRows.filter((row) => !conflictingIdSet.has(row.id)) : selfRows;
+  const selfRowsFiltered = selfProfileConflictSet.size > 0 ? selfRows.filter((row) => !selfProfileConflictSet.has(row.id)) : selfRows;
+  const effectiveRows = conflictingIdSet.size > 0 ? selfRowsFiltered.filter((row) => !conflictingIdSet.has(row.id)) : selfRowsFiltered;
   // 归属标签必须跟实际保留的自愈行一致：全部被同 ID 冲突过滤掉的 profile 不能凭空留下空归属段。
   const selfOwner = effectiveRows.length > 0 ? (ownedSelfByOtherProfile ? existingSelfOwner : profile) : null;
   // 最终保留的自愈行（含其它 profile 的自定义行）优先：本次新第三方请求若同 ID，拒绝该请求，
@@ -417,11 +453,14 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const effectiveSelfIds = new Set(effectiveRows.map((row) => row.id));
   // 托管段目前保持单一归属：其它 profile 已登记时，本 profile 不冲突的新自愈请求无法写入，
   // 必须明确记入拒绝列表，退出钩子据此报告而不是当成 nothing-to-do。
-  const selfRequestRejectedIds = ownedSelfByOtherProfile
-    ? rows
-        .filter((row) => !existingSelfRows.some((kept) => kept.id === row.id && kept.text === row.text))
-        .map((row) => row.id)
-    : [];
+  const selfRequestRejectedIds = [
+    ...(ownedSelfByOtherProfile
+      ? rows
+          .filter((row) => !existingSelfRows.some((kept) => kept.id === row.id && kept.text === row.text))
+          .map((row) => row.id)
+      : []),
+    ...rows.filter((row) => selfProfileConflictSet.has(row.id)).map((row) => row.id),
+  ];
   const selfRequestConflict = selfRequestRejectedIds.length > 0;
   const requestedForeignRows = keepExistingForeign
     ? requestedForeignBase
@@ -536,6 +575,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   if (conflictingIds.length > 0) plan.conflictingIds = conflictingIds;
   if (foreignRequestRejectedIds.length > 0) plan.foreignRequestRejectedIds = foreignRequestRejectedIds;
   if (selfRequestRejectedIds.length > 0) plan.selfRequestRejectedIds = selfRequestRejectedIds;
+  if (selfProfileConflictIds.length > 0) plan.selfProfileConflictIds = selfProfileConflictIds;
   return plan;
 }
 
@@ -936,6 +976,7 @@ export function healHomePatch({
           profile,
           preserveForeign: auth.preserve,
           profileExists: (name) => profileExistsUnderHome(home, name),
+          otherProfilesWithPreset: (id) => otherProfilesDefiningPresetUnderHome(home, profile, id),
         });
       } catch (error) {
         return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };
@@ -955,6 +996,7 @@ export function healHomePatch({
           profile,
           preserveForeign: latestAuth.preserve,
           profileExists: (name) => profileExistsUnderHome(home, name),
+          otherProfilesWithPreset: (id) => otherProfilesDefiningPresetUnderHome(home, profile, id),
         });
       } catch (error) {
         return { wrote: false, reason: "foreign-plan-failed", detail: String(error?.message ?? error) };

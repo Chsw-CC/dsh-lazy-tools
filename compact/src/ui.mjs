@@ -93,7 +93,7 @@ export const name = "dsh-gokifu-compact/ui";
 export const inject = ["webServer", "llm"];
 
 import nodeOs from "node:os";
-import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome } from "./rooms/user-patch.mjs";
+import { healHomePatch, planHomePatch, isTestRuntime, profileExistsUnderHome, otherProfilesDefiningPresetUnderHome } from "./rooms/user-patch.mjs";
 import { findCompactionPluginMembers } from "./rooms/yaml-block-scalar.mjs";
 import {
   scanForeignPresetSourcesDetailed,
@@ -2857,6 +2857,7 @@ export function scheduleHomePatchHeal(ctx) {
       profile,
       preserveForeign: typeof foreign.planningError === "string" && foreign.planningError !== "",
       profileExists: (name) => profileExistsUnderHome(home, name),
+      otherProfilesWithPreset: (id) => otherProfilesDefiningPresetUnderHome(home, profile, id),
     });
     pending = plan.needed;
     if (foreign.planningError) {

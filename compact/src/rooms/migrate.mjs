@@ -393,6 +393,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
   let bytesBefore = 0;
   let bytesAfter = 0;
   const perSession = [];
+  const indexesRepaired = [];
   const badGraphs = [...dry.badGraphs];
   for (const dir of selectedSessions(root, only)) {
     const graphFile = nodePath.join(dir, "graph.json");
@@ -404,8 +405,20 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
       continue;
     }
     const { g, text, deltaFile } = loaded;
+    const indexFile = nodePath.join(dir, "index.md");
+    // 即使主图已没有可归档边，也必须核对派生索引：上次可能在替换 graph.json 后、写 index.md 前中断，
+    // 重试若只看 residue 会直接跳过，留下与主图不一致的旧索引。
+    const expectedIndex = renderIndexMd(g);
+    const existingIndex = nodeFs.existsSync(indexFile) ? nodeFs.readFileSync(indexFile, "utf8") : null;
+    const indexStale = existingIndex !== expectedIndex;
     const plan = planSession(g, { now });
-    if (plan.residue.length === 0) continue;
+    if (plan.residue.length === 0) {
+      if (indexStale) {
+        writeFileAtomic(indexFile, expectedIndex);
+        indexesRepaired.push(nodePath.basename(dir));
+      }
+      continue;
+    }
     const before = Buffer.byteLength(text);
     const sourceSha = sha256(text);
     const sidecar = buildSidecar(g, plan.residue, { now, sourceSha, sessionId: nodePath.basename(dir) });
@@ -429,7 +442,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     const next = toJSON(g);
     writeFileAtomic(graphFile, next);
     if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
-    writeFileAtomic(nodePath.join(dir, "index.md"), renderIndexMd(g));
+    writeFileAtomic(indexFile, renderIndexMd(g));
     archived += plan.residue.length;
     deleted += n;
     bytesBefore += before;
@@ -452,6 +465,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     deltaBytes: bytesAfter - bytesBefore,
     badGraphs,
     perSession,
+    ...(indexesRepaired.length > 0 ? { indexesRepaired } : {}),
   };
   writeFileAtomic(nodePath.join(backup.dir, "APPLY.json"), JSON.stringify(summary, null, 1));
   return summary;
@@ -599,8 +613,19 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
 
   if (result.merged === 0) {
-    // 幂等：没有新边 ⇒ 一个字节都不写（不建备份、不碰 index.md）
+    // 幂等：没有新边且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
+    // 但若上次在写主图后、重建 index.md 前中断，重试仍必须修复派生索引。
     result.graphBytesAfter = result.graphBytesBefore;
+    const indexFile = nodePath.join(dir, "index.md");
+    const expectedIndex = renderIndexMd(g);
+    const existingIndex = nodeFs.existsSync(indexFile) ? nodeFs.readFileSync(indexFile, "utf8") : null;
+    if (apply && existingIndex !== expectedIndex) {
+      const backupDir = mergeBackupDir({ backupRoot, stamp, session });
+      result.backupDir = backupDir;
+      if (nodeFs.existsSync(indexFile)) nodeFs.copyFileSync(indexFile, nodePath.join(backupDir, "index.md"));
+      writeFileAtomic(indexFile, expectedIndex);
+      result.indexRebuilt = true;
+    }
     result.ok = true;
     return result;
   }

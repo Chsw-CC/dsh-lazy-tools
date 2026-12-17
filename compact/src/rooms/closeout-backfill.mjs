@@ -275,8 +275,9 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
  * @param {number} budgetMs 最多等多久让异步落盘落定
  * @returns {Promise<{folded:boolean, foldNote?:string, foldError?:string, partial?:boolean, fromGraph:true}|null>}
  */
-async function outcomeFromGraph(readGraph, sessionId, budgetMs) {
+async function outcomeFromGraph(readGraph, sessionId, budgetMs, { beforeAt = null } = {}) {
   const deadline = Date.now() + Math.max(0, Number(budgetMs) || 0);
+  const requireFresh = beforeAt !== null && beforeAt !== undefined && Number.isFinite(Number(beforeAt));
   let closeout = null;
   for (;;) {
     try {
@@ -285,7 +286,8 @@ async function outcomeFromGraph(readGraph, sessionId, budgetMs) {
     } catch {
       closeout = null;
     }
-    if (closeout !== null && closeout !== undefined) {
+    const fresh = !requireFresh || (closeout !== null && closeout !== undefined && Number.isFinite(Number(closeout.at)) && Number(closeout.at) !== Number(beforeAt));
+    if (closeout !== null && closeout !== undefined && fresh) {
       const hasVerdict =
         "folded" in closeout || "chunkedFolded" in closeout || "foldError" in closeout || "foldNote" in closeout || "partial" in closeout;
       if (hasVerdict) break;
@@ -294,6 +296,7 @@ async function outcomeFromGraph(readGraph, sessionId, budgetMs) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   if (closeout === null || closeout === undefined) return null;
+  if (requireFresh && !(Number.isFinite(Number(closeout.at)) && Number(closeout.at) !== Number(beforeAt))) return null;
   const folded = Number(closeout.folded) > 0 || Number(closeout.chunkedFolded) > 0;
   return {
     fromGraph: true,
@@ -343,6 +346,10 @@ export async function runBackfill({
       continue;
     }
     let agent = null;
+    let beforeCloseoutAt = null;
+    if (typeof readGraph === "function") {
+      try { beforeCloseoutAt = readGraph(sessionId)?.closeout?.at ?? null; } catch { beforeCloseoutAt = null; }
+    }
     const itemDeadline = Date.now() + perItemMs;
     try {
       const remainResolve = Math.max(1, itemDeadline - Date.now());
@@ -368,7 +375,7 @@ export async function runBackfill({
       const merged = { ...base, ok: true, ...(outcome && typeof outcome === "object" ? outcome : {}) };
       // ★ C518：以**图上的结局**为准（最多等 1.5s，让 C514 的异步落盘落定）
       if (typeof readGraph === "function") {
-        const truth = await outcomeFromGraph(readGraph, sessionId, 1500);
+        const truth = await outcomeFromGraph(readGraph, sessionId, 1500, { beforeAt: beforeCloseoutAt });
         if (truth !== null) Object.assign(merged, truth);
       }
       push(merged);

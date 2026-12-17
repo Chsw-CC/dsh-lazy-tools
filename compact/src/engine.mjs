@@ -322,6 +322,22 @@ async function runWithTransportRetry({
 }
 
 /** 把补账的实测段耗时 / deadline / 日志接到纯重试循环；调用体内只留这一行，守住 C572 的 TDZ 窗口。 */
+/** 取消后等待宿主确认在线操作已结束（不再提交）；超时未确认返回 false，调用方不得启动离线回退。 */
+async function waitForCancellation(work, graceMs = 1500) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      work.then(() => true, () => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), graceMs);
+        timer?.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 async function retryOfflineSummary(engine, call, deadline) {
   return runWithTransportRetry({
     call,
@@ -2729,6 +2745,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     let foldError = null;
     let chunkedEvidence = null;
     let attemptedFold = false;
+    let foldWroteCloseout = false;
     if (this.chess.closeoutFold !== false && eventsSinceLastFold >= (this.chess.closeoutMinEvents ?? 40)) {
       try {
         // ★ C557：**"返回了非空对象"不等于"折了"**。彩排测试（C557）发现：
@@ -2743,7 +2760,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const resultFolded = Number(result?.folded) > 0 || result?.folded === true;
         // 折痕数组有上限（20 条），不能只看长度；最后一条变化同样证明本次新增了折痕。
         folded = resultFolded || beforeLastMark !== afterLastMark;
-        this._lastCloseoutWroteState = JSON.stringify(g.closeout ?? null) !== beforeCloseout;
+        foldWroteCloseout = JSON.stringify(g.closeout ?? null) !== beforeCloseout;
         // ★ C572：分段折叠**不写 foldMark**（走 compactRegion），只靠 `chunkedFolded` 留证据；
         //   这里把它一并写下来，否则"折了但没有证据"会被判成欠账、反复补。
         if (result?.tier === "chunked") {
@@ -2774,8 +2791,6 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
     })();
     const stillGap = Number(debtAfter?.gapEvents ?? 0) > 0;
-    const foldWroteCloseout = this._lastCloseoutWroteState === true;
-    delete this._lastCloseoutWroteState;
     const carried = { ...(g.closeout ?? {}) };
     if (!foldWroteCloseout) {
       // 本次未写新结局时清掉上次的 folded/错误/停止原因，不能把旧成功带成本次成功。
@@ -2809,7 +2824,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (finalFlush && typeof finalFlush === "object" && finalFlush.ok === false) {
       return { ok: false, sessionId: session.id, eventsSinceLastFold, folded, foldError, error: `收尾落盘失败：${String(finalFlush.error ?? "未知错误").slice(0, 200)}` };
     }
-    return { ok: true, sessionId: session.id, eventsSinceLastFold, folded, foldError };
+    return { ok: true, sessionId: session.id, eventsSinceLastFold, folded, foldError, recordedAt: g.closeout?.at ?? null };
   }
 
   /**
@@ -3015,14 +3030,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       //   归档会把那条引用删掉，而收尾折叠是异步的 —— 等它回来时引用早没了，
       //   于是 `if (session !== undefined)` 静默跳过 ⇒ 结局只活在内存里。
       if (ref !== null && ref !== undefined && typeof ref.id === "string") {
-        const written = this.persist.flush({ id: ref.id, cwd: ref.cwd }, live, { full: true });
+        // 统一走 #flush：full 写失败会登记 fullFlushPending，后续增量写入自动升级为全量重试；
+        // 直接 persist.flush 会绕过这个待办，导致 closeout 永远停在磁盘旧结局。
+        const written = this.#flush({ id: ref.id, cwd: ref.cwd }, { full: true });
         if (written?.idRemap) this.#applyIdRemap(ref.id, written.idRemap);
-        // ★ C656：这条直连 persist 的写也要进「落盘结局表」—— 收尾的异步结局就是靠它提交的，
-        //   漏记会让回收闸门永远停在 no-full-flush（图白留一份，问题换了张皮）。
-        this.#noteFlush(ref.id, written, { full: true });
-        if (written !== null && written !== undefined && written.ok === false) {
-          this.ctx.logger?.warn?.(`chess-context: 收尾结局落盘失败（不影响归档）：${written.error}`);
-        }
       }
     } catch {
       /* 记账失败不影响归档 */
@@ -3311,6 +3322,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       modelContribution = rendered.modelText;
       this._lastSummaryFactGuard = factGuardReport;
     }
+    // 到这里为止的 text 块都来自模型输出（或守卫渲染）；后面追加的约束/文件/回看引用是机械文本，不参与清洗。
+    const modelSummaryBlockCount = summary.length;
     // ★ 机械追加约束段：实测模型在 15 条失败边的压力下会把 3 条约束全丢（多规模测试 B 场景 0/3）。
     //   约束丢失 = 任务漂移，比失败边丢失更致命。所以约束不经过模型 —— 规则抽什么，产物里就有什么。
     const constraintsBlock = extractConstraintsBlock(renderFacts(g));
@@ -3350,7 +3363,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     //   这里把「折叠时还不存在 / 图里没有」的 id 换成 n? / e?：checkpoint 不再指向不存在的实体。
     {
       const cleaned = sanitizeSummaryIds(this._lastSummaryText ?? "", g, range);
-      this._lastSummaryText = cleaned.text;
+      if (cleaned.removed.length > 0) {
+        for (let i = 0; i < modelSummaryBlockCount && i < summary.length; i += 1) {
+          const block = summary[i];
+          if (block?.type !== "text") continue;
+          block.text = sanitizeSummaryIds(String(block.text ?? ""), g, range).text;
+        }
+        this._lastSummaryText = summary.map((b) => String(b.text ?? "")).join("\n");
+      } else {
+        this._lastSummaryText = cleaned.text;
+      }
       this._lastSummarySanitized = cleaned.removed.length > 0 ? cleaned.removed : [];
       // ★ C482：`sanitizedIds: 0` 有两种截然不同的含义 ——「检查过，没毛病」与「根本没检查」。
       //   真机 c0a5847a 那次：`sanitizedIds: 0`，但 quality 里仍列出 20 个「更晚实体」——
@@ -3553,6 +3575,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const configuredMax = this.#closeoutMaxFoldTokens();
         const planned = planChunkedCloseout(graph, { maxTokens: configuredMax });
         const chunks = planned?.chunks ?? [];
+        let chunkOfflineFallbackAllowed = true;
         const debt = (() => {
           try {
             return debtOfGraph(graph);
@@ -3594,8 +3617,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           deadline: Date.now() + limitMs,
           fold: async (start, end, remaining) => {
             let timer = null;
+            const controller = new AbortController();
             const timeout = new Promise((resolve) => {
-              timer = setTimeout(() => resolve("timeout"), remaining);
+              timer = setTimeout(() => {
+                if (!controller.signal.aborted) controller.abort(new Error("chess-context: chunk closeout timeout"));
+                resolve("timeout");
+              }, remaining);
               if (typeof timer?.unref === "function") timer.unref();
             });
             try {
@@ -3634,8 +3661,22 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 );
               };
               const beforeStamp = ourStamp();
-              const out = await Promise.race([this.compactRegion(start, end, this.#asAgent(target), undefined), timeout]);
-              if (out === "timeout") throw Object.assign(new Error("chunk timeout"), { code: "CHUNK_TIMEOUT" });
+              const regionWork = (async () => {
+                try {
+                  return { ok: true, value: await this.compactRegion(start, end, this.#asAgent(target), controller.signal) };
+                } catch (error) {
+                  return { ok: false, error };
+                }
+              })();
+              const raced = await Promise.race([regionWork, timeout]);
+              if (raced === "timeout") {
+                // 超时只结束等待不够：必须等宿主确认本次 compactRegion 不会再提交，未确认则禁止离线回退。
+                const confirmed = await waitForCancellation(regionWork);
+                if (!confirmed) chunkOfflineFallbackAllowed = false;
+                throw Object.assign(new Error(confirmed ? "chunk timeout" : "chunk timeout: host commit unconfirmed"), { code: "CHUNK_TIMEOUT" });
+              }
+              if (!raced.ok) throw raced.error;
+              const out = raced.value;
               const g1 = (() => {
                 try {
                   return this.#graph(foldSession);
@@ -3684,7 +3725,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         };
         // ★ C517：**一段都没折成**时试离线（真机 c460d468 就是这个形状：
         //   chunkedChunks:2 / chunkedFolded:0 / foldError:"start seq 496 not found in surface"）。
-        if (folded === 0 && (chunkedResult.error !== null || chunkedResult.stopped === "no-op")) {
+        if (folded === 0 && chunkOfflineFallbackAllowed && (chunkedResult.error !== null || chunkedResult.stopped === "no-op")) {
           const offline = await this.#tryOfflineCloseout(target, chunkedResult.error ?? "no-op");
           if (offline !== null) return offline;
         }
@@ -3701,26 +3742,33 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         return null;
       }
     })();
+    const controller = new AbortController();
     const work = (async () => {
       try {
-        return await this.compactIfNeeded(this.#asAgent(target), trigger, undefined);
+        return { ok: true, value: await this.compactIfNeeded(this.#asAgent(target), trigger, controller.signal) };
       } catch (error) {
         this.ctx.logger?.warn?.(`chess-context: 归档收尾折叠失败（不影响归档）：${String(error)}`);
-        return null;
+        return { ok: true, value: null };
       }
     })();
     let timer = null;
     const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), limitMs);
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) controller.abort(new Error("chess-context: closeout timeout"));
+        resolve("timeout");
+      }, limitMs);
       if (typeof timer?.unref === "function") timer.unref();
     });
     try {
-      const result = await Promise.race([work, timeout]);
+      const raced = await Promise.race([work, timeout]);
+      const result = raced === "timeout" ? "timeout" : raced.ok ? raced.value : null;
       if (result === "timeout") this.ctx.logger?.warn?.(`chess-context: 归档收尾折叠超时（${limitMs}ms），已放弃本次收尾`);
       else if (result !== null && result !== undefined) this.ctx.logger?.info?.("chess-context: 归档收尾折叠完成");
       // ★ C501：**超时也不该直接放弃**。在线折叠撞 90s 预算时，日志仍在磁盘上 ——
-      //   离线补折（读日志 + 默认模型）比"这次就算了"有价值得多。走同一条判定。
+      //   但必须先等宿主确认取消后的在线调用不会再提交，否则离线回退会与迟到写入双写。
       if (result === "timeout") {
+        const confirmed = await waitForCancellation(work);
+        if (!confirmed) return { tier: "single", skipped: "timeout", hostUnconfirmed: true };
         const offline = await this.#tryOfflineCloseout(target, "timeout");
         if (offline !== null) return offline;
         return { tier: "single", skipped: "timeout" };
@@ -4328,6 +4376,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               signal: options?.signal,
               callModel: options?.callModel ?? null,
               logCandidates: logCandidatesForId,
+              deadline: tickStart + budgetMs,
             },
           );
           const spent = Math.max(1, Date.now() - roundStarted);
@@ -4523,7 +4572,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
    * @param {object} target agent 或 session
    * @returns {Promise<object|null>} 给 `applyCloseoutOutcome` 的结果；做不了就 null（保持原结局）
    */
-  async #offlineCloseoutFold(target, { transportRetry = false, provider = null, model = null, signal = null, callModel: providedCallModel = null, logCandidates: providedLogCandidates = null, allowFreshLog = false } = {}) {
+  async #offlineCloseoutFold(target, { transportRetry = false, provider = null, model = null, signal = null, callModel: providedCallModel = null, logCandidates: providedLogCandidates = null, allowFreshLog = false, deadline: outerDeadline = null } = {}) {
     let claimed = null;
     let unpin = null;
     const foldAbort = new AbortController();
@@ -4754,7 +4803,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         signal.addEventListener("abort", abortFromCaller, { once: true });
         detachCallerAbort = () => signal.removeEventListener("abort", abortFromCaller);
       }
-      const callModel = async (prompt, { maxTokens }) => {
+      const callModel = async (prompt, { maxTokens, signal: callSignal = null } = {}) => {
         // C559/C578/C600：无头 + 关思考；用活跃回合捕获的 llm 句柄，不直连网关。
         const assembler = new BlockAssembler();
         const llmHandle = this._llmHandle ?? this.ctx.llm;
@@ -4764,6 +4813,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const streamOnce = async (extra) => {
           const a = new BlockAssembler();
           billedCalls += 1;
+          const effectiveSignal = callSignal && typeof AbortSignal.any === "function"
+            ? AbortSignal.any([foldAbort.signal, callSignal])
+            : foldAbort.signal;
           try {
             for await (const chunk of llmHandle.stream({
               provider: target0.provider,
@@ -4772,7 +4824,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               maxTokens: Number(maxTokens) || 8192,
               // C525/C597：无头调用只给 provider/model，不传 session/sessionId。
               ...extra,
-              signal: foldAbort.signal,
+              signal: effectiveSignal,
             })) {
               a.push(chunk);
             }
@@ -4806,7 +4858,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 自定义子代理回调共享本次 fold 的取消信号：deadline/外层取消都能传进子代理生命周期。
       const foldCallModel = providedCallModel === null
         ? callModel
-        : (prompt, callOptions) => providedCallModel(prompt, { ...callOptions, signal: foldAbort.signal });
+        : (prompt, callOptions = {}) => {
+            const outerSignal = callOptions.signal ?? null;
+            const combined = outerSignal && typeof AbortSignal.any === "function"
+              ? AbortSignal.any([foldAbort.signal, outerSignal])
+              : foldAbort.signal;
+            return providedCallModel(prompt, { ...callOptions, signal: combined });
+          };
       // ★ C572：**必须声明在 runOfflineFold 之前**。原来它在调用之后 ⇒
       //   `measureQuality` 闭包在调用期间读它 ⇒ `ReferenceError: Cannot access before initialization`
       //   ⇒ 离线补折每次都在"模型已经答完之后"崩掉。
@@ -4825,7 +4883,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       })();
       // C590/C595：编排按 deadline 提前收工；外层 race 到点同时 abort，防止单次调用挂死。
       const offlineTokens = Math.max(1024, Math.min(16_384, Number(this.chess.offlineMaxTokens) || 8192));
-      const foldDeadline = Date.now() + Math.max(Number(this.chess.offlineFoldTimeoutMs ?? 240_000), Math.round(offlineTokens * 25));
+      const ownDeadline = Date.now() + Math.max(Number(this.chess.offlineFoldTimeoutMs ?? 240_000), Math.round(offlineTokens * 25));
+      // 整轮补账的绝对截止时间优先：不能只阻止启动下一段，还要限制当前段及其重试。
+      const outer = Number(outerDeadline);
+      const foldDeadline = Number.isFinite(outer) && outer > 0 ? Math.min(ownDeadline, outer) : ownDeadline;
       // I3：发起模型调用时记录活动代次与当时折痕集合；返回后若代次变化或待补区间已被新折痕覆盖则拒绝旧结果。
       const callActiveGeneration = this.#activeGenerationOf(id);
       const marksBeforeList = Array.isArray(graph.foldMarks) ? graph.foldMarks : [];

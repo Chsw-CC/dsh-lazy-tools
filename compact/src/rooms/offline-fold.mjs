@@ -1629,15 +1629,39 @@ export async function runOfflineFold({
       const spentMs = Date.now() - startedAt;
       const roomMs = deadline === null || !Number.isFinite(Number(deadline)) ? Infinity : Number(deadline) - Date.now();
       if (roomMs > spentMs * 1.2) {
+        // 给放大重试设早于外层截止的独立期限，并为首轮摘要的筛选与写回预留时间：
+        // 重试若超时，必须保住首轮非空截断摘要，不能让它被外层 race 整段作废。
+        const reserveMs = Math.min(30_000, Math.max(2_000, Math.round(roomMs * 0.2)));
+        const retryLimitMs = Math.max(1, roomMs - reserveMs);
+        const retryAbort = new AbortController();
+        let retryTimer = null;
         try {
-          const bigger = await callModel(prompt, { maxTokens: retryBudget });
-          // ★ T49：这一次**真的发出去了** ⇒ 无论采不采用（还判截断 / 正文是空）都要记账。
-          //   `sumFoldUsage` 先归一化再相加（两次调用的形状可能一个 `prompt_tokens`、一个 `inputTokens`）。
-          billed = sumFoldUsage(billed, bigger?.billedUsage ?? bigger?.usage ?? null);
-          billedCalls += Math.max(1, Math.floor(Number(bigger?.billedCalls) || 1));
-          if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
-            out = bigger;
-            truncated = false;
+          const timed = !Number.isFinite(retryLimitMs)
+            ? new Promise(() => {})
+            : new Promise((resolve) => {
+                retryTimer = setTimeout(() => {
+                  if (!retryAbort.signal.aborted) retryAbort.abort(new Error("offline summary amplify retry deadline"));
+                  resolve(null);
+                }, retryLimitMs);
+                retryTimer?.unref?.();
+              });
+          const bigger = await Promise.race([
+            callModel(prompt, { maxTokens: retryBudget, signal: retryAbort.signal }).catch((error) => {
+              // 重试自己失败/超时时保留首轮；只有成功返回的响应进入采纳比较。
+              return { __retryError: error };
+            }),
+            timed,
+          ]);
+          if (bigger && bigger.__retryError) throw bigger.__retryError;
+          if (bigger) {
+            // ★ T49：这一次**真的发出去了** ⇒ 无论采不采用（还判截断 / 正文是空）都要记账。
+            //   `sumFoldUsage` 先归一化再相加（两次调用的形状可能一个 `prompt_tokens`、一个 `inputTokens`）。
+            billed = sumFoldUsage(billed, bigger?.billedUsage ?? bigger?.usage ?? null);
+            billedCalls += Math.max(1, Math.floor(Number(bigger?.billedCalls) || 1));
+            if (!looksTruncated(bigger, retryBudget) && String(bigger?.text ?? "").trim() !== "") {
+              out = bigger;
+              truncated = false;
+            }
           }
         } catch (error) {
           // callModel 在 TRANSPORT 重试耗尽时也会带出每个失败 assembler 已报告的 usage。
@@ -1648,6 +1672,8 @@ export async function runOfflineFold({
             billedCalls += failedCalls;
           }
           /* 重试失败就保留第一次的结果，并标记截断；已报告的失败 attempt 用量仍进账。 */
+        } finally {
+          if (retryTimer !== null) clearTimeout(retryTimer);
         }
       } else {
         skippedRetry = true;

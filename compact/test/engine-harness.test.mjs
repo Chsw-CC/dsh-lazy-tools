@@ -2978,7 +2978,7 @@ tests["C514 归档收尾的结局必须落盘 —— 不许只在内存里（ses
   t.eq(hasOutcome, true, `收尾结局必须出现在磁盘上的 closeout 里（现在只有 ${JSON.stringify(c)}）`);
   // 代码层：不许再靠 sessionRefs 才 flush
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
-  t.includes(src, "this.persist.flush({ id: ref.id, cwd: ref.cwd }, live, { full: true })", "结局要直接走 persist 落盘");
+  t.includes(src, "this.#flush({ id: ref.id, cwd: ref.cwd }, { full: true })", "结局走统一 #flush 全量落盘（失败登记全量重试待办）");
 };
 tests["C524 自动补账：默认开、限量、跳过活会话、失败只 warn"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
