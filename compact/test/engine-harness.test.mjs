@@ -3190,6 +3190,7 @@ tests["C525b 自动补账无头行为：真实请求无 sessionId 且 foldMark �
  */
 export async function runAutoBackfillTickFixture({
   prefix = "auto-backfill-tick-",
+  singleSegment = false,
   sessions = [{ id: "debt", events: 3 }],
   offlineMaxChars = 60_000,
   rounds = 3,
@@ -3219,8 +3220,13 @@ export async function runAutoBackfillTickFixture({
       "utf8",
     );
     for (const spec of specs) {
-      const events = [{ type: "session", version: 4, id: `session-${spec.id}` }];
-      for (let seq = 1; seq <= spec.events; seq += 1) {
+      const events = [{ type: "session", version: 4, id: `session-${spec.logId ?? spec.id}` }];
+      for (let seq = 1; seq <= (spec.logEnd ?? spec.events); seq += 1) {
+        if (seq === spec.omitSeq) continue;
+        if (seq >= spec.stepsFrom && seq <= (spec.stepsTo ?? spec.events)) {
+          events.push({ seq, type: "step/end", data: {} });
+          continue;
+        }
         events.push({
           seq,
           type: seq % 2 === 1 ? "user/message" : "assistant/message",
@@ -3316,7 +3322,7 @@ export async function runAutoBackfillTickFixture({
     if (initialSegmentMs !== undefined) engine._backfillSegMs = initialSegmentMs;
     let report;
     if (entry === "auto") {
-      report = await engine.runAutoBackfillOnce();
+      report = await engine.runAutoBackfillOnce({ singleSegment });
     } else {
       const session = makeSession({ id: specs[0].id });
       if (entry === "timeout") {
@@ -3431,6 +3437,109 @@ tests["R2 自动离线续折跳过在线前缀，独立的小前段缺口单独�
     t.eq(graphs[id].closeout.partial, undefined);
     t.eq(graphs[id].closeout.chunkedThrough, undefined);
   }
+};
+
+function r3TailSpec(events, extra = {}) {
+  return {
+    id: "r3-tail", events, foldMarks: [{ seqStart: 1, seqEnd: 100, trigger: "archive-offline" }],
+    closeout: { foldAttempted: true, folded: 1, partial: true, offlineUncoveredTail: { from: 101, end: 150, events: 50 } },
+    ...extra,
+  };
+}
+
+tests["R3 补完旧尾缺口后仅保留未覆盖的新增目标，下一轮不重复折叠"] = async (t) => {
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  for (const end of [150, 210]) {
+    const spec = r3TailSpec(end);
+    const { graphs, report } = await runAutoBackfillTickFixture({ sessions: [spec], singleSegment: true });
+    const graph = graphs[spec.id];
+    t.eq(graph.foldMarks.at(-1).seqEnd, 150);
+    t.eq(report.results[0].partial, end > 150);
+    t.eq(graph.closeout.partial, end > 150 ? true : undefined);
+    t.eq(graph.closeout.offlineUncoveredTail, end > 150 ? { from: 151, end, events: 60 } : undefined);
+    t.eq(debtOfGraph(graph).due, end > 150);
+  }
+  const all = await runAutoBackfillTickFixture({ sessions: [r3TailSpec(210)] });
+  t.eq(all.graphs["r3-tail"].foldMarks.map(m => [m.seqStart, m.seqEnd]), [[1, 100], [101, 150], [151, 210]]);
+  t.eq(all.graphs["r3-tail"].closeout.partial, undefined);
+};
+
+tests["R3 完整同会话日志可核销纯步骤尾缺口，缺序、短日志和错会话保留欠账"] = async (t) => {
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  for (const extra of [{ logEnd: 149 }, { omitSeq: 125 }, { logId: "foreign" }, {}, { stepsFrom: 1 }]) {
+    const spec = r3TailSpec(150, { stepsFrom: 101, ...extra });
+    const { graphs, calls, report } = await runAutoBackfillTickFixture({ sessions: [spec] });
+    const graph = graphs[spec.id];
+    const due = !!(extra.logEnd || extra.omitSeq || extra.logId);
+    t.eq(calls, []);
+    t.eq(graph.foldMarks.length, 1);
+    t.eq(report.segments, 0);
+    t.eq(debtOfGraph(graph).due, due, JSON.stringify(extra));
+    t.eq(graph.closeout.offlineUncoveredTail, due ? spec.closeout.offlineUncoveredTail : undefined);
+    t.eq(graph.closeout.partial, due ? true : undefined);
+  }
+};
+
+tests["R3 前缀回退只欠一条 step/end，补齐日志后不产生新折痕"] = async (t) => {
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  const id = "r3-one-step";
+  const first = await runAutoBackfillTickFixture({ sessions: [{ id, events: 101, logEnd: 100 }], singleSegment: true });
+  const { foldMarks, closeout } = first.graphs[id];
+  t.eq(closeout.offlineUncoveredTail, { from: 101, end: 101, events: 1 });
+  const { graphs, calls, report } = await runAutoBackfillTickFixture({
+    sessions: [{ id, events: 101, stepsFrom: 101, foldMarks, closeout }], config: { closeoutMinEvents: 40 },
+  });
+  t.eq(calls, []);
+  t.eq(report.results[0].verifiedEmpty, true);
+  t.eq(report.results[0].folded, 0);
+  t.eq(graphs[id].foldMarks, foldMarks);
+  t.eq(graphs[id].closeout.offlineUncoveredTail, undefined);
+  t.eq(debtOfGraph(graphs[id]).due, false);
+};
+
+tests["R3 短日志与字符预算截断均按已覆盖终点推进，核实过的步骤不变成消息欠账"] = async (t) => {
+  const { closeoutTargets } = await import("../src/rooms/closeout-plan.mjs");
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  for (const extra of [{ logEnd: 120 }, { eventChars: 550 }, { stepsFrom: 130, stepsTo: 150 }]) {
+    const spec = r3TailSpec(210, extra);
+    const { graphs } = await runAutoBackfillTickFixture({
+      sessions: [spec], singleSegment: true, offlineMaxChars: extra.eventChars ? 600 : 60_000,
+    });
+    const { foldMarks, closeout } = graphs[spec.id];
+    const end = foldMarks.at(-1).seqEnd;
+    t.ok(end >= 101 && end < 150);
+    const through = extra.stepsFrom ? 150 : end;
+    t.eq(closeout.offlineUncoveredHead, undefined);
+    t.eq(closeout.offlineUncoveredTail, { from: through + 1, end: 210, events: 210 - through });
+    t.eq(closeout.partial, true);
+    t.eq(closeoutTargets(debtOfGraph(graphs[spec.id]), closeout).targets, [closeout.offlineUncoveredTail]);
+  }
+};
+
+tests["R3 头尾各有缺口并追加新尾时，短窗口不会丢掉中间的独立缺口"] = async (t) => {
+  const { closeoutTargets } = await import("../src/rooms/closeout-plan.mjs");
+  const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
+  const spec = r3TailSpec(210, { foldMarks: [{ seqStart: 151, seqEnd: 200, trigger: "archive-offline" }] });
+  spec.closeout.offlineUncoveredHead = { from: 1, end: 50, events: 50 };
+  const { graphs } = await runAutoBackfillTickFixture({ sessions: [spec], singleSegment: true, offlineMaxChars: 600 });
+  const graph = graphs[spec.id];
+  const end = graph.foldMarks.at(-1).seqEnd;
+  t.ok(end < 50);
+  t.eq(closeoutTargets(debtOfGraph(graph), graph.closeout).targets, [
+    { from: end + 1, end: 50, events: 50 - end }, spec.closeout.offlineUncoveredTail, { from: 201, end: 210, events: 10 },
+  ]);
+};
+
+tests["R3 核销非消息旧尾段后仍须保留追加的短尾，后续请求从新尾起点开始"] = async (t) => {
+  const spec = r3TailSpec(153, { stepsFrom: 101, stepsTo: 150 });
+  const { graphs, calls } = await runAutoBackfillTickFixture({ sessions: [spec] });
+  const { closeout, foldMarks } = graphs[spec.id];
+  t.eq(calls, []);
+  t.eq(closeout.partial, true);
+  t.eq(closeout.offlineUncoveredTail, { from: 151, end: 153, events: 3 });
+  const next = await runAutoBackfillTickFixture({ sessions: [{ ...spec, closeout, foldMarks }] });
+  t.eq(next.graphs[spec.id].foldMarks.at(-1).seqStart, 151);
+  t.eq(next.graphs[spec.id].closeout.partial, undefined);
 };
 
 tests["C527 自动补账一次 tick 里连续推进（否则大会话要补好几天）"] = async (t) => {

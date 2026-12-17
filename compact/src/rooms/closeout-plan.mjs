@@ -80,7 +80,8 @@ export function closeoutTargets(debt, closeout) {
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
   // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
   const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;
-  const from = Math.max(debt.lastFoldSeq ?? 0, through) + 1;
+  // 完整日志核实的纯步骤尾段不会新增折痕，续折也应越过它。
+  const from = Math.max(debt.lastFoldSeq ?? 0, through, Number(closeout?.offlineVerifiedThrough) || 0) + 1;
   if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1 });
   const targets = [];
   for (const range of ranges.sort((a, b) => a.from - b.from)) {
@@ -96,6 +97,32 @@ export function closeoutTargets(debt, closeout) {
   const events = targets.reduce((sum, r) => sum + r.events, 0);
   const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
   return { targets, tail: events, est, resume: through > 0 };
+}
+
+// 按实际覆盖终点扣除本段。窗口内已记下的未折消息保留其真实条数和坐标，
+// 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
+export function retainOfflineTargets(next, targets, coveredEnd) {
+  const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
+  for (const target of targets) {
+    if (target.end <= accountedEnd) continue;
+    const from = Math.max(target.from, accountedEnd + 1);
+    const events = Math.min(target.events, target.end - from + 1);
+    const tail = next.offlineUncoveredTail;
+    if (tail && tail.end + 1 === from) {
+      next.offlineUncoveredTail = { from: tail.from, end: target.end, events: tail.events + events };
+    } else {
+      if (tail) {
+        const head = next.offlineUncoveredHead;
+        // 头尾已各有独立缺口时，第三段是由图末端推导的新增尾债，下一轮仍可重建。
+        if (head && (head.from !== tail.from || head.end !== tail.end)) continue;
+        if (!head) next.offlineUncoveredHead = tail;
+      }
+      next.offlineUncoveredTail = { from, end: target.end, events };
+    }
+    next.partial = true;
+  }
+  if (!next.partial) delete next.chunkedThrough;
+  return next.partial === true;
 }
 
 /**
