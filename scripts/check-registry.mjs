@@ -19,7 +19,7 @@ const testHome = join(tmpdir(), 'lazy-registry-' + randomUUID())
 process.env.DSH_HOME = testHome
 writeSelection([], {}, {}, {}, undefined, {}, {
   analyst: { categories: { research: 'eager' } },
-}, { projects: { '/labs': { eager: ['weather'] } } })
+}, { projects: { '/labs': { eager: ['weather'] } }, noDefer: ['host_deferred'] })
 const signal = new AbortController().signal
 let sequence = 0
 function fixture(name, extra = {}) {
@@ -68,6 +68,8 @@ async function verify(mode) {
   try {
     await root.inject(['tools', 'systemPrompt'], async ctx => {
       const ptc = mode === 'ptc'
+      const imageBlocks = [{ type: 'text', text: 'image caption' },
+        { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mimeType: 'image/png' } }]
       // Use DSH's own SDK, admission, scheduler, guards and result projection.
       const runtime = {
         language: 'typescript', resolve: input => ({ ...input, timeoutMs: null }),
@@ -78,8 +80,15 @@ async function verify(mode) {
             assert.equal(value.stderr.text, report)
             return { output: ['start\n', report + '\n', 'end\n'].map(text => ({ type: 'text', text })) }
           }
-          const value = await sdk.toolbox(args)
-          return { output: [{ type: 'text', text: value.value.text }] }
+          if (args.loadDocs) {
+            const { value } = await sdk.mcp__docs__load_tools({ tools: ['search'] })
+            return { output: [{ type: 'text', text: String(value) }] }
+          }
+          const result = await sdk.toolbox(args)
+          // PTC wraps text-only results as inspectable values.
+          const value = result.value ?? result
+          if (args.tool === 'generate_image') assert.deepEqual(value.content, imageBlocks)
+          return { output: [{ type: 'text', text: value.text }] }
         },
       }
       const registry = ptc ? new PtcToolRegistry(ctx, { name: 'run_code', runtime, host: 'bound' }) : new NativeToolRegistry()
@@ -87,14 +96,34 @@ async function verify(mode) {
       else ctx.tools.setRoot(registry)
       const active = new AgentToolRegistry()
       let ran = 0
+      let deferredCalls = 0
       active.register(fixture('conditional_fixture', { execute: async () => { ran++; return 'active' } }))
       ctx.tools.include(active)
+      let removeLoaded
       ctx.tools.register(fixture('mcp__docs__load_tools', {
+        parameters: { tools: { type: 'array', required: true, items: { type: 'string' } } },
         guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'On-demand docs fixture' },
+        execute: async (_args, exec) => {
+          if (!removeLoaded) removeLoaded = exec.agent.ctx.tools.register(fixture('mcp__docs__search', {
+            description: 'Search docs through the native on-demand loader.',
+            execute: async () => 'docs-found',
+          }))
+          return 'Loaded: mcp__docs__search.'
+        },
       }))
       ctx.tools.register(fixture('skill'))
       ctx.tools.register(fixture('timeline_tasks'))
       ctx.tools.register(fixture('get_goal', { host: 'independent' }))
+      ctx.tools.register(fixture('host_deferred', {
+        deferLoading: true,
+        guidance: { section: 'host:deferred', order: 'MCP_SERVERS', text: 'HOST DEFERRED GUIDANCE' },
+        execute: async () => { deferredCalls++; return 'deferred-ok' },
+      }))
+      ctx.tools.register(fixture('generate_image', {
+        deferLoading: true,
+        guidance: { section: 'image:deferred', order: 'MCP_SERVERS', text: 'IMAGE GUIDANCE' },
+        output: { schema: { type: 'string' }, render: () => imageBlocks },
+      }))
       const removeWeather = ctx.tools.register(fixture('weather', { execute: async (_, exec) => {
         assert.ok(exec.parent)
         ran++
@@ -138,6 +167,13 @@ async function verify(mode) {
       async function invoke({ toolStep }, args) {
         const input = ptc ? { code: JSON.stringify(args), description: 'Exercise the official SDK binding' } : args
         const calls = [{ type: 'tool-call', id: 'probe-' + ++sequence, name: ptc ? 'run_code' : 'toolbox', arguments: JSON.stringify(input) }]
+        const { results } = await ctx.tools.execute({ calls, agent, signal, toolStep })
+        const { result } = results[0]
+        if (!ptc && args.tool === 'generate_image') assert.deepEqual(result.content, imageBlocks)
+        return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
+      }
+      async function invokeDirect({ toolStep }, name, args) {
+        const calls = [{ type: 'tool-call', id: 'direct-' + ++sequence, name, arguments: JSON.stringify(args) }]
         const { results } = await ctx.tools.execute({ calls, agent, signal, toolStep })
         const { result } = results[0]
         return { failed: !!result.isError, text: result.content.map(b => b.text).join('') || result.error?.message }
@@ -188,7 +224,16 @@ async function verify(mode) {
         assert.equal((await invoke(initial, { action: 'recall', query })).text, report + '\n')
         assert.equal((await panel()).stats[0].recalls, 1)
       }
+      assert.ok(!initial.names.includes('host_deferred'), 'deferLoading tools stay out of direct schemas and the SDK')
+      assert.doesNotMatch(renderPrompt(initial.prompt), /HOST DEFERRED GUIDANCE/, 'hiding a host-deferred tool also hides its guidance')
+      assert.match((await invoke(initial, { action: 'list', query: 'host_deferred' })).text, /host_deferred/)
+      assert.deepEqual(await invoke(initial, call('host_deferred')), { failed: false, text: 'deferred-ok' })
+      assert.equal(deferredCalls, 1, 'the toolbox is the activation path for a host-deferred tool')
+      assert.ok(!initial.names.includes('generate_image'))
+      assert.doesNotMatch(renderPrompt(initial.prompt), /IMAGE GUIDANCE/)
+      assert.deepEqual(await invoke(initial, call('generate_image')), { failed: false, text: 'image caption' })
       const listed = async name => (await panel()).tools.find(row => row.name === name)
+      assert.equal((await listed('host_deferred')).mode, 'lazy')
       assert.equal((await listed('weather')).mode, 'lazy', 'our mask must not remove a deferred entry from the panel')
       assert.equal((await listed('conditional_fixture')).protected, true)
       assert.equal((await listed('conditional_fixture')).mode, 'eager')
@@ -220,6 +265,18 @@ async function verify(mode) {
       assert.ok((await step()).names.includes('mcp__docs__read'))
       await removeLocal()
       assert.ok(!(await step()).names.includes('mcp__docs__read'))
+
+      const loaded = ptc ? await invoke(initial, { loadDocs: true })
+        : await invokeDirect(initial, 'mcp__docs__load_tools', { tools: ['search'] })
+      assert.equal(loaded.failed, false, loaded.text)
+      const loadedStep = await step()
+      assert.ok(loadedStep.names.includes('mcp__docs__search'), 'tools loaded by the native MCP loader stay visible')
+      const nestedLoaded = await invoke(loadedStep, call('mcp__docs__search'))
+      assert.ok(nestedLoaded.failed && /directly/i.test(nestedLoaded.text), 'a loaded tool is called directly, not through toolbox')
+      assert.ok(!usage.snapshot().find(row => row.preset === 'writer').calls
+        .some(([name]) => name === 'mcp__docs__load_tools'), 'native loader is not counted as a work call')
+      await removeLoaded?.()
+      assert.ok(!(await step()).names.includes('mcp__docs__search'))
 
       await removeWeather()
       ctx.tools.register(fixture('weather', { description: 'Replacement', execute: async () => 'new forecast' }))

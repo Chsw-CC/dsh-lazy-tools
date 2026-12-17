@@ -71,6 +71,18 @@ test('count concurrent native and nested calls, excluding wrappers from both par
   assert.deepEqual(Object.fromEntries(snapshot()[0].calls), { forecast: 1, read: 2, run_code: 1, failed: 1 })
 })
 
+test('do not count the host on-demand MCP loader as a work call', async () => {
+  const { track, snapshot } = createUsage('lookup')
+  const nativeLoader = { definition: { guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: 'catalog' } } }
+  await track(call('s', 'mcp__docs__load_tools', nativeLoader),
+    () => track(call('s', 'mcp__docs__search', { parent: { token: 'loader' } }), pass))
+  await track(call('s', 'mcp__static__load_tools'), pass)
+  assert.deepEqual(Object.fromEntries(snapshot()[0].calls), {
+    mcp__docs__search: 1,
+    mcp__static__load_tools: 1,
+  })
+})
+
 test('retain the most recently used sessions and merge resumed agents under their original session ID', async () => {
   const { track, snapshot } = createUsage('lookup')
   for (let i = 0; i < 100; i++) await track(call('s' + i, 'read'), pass)

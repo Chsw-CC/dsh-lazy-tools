@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.0
+
+- With `hideOthers` enabled, route ordinary `deferLoading: true` tools through `toolbox` after workspace rules and pins. Recheck replaced definitions in existing sessions. Protocol, conditional, host-routed and native MCP loader entries stay direct. Loader calls are excluded from work statistics. With `hideOthers: false`, the host retains control of declarations and guidance.
+- Preserve finalized image blocks and captions when calling a tool through `toolbox`.
+- Extend the real DSH registry integration test to cover a native on-demand MCP load/loaded-tool flow and a host-deferred tool in both native and PTC modes.
+
 ## 1.11.1
 
 - Refresh the About page content to cover workspace rules, runtime classification, native skills and action cards, and DSH 0.2 / 0.3 native and PTC support. Add capability badges and expand the feature grid to eight cards, with matching English copy.

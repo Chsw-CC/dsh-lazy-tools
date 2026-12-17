@@ -35,13 +35,14 @@
 
 ## 功能一览
 
-- **核心工具常驻，长尾工具按需发现**：常用工具直接调用，低频工具与静态 MCP 工具收进统一的 `toolbox`，不改变会话习惯。
+- **核心工具常驻，长尾工具按需发现**：常用工具直接调用，低频工具与静态 MCP 工具收进统一的 `toolbox`；DSH 原生 on-demand MCP 与 `deferLoading` 工具也能一起工作。
 - **精细放行面板**：按插件、功能分类、工具分组或 Agent 预设调整放行范围，支持搜索、中文简介机翻、提示词占比估算、风险提醒与收纳建议。
 - **调用统计与推荐**：按轮次与会话统计真实调用，识别从未下发给模型的工具，并给出放行或收纳建议。
 - **本地输出压缩与回看**：精简测试、构建、Git、搜索等命令输出，支持 `&&` 链式与管道到 `head`、`tail`、`cat` 的命令，并可凭回看编号取回原文。
 - **工作区规则**：用 `projects` 和 `noDefer` 为不同项目目录设置独立规则，进入对应目录自动生效。
 - **运行时识别**：运行时自动放行 UI、图片和上下文压缩工具，后装的同类插件无需等待本插件更新也能生效。
 - **技能与操作卡片兼容**：保留原生 `skill` 与 `propose_action` 路径，以及 MCP 加载器、条件工具和宿主路由工具。
+- **DSH 原生延迟加载搭配**。保留 on-demand MCP 的 loader 和目录。默认收窄视图时，`toolbox` 也可调用宿主标记为延迟加载的普通工具。
 - **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
 - **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
 
@@ -206,7 +207,7 @@
 
 其余情况显示「继续观察」。调用次数门槛按同一范围内所有工具的总次数计算。比较使用原始数值，百分比最多显示一位小数。
 
-- 工具通过准入检查并进入执行阶段时计一次。执行报错也计入，执行前被拒绝或取消的不计。工具箱只计实际调用的目标工具，列表、查询和转发入口不另计。`run_code` 调用其他工具时只计子调用，独立运行时计一次脚本调用。
+- 工具通过准入检查并进入执行阶段时计一次。执行报错也计入，执行前被拒绝或取消的不计。工具箱只计实际调用的目标工具，列表、查询和转发入口不另计。DSH 原生 MCP on-demand loader 的调用同为发现层，不计入总数；加载后实际调用的工具照常计入。`run_code` 调用其他工具时只计子调用，独立运行时计一次脚本调用。
 - 统计只向通过面板访问校验的请求展示。插件在内存里保留最近 100 个预设与会话组合，每个组合保留最近 100 轮的明细。会话总次数仍含更早的调用。缺少轮次信息的调用只记入会话。统计以预设和会话标识关联轮次、最近活动时间、工具名和次数。面板只读取 DSH 已有的标题元数据，不生成新标题、不扫描对话日志，不把名称、参数、对话内容或执行结果写入收纳配置。
 - 刷新、重新扫描和重置规则保留统计。重载插件或重启 DSH 会清空记录，不回填历史。
 
@@ -223,6 +224,13 @@ DSH 关闭可选运行上下文时不会注入候选。模糊请求可能没有�
 默认放行 Timeline、目标管理、退出计划模式、交互提问、团队任务、子代理协作、`ops_load_sdk`、主机切换和电脑操作等入口。这样，宿主提示里写明的工具名可以直接使用。放行只保留宿主已允许的工具，无法打开被禁用的功能。
 
 DSH 0.3 的会话条件工具和动态加载的 MCP 工具由宿主决定何时可用。插件保留 `mcp__*__load_tools`、附带 `guidance` 的工具以及宿主路由工具和对应的原始定义。普通静态 MCP 工具仍可收进工具箱。
+
+### 与 DSH 原生延迟加载搭配
+
+DSH 0.3 有两套原生长尾加载机制。本插件不替代它们，而是补齐调用入口和统计口径：
+
+- **MCP `toolLoading: on-demand` 服务器**：`mcp__<server>__load_tools` 及其 `guidance` 目录始终直接可用，即使配置了 `eager: false` 或 `autoEager: false`。模型调用 loader 后，DSH 把选中的工具注册到当前 Agent 的 scope；插件在 DSH 0.3 只使用 deny 掩码隐藏静态收纳项，因此已加载工具继续可见并直接调用（PTC 模式下在下一个程序中成为 SDK 绑定）。它们不会重复出现在 `toolbox` 的目录里。原生 loader 调用不计入调用统计，加载后的工具调用正常统计。DSH 的 on-demand 工具位于调用者自己的 scope，不受 `tools.restrict()` allow/deny 过滤；要按名称禁止，使用宿主的 `tools.guard`。
+- **`deferLoading: true` 的工具定义**。部分 provider 和路由会隐藏这类定义。默认启用 `hideOthers: true` 时，插件将普通延迟工具交给 `toolbox` 调用，并隐藏对应的 `guidance`。分组、预设、工作区 `eager` 和 `noDefer` 都不能覆盖这一行为。面板显示「DSH 延迟加载」。宿主路由工具、条件工具、原生 MCP 加载器和 `run_code`、`skill`、`propose_action` 等协议入口继续由宿主直接管理。设置 `hideOthers: false` 后，插件只添加工具箱，保留宿主原有的工具视图和 `guidance`。
 
 ### 与 DSH 操作卡片配合
 
@@ -358,9 +366,9 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **UI 类和上下文压缩类工具是运行时识别的，不靠插件更新。** 每次建立视图时，插件扫描已注册工具的名称和描述：`render_ui`、`ui_*`、`sidebar_*` 以及描述里出现 “interactive UI / UI card / sidebar” 的，归为 UI 类；`compress`、`decompress`、`mark_compress_point`、`acp_status`、`search_context` 以及描述里出现 “compress / fold history / 压缩 / 折叠 / 上下文用量” 的，归为压缩类。它们被直接放行，所以别人后装一个同类插件也能生效，不需要等 `dsh-lazy-tools` 发新版把你的工具名写进去。
 
-**图片类工具同样默认放行。** `toolbox` 只回文本，内容块里的图片会被压成 JSON——调用成功但图不显示。所以 `generate_image`、`generate_images`、`edit_image`、`view_canvas` 以及名字以 `_screenshot` 结尾的工具也归为运行时识别，直接放行。
+**图片类工具同样默认放行。** 经 `toolbox` 调用时，图片和说明会按原顺序保留在 `content` 中，`text` 只含文字。PTC 程序需要图片时应读取 `content`。
 
-**`autoEager: false`** 关闭上述自动识别和按名称放行的官方入口。宿主的条件工具、`run_code`、`skill`、`propose_action`、MCP 加载器、带 `guidance` 的工具及主机路由仍受保护。
+**`autoEager: false`** 关闭上述自动识别和按名称放行的官方入口。启用 `hideOthers` 时，普通 `deferLoading: true` 工具仍由 `toolbox` 承接。条件工具、`run_code`、`skill`、`propose_action`、原生 MCP 加载器、未延迟的 `guidance` 工具及宿主路由工具保持直连。
 
 **其他工具按需调用。** 可用 `eager` 指定高频工具，旧拼写 `keep` 仍然有效。
 
@@ -424,13 +432,13 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 bun test tests/                      # 工具、面板、归属和技能回归测试
 bun run test:cards                  # 使用官方组件验证技能与操作卡片协作
 bun run test:discovery              # 验证真实提示词、已收纳工具、权限变化及分发
-bun run test:registry               # DSH 0.3 原生和 PTC 注册表、会话开关与同名替换
+bun run test:registry               # DSH 0.3 原生和 PTC：注册表、原生 on-demand 加载、deferLoading 与同名替换
 bun run test:compression            # 验证执行管线、原值、回看与会话隔离
 node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 估算
 node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，不做门禁）
 ```
 
-注册表测试使用官方工具服务、提示词服务和两种注册表。它通过测试运行时调用实际 SDK 绑定，用测试工具模拟主机路由和动态加载，不连接远程主机或启动桌面客户端。
+注册表测试使用官方工具服务、提示词服务和两种注册表。它通过测试运行时调用实际 SDK 绑定，用测试工具模拟主机路由、原生 on-demand MCP loader（包含加载后的 Agent 本地工具）和 `deferLoading` 工具，不连接远程主机或启动桌面客户端。
 
 `lib/registry.js` 读取不同宿主的工具视图并核对步骤权限。`lib/tool-policy.js` 定义默认工具、自动放行规则和受保护的调用路径。`lib/catalog.js` 负责目录格式和预算。运行上面的基准脚本可以分别测量目录渲染耗时与示例提示开销。
 
