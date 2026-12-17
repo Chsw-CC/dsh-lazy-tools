@@ -39,6 +39,7 @@ import { inspectProfileInstall, samePath } from "../scripts/link-path.mjs";
 //   所以经 junction 执行本文件时这条相对 import 也能解析 —— 不需要第三份内联实现。
 import { presetsWithCompaction } from "../scripts/install.mjs";
 import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
+import { extractInsertedEntryIds } from "../src/rooms/yaml-block-scalar.mjs";
 
 export const PKG = "dsh-gokifu-compact";
 export const DEFAULT_DSH_HOME = "D:\\DeepSeek Harness\\home";
@@ -679,7 +680,8 @@ export function verifyInstall(options = {}) {
     const bundles = install.manifest?.dsh?.profile?.bundles ?? [];
     const profilePatch = nodePath.join(PROFILE_DIR, "cordis.patch.yml");
     const patchText = nodeFs.existsSync(profilePatch) ? nodeFs.readFileSync(profilePatch, "utf8") : "";
-    const hasManualRow = /^\s*- id:\s*gokifu-ui\s*$/m.test(patchText);
+    // A top-level disabled override updates the bundled row without mounting it twice.
+    const hasManualRow = extractInsertedEntryIds(patchText).includes("gokifu-ui");
     const inBundle = bundles.includes(PKG);
     // S10c：清单读不出来时这条不能凭 "?? []" 判绿 —— 那等于没查就说没问题。
     add(

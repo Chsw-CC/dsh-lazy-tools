@@ -49,7 +49,7 @@ import { findShadowedUserPresets } from "../src/rooms/preset-format.mjs";
 import { extractForeignRows, planHomePatch, profileExistsUnderHome } from "../src/rooms/user-patch.mjs";
 // ★ 1.21.0：第三方 preset 的「哪些 patch 文件 + 块抽取 + 有没有原生压缩」只留一份实现，
 //   与插件侧 `foreign-presets.mjs` 的自动接管共用（C94 不再自己写一套正则）。
-import { buildOverrideRow, createBlockScalarTracker, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
+import { buildOverrideRow, directDisabledInfo, extractPresetBlocks, hasEngineCompaction, hasNativeCompaction, listBundlePatchFiles, scanForeignPresetSourcesDetailed } from "../src/rooms/foreign-presets.mjs";
 import { compareBuildId, compareBuildStamp, readBuildStamp, readUiRouteHeartbeat, repoBuildId, repoVersion } from "../src/rooms/build-stamp.mjs";
 import { foldCostMetrics, normalizeUsage } from "../src/rooms/fold-quality.mjs";
 // ★ C599：欠账口径只留一份（`debtOfGraph` 就是引擎/面板/补账共用的那个实现）——
@@ -61,109 +61,9 @@ const asJson = process.argv.includes("--json");
 const home = process.env.DSH_HOME ?? nodePath.join(os.homedir(), ".dsh");
 const profilePatch = nodePath.join(home, "profiles", "desktop", "cordis.patch.yml");
 
-/**
- * 从补丁文本提取全部条目 ID：只认顶层序列条目与顶层宿主 `- insert:`（含 `-\n  insert:`）
- * 的直接子项；块标量里的示例、嵌套 config/plugins 列表都不算。ID 支持引号与行尾注释。
- */
-export function extractPatchEntryIds(text) {
-  return extractPatchEntrySets(text).ids;
-}
+import { extractInsertedEntryIds, extractPatchEntryIds } from "../src/rooms/yaml-block-scalar.mjs";
+export { extractInsertedEntryIds, extractPatchEntryIds };
 
-/** 仅返回顶层 host insert 的直接子项 ID（普通覆盖/更新条目的 id 不算 insert 挂载）。 */
-export function extractInsertedEntryIds(text) {
-  return extractPatchEntrySets(text).inserted;
-}
-
-function extractPatchEntrySets(text) {
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
-  const tracker = createBlockScalarTracker();
-  const skip = lines.map((line) => tracker.skipLine(line));
-  const isSignificant = (idx) => !skip[idx] && lines[idx].trim() !== "" && !lines[idx].trim().startsWith("#");
-  const parseEntryId = (entryContent) => {
-    const m = /^(?:id|'id'|"id")[ \t]*:(.*)$/.exec(String(entryContent ?? "").trim());
-    if (m === null) return null;
-    let raw = m[1].trim();
-    if (raw === "" || raw.startsWith("#")) return null;
-    const quote = raw[0];
-    if (quote === "'" || quote === '"') {
-      let value = "";
-      let i = 1;
-      let closed = false;
-      for (; i < raw.length; i += 1) {
-        const ch = raw[i];
-        if (quote === "'" && ch === "'" && raw[i + 1] === "'") { value += "'"; i += 1; continue; }
-        if (quote === '"' && ch === "\\" && i + 1 < raw.length) { value += raw[i + 1]; i += 1; continue; }
-        if (ch === quote) { closed = true; break; }
-        value += ch;
-      }
-      if (!closed || !/^[ \t]*(?:#.*)?$/.test(raw.slice(i + 1))) return null;
-      raw = value;
-    } else {
-      const hash = raw.search(/[ \t]#/);
-      raw = (hash >= 0 ? raw.slice(0, hash) : raw).trim();
-    }
-    return raw === "" ? null : raw;
-  };
-  const ids = [];
-  const inserted = [];
-  const allowedChildren = new Set();
-  const INSERT_KEY_RE = /^(?:insert|['"]insert['"])\s*:\s*(?:#.*)?$/;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!isSignificant(i)) continue;
-    const raw = lines[i];
-    const lead = raw.match(/^[ \t]*/)[0].length;
-    if (lead !== 0 || !/^-(?:[ \t]|$)/.test(raw)) continue;
-    const content = raw.replace(/^-[ \t]*/, "");
-    const id = parseEntryId(content);
-    if (id !== null) ids.push(id);
-    // 找这个顶层操作的范围与顶层 insert 的直接子项。
-    let opEnd = lines.length;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (!isSignificant(j)) continue;
-      if (lines[j].match(/^[ \t]*/)[0].length === 0) { opEnd = j; break; }
-    }
-    let insertKeyIndent = null;
-    let searchFrom = i + 1;
-    if (INSERT_KEY_RE.test(content.trim())) {
-      insertKeyIndent = 0;
-    } else if (/^-[ \t]*(?:#.*)?$/.test(raw.trim())) {
-      let mapIndent = null;
-      for (let j = i + 1; j < opEnd; j += 1) {
-        if (!isSignificant(j)) continue;
-        const lineLead = lines[j].match(/^[ \t]*/)[0].length;
-        if (lineLead === 0) break;
-        if (mapIndent === null) mapIndent = lineLead;
-        if (lineLead === mapIndent && INSERT_KEY_RE.test(lines[j].slice(lineLead).trim())) {
-          insertKeyIndent = mapIndent;
-          searchFrom = j + 1;
-          break;
-        }
-      }
-    }
-    if (insertKeyIndent === null) continue;
-    let childIndent = null;
-    for (let j = searchFrom; j < opEnd; j += 1) {
-      if (!isSignificant(j)) continue;
-      const lineLead = lines[j].match(/^[ \t]*/)[0].length;
-      const lineContent = lines[j].slice(lineLead);
-      if (lineLead <= insertKeyIndent) break;
-      if (!/^-[ \t]/.test(lineContent)) {
-        // 兄弟字段缩进不大于子项列（如 config:）时 insert 子项已结束；更深内容才忽略。
-        if (childIndent === null || lineLead <= childIndent) break;
-        continue;
-      }
-      if (childIndent === null) childIndent = lineLead;
-      if (lineLead === childIndent) {
-        const childId = parseEntryId(lineContent.replace(/^-[ \t]*/, ""));
-        if (childId !== null) {
-          ids.push(childId);
-          inserted.push(childId);
-        }
-      }
-    }
-  }
-  return { ids, inserted };
-}
 /* ★ W5：preset 两代兼容发现（新版：profiles/desktop/package.json 的 dsh.profile.bundles 声明的
    bundle 包；旧版：<home>/preset-bundles/<dir>/cordis.patch.yml）。
    语义：两代都没有 ⇒ warn「合法中间态」；有 preset 但没挂 gokifu 引擎行 ⇒ error。 */

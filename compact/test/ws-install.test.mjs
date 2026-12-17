@@ -721,6 +721,7 @@ tests["S11 挂载通道二选一：bundle / 手工行各自都算健康，两条
   // ① bundle 通道（新常态：本包自带 cordis.patch.yml）
   const bundleHome = makeHealthyHome("s11-bundle");
   try {
+    write(nodePath.join(bundleHome.profileDir, "cordis.patch.yml"), "- id: gokifu-ui\n  disabled: false\n");
     const r = verify(bundleHome.home);
     const chk = named(r, "UI 挂载通道二选一");
     t.eq(chk?.ok, true, `bundle 通道必须绿：${chk?.detail}`);

@@ -259,6 +259,23 @@ function hasFollowingDisabledField(lines, index) {
   return /^\s*disabled\s*:/.test(lines[index + 1] ?? "");
 }
 
+// rc.3 no longer lists the 0.2 tool packages. Keep one guarded fallback per
+// renamed plugin so regenerating on 0.3 doesn't silently break older hosts.
+function withLegacyRows(configBlock) {
+  let text = String(configBlock);
+  for (const [current, legacy] of [["tool-document", "tool-office"], ["tool-registry-ptc", "tool-executor-ptc"]]) {
+    if (text.includes(`'@deepseek-ai/dsh-${legacy}'`)) continue;
+    const lines = text.split("\n");
+    const index = lines.findIndex(line => line.trim() === `- id: ${current}`);
+    if (index < 0 || lines[index + 1]?.trim() !== `name: '@deepseek-ai/dsh-${current}'`) continue;
+    const indent = lines[index].match(/^ */)[0];
+    if (lines[index + 2]?.startsWith(indent + "  ")) continue;
+    lines.splice(index + 2, 0, `${indent}- id: ${legacy}`, `${indent}  name: '@deepseek-ai/dsh-${legacy}'`);
+    text = lines.join("\n");
+  }
+  return text;
+}
+
 /** 给官方 preset 中受版本差异影响的工具行补上条件禁用（保留官方既有行与 !!js 表达式不变）。 */
 export function addHostCompatGuards(configBlock) {
   const lines = String(configBlock).split("\n");
@@ -352,7 +369,7 @@ export function validateBundlePatch(text, officialTexts) {
   const officialGuardCount = officialTexts.reduce((n, t) => n + (t.match(guardRe) ?? []).length, 0);
   let expectedNewGuards = 0;
   for (const source of officialTexts) {
-    const sourceLines = String(source).split("\n");
+    const sourceLines = withLegacyRows(source).split("\n");
     for (let i = 0; i < sourceLines.length; i += 1) {
       const m = HOST_COMPAT_NAME_RE.exec(sourceLines[i]);
       if (m === null || !HOST_COMPAT_GUARD_PACKAGES.has(m[2])) continue;
@@ -447,7 +464,7 @@ export function generateBundlePatch(asar, options = {}) {
     officialTexts.push(text);
     let configBlock;
     try {
-      configBlock = addHostCompatGuards(swapEngineRow(liftConfigBlock(text)));
+      configBlock = addHostCompatGuards(withLegacyRows(swapEngineRow(liftConfigBlock(text))));
     } catch (error) {
       throw new Error(`处理 preset-${name} 失败：${String(error?.message ?? error)}`);
     }

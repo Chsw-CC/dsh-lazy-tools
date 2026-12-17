@@ -45,7 +45,11 @@ tests["C358 多帧 zstd：必须逐帧解压（只解第一帧会静默丢内容
   t.eq(frames, 3, "应识别出 3 帧");
   t.eq(okFrames, 3, "3 帧都应解压成功");
   t.eq(text, "aaa\nbbb\nccc\n", "内容必须完整（只解第一帧只会得到 aaa）");
-  t.eq(zlib.zstdDecompressSync(buf).toString("utf8"), "aaa\n", "单次解压只给第一帧（这就是坑）");
+  // Node 22 stops at the first frame, while newer Node builds decode all three.
+  // Verify the scanner on an actual single-frame prefix as well as the full log.
+  const prefix = decodeMultiFrameZstd(parts[0]);
+  t.eq(prefix.frames, 1, "单帧前缀只计一帧");
+  t.eq(prefix.text, "aaa\n", "单帧前缀不能被当成完整历史");
 };
 
 tests["C359 清单统计只认真注入（source.kind=chess-context），别把「讨论清单」也算进去"] = (t) => {
