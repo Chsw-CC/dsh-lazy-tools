@@ -1,0 +1,42 @@
+name: compact
+
+on:
+  push:
+    branches: [main]
+    paths: ['compact/**']
+  pull_request:
+    branches: [main]
+    paths: ['compact/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compact-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: compact gates (windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: compact
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Boundary audit
+        run: node scripts/boundary-audit.mjs
+      - name: Privacy audit (pack)
+        run: node scripts/privacy-audit.mjs --pack
+      - name: Full test suite
+        run: node test/run.mjs

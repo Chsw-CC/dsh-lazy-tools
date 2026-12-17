@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Merge the companion `dsh-gokifu-compact` plugin into `compact/` while keeping it independently installable and preserving its history.
+- Share the lazy recall footer formatter as `recallFooter` and `MAX_RECALL_REFS`, so the compaction plugin preserves the latest recall references verbatim when it folds older messages.
+- Add cross-plugin contract tests for the footer parser, deduplication and cache bound.
+
 ## 1.11.1
 
 - Refresh the About page content to cover workspace rules, runtime classification, native skills and action cards, and DSH 0.2 / 0.3 native and PTC support. Add capability badges and expand the feature grid to eight cards, with matching English copy.

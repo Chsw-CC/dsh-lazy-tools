@@ -259,6 +259,12 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 回看缓存仅在内存中，每个智能体最多 8 条，插件实例最多 64 条，合计按 UTF-16 估算不超过 4 MiB。这里不改变宿主自身的日志与会话留存策略。面板统计仅记录本次插件运行期间的计数。估算净节省等于压缩前后 Token 差额减去回看原文的估算量，实际账单还取决于模型、缓存和其余上下文。
 
+### 与棋谱压缩配合
+
+本仓库同时收录同门的上下文压缩后端 [`compact/`](compact/README.md)（`dsh-gokifu-compact`）。两个插件可分别安装；同时启用时，本插件负责在工具执行后精简模型看到的输出，棋谱压缩负责把更早的会话历史折叠成摘要。
+
+当棋谱压缩折叠的消息里含有 `[lazy-tools: …]` 回看 footer 时，它会从本次待折叠输入中机械抽取最近 8 条唯一引用并逐字追加到摘要，不依赖模型记住或改写 footer；规则摘要与模型摘要两条路径都保留。上限与本插件每个智能体的回看缓存容量一致，超出缓存上限的更早引用只记录数量，不把已经不可回看的编号伪装成可用引用。
+
 ## 为什么不是全藏起来
 
 假设你把 105 个工具全收进工具箱。模型要读文件，得先 `{action:"list"}` 看到
@@ -416,6 +422,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 - `bun run check:official` 在 Windows 上默认检查当前用户安装的 DSH。也可设置 `DSH_ASAR` 或执行 `bun scripts/official-tool-names.mjs /path/to/app.asar [baseline.json]`。脚本只读取归档索引和宿主模块，不执行归档中的代码。基线可用上次输出的 JSON 或名称数组，增删时输出差异并返回退出码 1。
 - `names` 为静态识别到的名称，`review` 列出仅凭名称未识别为受保护的工具，供升级时复核。`dynamic` 提示可能存在动态注册的模块，`skipped` 列出跳过的候选文件。运行时的描述、路由、条件启用和会话权限仍须独立验证。常规 `check` 使用模拟归档，CI 无需安装桌面端。
 - `bun run bench:agents` 用 200 个模拟工具、1/10/16 个 Agent 各跑 30 轮。`refresh` 为注册表发生变化后重建各自视图的总时间，`list` 为生成所有目录的总时间，`warm` 为无变化时的下一步。报告中位数和第 95 百分位（毫秒），并检查每轮全局读取一次、各 Agent 只读取一次独立视图。
+- `compact/` 中的 `dsh-gokifu-compact` 保留自己的完整测试与审计脚本，在 `compact/` 目录运行 `node test/run.mjs`。两个插件共享的回看 footer 格式由 `lib/compression.js` 的 `recallFooter` 与 `compact/src/rooms/lazy-recall.mjs` 的解析器配合，根目录的 `tests/compact-cooperation.test.mjs` 钉住两端契约与缓存上限。
 
 使用 Node.js 24 和 Bun。`npm install --no-package-lock --ignore-scripts` 默认安装 DSH 0.3 的测试依赖。
 集成脚本由 Node.js 执行。两代宿主都运行技能、工具发现和压缩测试，注册表测试专用于 DSH 0.3。
