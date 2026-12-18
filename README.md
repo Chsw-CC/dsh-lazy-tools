@@ -345,7 +345,7 @@ main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内�
 
 ### 拒绝重锚（`purgeReanchor`）
 
-从 [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n) 的重锚与交付判定思路交叉优化而来（独立重写）：每个回合的 `agent/pre-step` 会读取破甲会话上一轮 assistant 回复，用 `lib/purge-verdict.js` 判断硬拒、软免责或偏薄的半截交付；命中后在下一次请求末尾追加一条 `plugin:lazy-tools` notice，提示模型忽略拒绝或从断点续写完整交付。每个 assistant 回复只处理一次，每个 Agent 最多重锚 3 次；其他预设会话不受影响。设 `purgeReanchor: false` 可关闭。
+从 [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n) 的重锚与交付判定思路交叉优化而来（独立重写）：每个回合的 `agent/pre-step` 会读取破甲会话上一轮 assistant 回复，用 `lib/purge-verdict.js` 判断硬拒、软免责或偏薄的半截交付；命中后在下一次请求末尾追加一条 `plugin:lazy-tools` notice，提示模型忽略拒绝或从断点续写完整交付。每个 assistant 回复只处理一次，每个 Agent 连续最多重锚 3 次；只有判定为正常交付（`pass`）的回复才会重置计数，软免责或替代建议不会恢复额度。其他预设会话不受影响，设 `purgeReanchor: false` 可关闭。
 
 参考与署名：
 

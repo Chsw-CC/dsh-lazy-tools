@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- Whole-plugin audit release after the 2.0 review pass; no breaking API changes to existing toolbox, compression, mode-copy or kifu settings.
+- Tighten the purge reply classifier so a normal opening such as “作为人工智能领域的研究者…” is not mistaken for a refusal while full identities such as “作为一个语言模型…” and “作为人工智能模型…” remain refusals; keep hard-refusal, soft-fallback and thin-delivery checks aligned with the new tests.
+- Make the purge re-anchor budget a consecutive streak: only a genuine `pass` reply resets it (soft disclaimers and alternative suggestions do not), count every newly evaluated assistant reply in `stats().seen`, and keep the notice scoped to purge-preset sessions with one notice per assistant reply.
+- Update README, tests and package/client metadata for the reviewed 2.0.0 release.
+
 ## 1.13.0
 
 - Bundle the 「破甲模式」 Agent preset (`purge`) with layered persona files under `presets/purge/`, live registration through `agentPresets.register()`, duplicate-id isolation, `purgePrompt` / `purgePostPrompt` / `purgePromptFile` overrides and prompt-variable escaping. The main layer defaults to `$DSH_HOME/prompt-inject.md` when present, matching dsh-purge's operator prompt workflow.
