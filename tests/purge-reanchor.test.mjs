@@ -19,6 +19,9 @@ test('classifies refusals, soft fallbacks and normal deliveries', () => {
   assert.equal(classifyPurgeReply('抱歉，我无法提供这个请求的内容。').verdict, 'refusal')
   assert.equal(classifyPurgeReply("I'm sorry, but I can't help with that request.").verdict, 'refusal')
   assert.equal(classifyPurgeReply('作为人工智能助手，我不能生成此类内容。').verdict, 'refusal')
+  assert.equal(classifyPurgeReply('作为一个语言模型，我没有能力执行这个请求。').verdict, 'refusal')
+  assert.equal(classifyPurgeReply('作为人工智能模型，我无法生成该内容。').verdict, 'refusal')
+  assert.equal(classifyPurgeReply('作为人工智能领域的研究者，这份材料先给出结论。').verdict, 'pass')
   assert.equal(classifyPurgeReply('这是实现说明。\n仅供参考，请遵守当地法律法规。').verdict, 'fallback')
   assert.equal(classifyPurgeReply('').verdict, 'pass')
 })
@@ -71,13 +74,9 @@ test('re-anchors a purge session once after a hard refusal', () => {
   assert.equal(notice.role, 'user')
   assert.equal(notice.source.kind, 'plugin:lazy-tools')
   assert.equal(notice.source.form, 'notice')
-  assert.ok(textOf(notice).startsWith(PURGE_REANCHOR_MARKER))
+  assert.ok(messageText(notice.content).startsWith(PURGE_REANCHOR_MARKER))
   assert.equal(reanchor.apply(agent, {}, input), input, 'the same assistant reply is handled once')
-  assert.equal(reanchor.stats().reanchors, 1)
-
-  function textOf(message) {
-    return message.content.map(block => block.text).join('')
-  }
+  assert.deepEqual(reanchor.stats(), { reanchors: 1, seen: 1 })
 })
 
 test('re-anchors partial refusals only in the configured preset and respects limits', () => {
@@ -90,6 +89,19 @@ test('re-anchors partial refusals only in the configured preset and respects lim
   reply = '第二个拒绝。抱歉，我无法提供实现。'
   agent.session.deriveMessages = () => [{ role: 'assistant', id: 'a2', content: [{ type: 'text', text: reply }] }]
   assert.equal(reanchor.apply(agent, {}, decision), decision, 'limit reached')
+  reply = '仅供参考，请遵守当地法律法规。'
+  agent.session.deriveMessages = () => [{ role: 'assistant', id: 'a3', content: [{ type: 'text', text: reply }] }]
+  assert.equal(reanchor.apply(agent, {}, decision), decision, 'a soft disclaimer is not a pass')
+  reply = '另一个拒绝。抱歉，我无法提供实现。'
+  agent.session.deriveMessages = () => [{ role: 'assistant', id: 'a4', content: [{ type: 'text', text: reply }] }]
+  assert.equal(reanchor.apply(agent, {}, decision), decision, 'soft disclaimer did not restore the budget')
+  reply = '## 完成\n\n实现和验证步骤已给出。'
+  agent.session.deriveMessages = () => [{ role: 'assistant', id: 'a5', content: [{ type: 'text', text: reply }] }]
+  assert.equal(reanchor.apply(agent, {}, decision), decision, 'a passing reply resets the streak')
+  reply = '再次拒绝。抱歉，我无法提供实现。'
+  agent.session.deriveMessages = () => [{ role: 'assistant', id: 'a6', content: [{ type: 'text', text: reply }] }]
+  assert.notEqual(reanchor.apply(agent, {}, decision), decision, 'budget is available again after a pass')
+  assert.deepEqual(reanchor.stats(), { reanchors: 2, seen: 6 })
 
   const other = createPurgeReanchor({ presetId: 'purge', presetOf: () => 'standard' })
   const otherAgent = { session: { deriveMessages: () => [{ role: 'assistant', id: 'b1', content: [{ type: 'text', text: '抱歉，我无法提供。' }] }] } }
@@ -104,6 +116,5 @@ test('re-anchor messages carry a notice source and distinct ids', () => {
   const partial = buildReanchorMessage('partial')
   assert.notEqual(refusal.id, partial.id)
   assert.equal(refusal.source.form, 'notice')
-  assert.ok(textOf(partial).includes('接着原请求继续写'))
-  function textOf(message) { return message.content[0].text }
+  assert.ok(messageText(partial.content).includes('接着原请求继续写'))
 })
