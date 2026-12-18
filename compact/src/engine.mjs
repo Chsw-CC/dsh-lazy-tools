@@ -134,6 +134,17 @@ export async function ensureOfflineSummaryPreset(ctx, { bundled = false } = {}) 
         if (!/Duplicate agent preset/i.test(String(error?.message ?? error))) throw error;
       });
     registry.set(presets, pending);
+    // The bundled preset is registered on demand. Retire only our own
+    // registration when its owning composition leaves, never a duplicate.
+    if (bundled && typeof ctx.effect === "function") {
+      const cleanup = async () => {
+        if (registry.get(presets) === pending) registry.delete(presets);
+        const unregister = await pending.catch(() => null);
+        if (typeof unregister === "function") await unregister();
+      };
+      try { ctx.effect(() => cleanup, "lazy-tools: retire offline summary preset"); }
+      catch { await cleanup(); return { id: null, stage: "register" }; }
+    }
   }
   try {
     await pending;
@@ -560,6 +571,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     // ★ A2-2：落盘层交给 R01（kifu-persist）。engine 只留 graphs 缓存、debounce 定时器与日志。
     this.persist = createPersistStore({
       port: createFsPort(nodeFs),
+      verifyOwner: this.#bundled,
       root: graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() }),
       onWarn: (level, line) => this.ctx?.logger?.[level]?.(line),
     });
@@ -860,6 +872,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * @returns {string[]}
    */
   #historyHomes() {
+    // A custom graph directory contains records, never a second trusted session log store.
+    if (this.constructor.historyHome) return [this.constructor.historyHome()];
     const homes = [];
     const push = (h) => {
       if (typeof h === "string" && h !== "" && h !== "." && h !== nodePath.sep && !homes.includes(h)) homes.push(h);
@@ -4266,11 +4280,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
   async #autoBackfillTick(options = {}) {
     if (options?.manual !== true && this.chess.autoBackfill === false) return;
     if (this._autoBackfillBusy === true) return { busy: true, error: "已有一轮补折在跑" };
+    const release = this.constructor.acquireBackfill?.(this);
+    if (release === null) return { busy: true, error: "当前预设未接管补折或已有补折任务在运行" };
     this._autoBackfillBusy = true;
     const started = Date.now();
     try {
       const root = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
-      const home = nodePath.basename(root) === "chess-context" ? nodePath.dirname(root) : nodePath.dirname(nodePath.dirname(root));
+      const home = this.constructor.historyHome?.() ?? (nodePath.basename(root) === "chess-context" ? nodePath.dirname(root) : nodePath.dirname(nodePath.dirname(root)));
       const listed = listDebts({
         sessionIds: (() => {
           try {
@@ -4591,6 +4607,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       }
     } finally {
       this._autoBackfillBusy = false;
+      release?.();
     }
 
     /**
@@ -4732,7 +4749,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   这也解释了为什么沙盒彩排一次都没进过离线分支。
       const root0 = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
       const base0 = nodePath.basename(root0);
-      const home = base0 === "chess-context" ? nodePath.dirname(root0) : nodePath.dirname(nodePath.dirname(root0));
+      const home = this.constructor.historyHome?.() ?? (base0 === "chess-context" ? nodePath.dirname(root0) : nodePath.dirname(nodePath.dirname(root0)));
       // I12/I2：与自动补账筛选共用同一候选顺序（标准日志优先），逐候选尝试读取与身份校验，
       // 实际读入前复核该文件 mtime（刚写入的活日志不读）。
       const logCandidates = Array.isArray(providedLogCandidates) ? providedLogCandidates : findSessionLogExactCandidates(home, id);

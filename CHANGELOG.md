@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0-rc.1
+
+- Browse existing GOkifu sessions, fold history and daily estimates in the built-in Kifu tab, even when compression is off. Replay valid journal entries without changing the source files.
+- Use `kifuGraphDir` to continue from an existing directory. Save shared compaction settings and model choices through DSH with stale-edit detection.
+- Require confirmation for each manual backfill. Restrict the summary agent to structured output and prevent overlapping runs across enabled presets.
+
 ## 1.12.0
 
 - Keep `save_token_expand` direct by default. Recover a clipped single-tool schema with `query:"page"`, checking current visibility and a SHA-256 digest on continuation. Show runtime migration guidance and clarify when saved eager choices apply (#13).

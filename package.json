@@ -1,6 +1,6 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "1.12.0",
+  "version": "1.13.0-rc.1",
   "description": "按需收纳工具，精简命令输出并回看原文，支持带历史换模式及按模式开启内置棋谱压缩。",
   "license": "MIT",
   "type": "module",
@@ -22,7 +22,7 @@
     },
     "./client": "./lib/client.js",
     "./kifu-engine": "./lib/kifu-engine.js",
-    "./kifu-offline-guard": "./compact/src/rooms/offline-tool-guard.mjs",
+    "./kifu-offline-guard": "./lib/kifu-offline-guard.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -30,6 +30,7 @@
     "lib",
     "assets",
     "compact/LICENSE",
+    "compact/src/ui.mjs",
     "compact/src/engine.mjs",
     "compact/src/rooms/*.mjs",
     "cordis.patch.yml",

@@ -1,6 +1,7 @@
 // Real Cordis Loader, DSH registry, preset lifecycle and both compaction services.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -26,7 +27,13 @@ const preset = id => ({ id: 'preset-' + id, name: '@deepseek-ai/dsh-agent-preset
 try {
   for (const key of ['sessions', 'tokenMeter', 'llm']) root.provide(key, {})
   root.provide('webServer', { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
-  root.provide('agents', { list: () => [] })
+  root.provide('agents', { list: () => [], roots: () => [{ session: { id: 'parent' } }] })
+  const calls = []
+  root.provide('subagents', { providers: new Map([['spawn', {}]]), async startActivation(spec) {
+    calls.push(spec)
+    return { childId: 'fixture-child', result: Promise.resolve({ stopReason: 'completed',
+      structured: { text: '## 目标\n- 验证旧棋谱\n\n## 已建立事实\n- ' + '模拟摘要。'.repeat(120) } }) }
+  } })
   root.provide('connection', { requestRejection() {} })
   root.provide('workingDirectory', { get: () => home, ensure: async () => home })
   root.provide('sessionProjections', { register: async definition => ({ stateOf: () => definition.init() }) })
@@ -88,6 +95,24 @@ try {
     assert.equal(loader.resolve('lazy').options.config.archiveOld, false)
   }
   await check(base)
+  const panel = async (body = { action: 'state' }, headers = {}, expected = 200) => {
+    const handler = routes.get('/lazy-tools/api/kifu/panel')
+    assert.ok(handler)
+    let status, result
+    await handler({ method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      async *[Symbol.asyncIterator]() { yield JSON.stringify(body) } }, {
+      writeHead(code) { status = code }, end(text) { result = JSON.parse(text) },
+    })
+    assert.equal(status, expected, JSON.stringify(result))
+    return result
+  }
+  await panel({}, { 'sec-fetch-site': 'cross-site' }, 403)
+  await panel({}, { origin: 'https://elsewhere.invalid', host: 'localhost' }, 403)
+  const off = await panel()
+  assert.equal(off.ok, true, JSON.stringify(off))
+  assert.equal(off.canBackfill, false)
+  assert.equal(off.config.autoArchiveBackfill, false)
+  assert.equal(off.fields.some(field => ['graphDir', 'autoBackfill', 'foreignPresets'].includes(field.key)), false)
   await save(['missing'], [], 409)
   await save(['standard'], [])
   await check(bundled)
@@ -119,10 +144,46 @@ try {
   delete standardFiber.restart
   assert.equal(released, true)
   await check(bundled, bundled)
+  const on = await panel()
+  assert.deepEqual(on.activePresets.sort(), ['ptc', 'standard'])
+  assert.equal(on.canBackfill, true)
+  for (const patch of [{ graphDir: home }, { foreignPresets: true }, { retainRatio: 0.7 }, { maxTokens: 1 },
+    { summarizationModel: 'missing-provider' }, { autoArchiveBackfill: 'yes' }]) {
+    assert.equal((await panel({ action: 'save', revision: on.revision, patch })).ok, false)
+  }
+  assert.equal((await panel({ action: 'backfill-subagent', revision: on.revision })).ok, false)
+  const once = { action: 'backfill-subagent', revision: on.revision, confirm: true, summarizationProvider: 'fixture', summarizationModel: 'test' }
+  const empty = await panel(once)
+  assert.equal(empty.ok, true, JSON.stringify(empty))
+  assert.equal(empty.report.dispatched, false)
+  assert.equal(empty.report.due, 0)
+  assert.equal(calls.length, 0)
+  const childKey = {}
+  const child = createScope(root, childKey)
+  await registry.mount(child.ctx, 'lazy-tools-kifu-offline-summary')
+  for (const name of ['structured_output', 'other_child_tool']) {
+    child.ctx.get('tools').register({ name, description: name, parameters: {}, execute: async () => '',
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] } })
+  }
+  assert.deepEqual(child.ctx.get('tools').getAll(childKey).map(tool => tool.name), ['structured_output'])
+  assert.equal(child.ctx.get('tools').get('other_child_tool', childKey), undefined)
+  await child.dispose()
+  const change = { action: 'save', revision: on.revision, patch: { summaryMode: 'rules', firstFoldRatio: 0.37 } }
+  assert.deepEqual(await panel(change), { ok: true })
+  await check(bundled, bundled)
+  assert.equal((await panel(change)).ok, false)
+  assert.equal((await panel(once)).ok, false)
+  assert.equal((await panel()).config.firstFoldRatio, 0.37)
+  assert.equal(loader.resolve('lazy').options.config.archiveOld, false)
+  const saved = createScope(root, {})
+  await registry.mount(saved.ctx, 'ptc')
+  assert.equal(registry.serviceFor(saved, 'compaction').chess.summaryMode, 'rules')
+  await saved.dispose()
   await save(['ptc'], ['standard', 'ptc'])
   await check(base, bundled)
   await loader.update('lazy', { disabled: true })
   await check(base)
+  assert.equal(registry.inspectCompositions().some(row => row.id === 'lazy-tools-kifu-offline-summary'), false, 'unload should retire offline preset')
   await loader.update('lazy', { disabled: false })
   await check(base, bundled)
   await loader.root.update([])
@@ -130,6 +191,64 @@ try {
   await loader.root.update([{ ...lazy, config: { kifuPresets: ['standard'] } }, preset('standard'), preset('ptc')])
   await check(bundled)
   assert.equal(globalThis[Symbol.for('dsh-gokifu.engine')], undefined)
+  const custom = join(home, 'prior-kifu')
+  const prior = join(custom, 'sessions', 'older')
+  mkdirSync(prior, { recursive: true })
+  const path = join(prior, 'graph.json')
+  const data = JSON.stringify({ version: 1, sessionId: 'older', nodes: {}, edges: {}, order: [], foldCount: 2, cwd: 'secret-path' })
+  writeFileSync(path, data)
+  await loader.update('lazy', { config: { ...lazy.config, kifuGraphDir: custom, kifuPresets: ['standard'] } })
+  await check(bundled)
+  const legacy = await panel({ action: 'state', sessionId: 'older' })
+  assert.equal(legacy.latest?.foldCount, 2, JSON.stringify(legacy))
+  assert.equal(legacy.customDir, true)
+  assert.equal(legacy.canBackfill, true)
+  assert.ok(!JSON.stringify(legacy).includes('secret-path'))
+  assert.equal(readFileSync(path, 'utf8'), data)
+  const continued = createScope(root, {})
+  await registry.mount(continued.ctx, 'standard')
+  const current = registry.serviceFor(continued, 'compaction')
+  assert.equal(current.chess.graphDir, custom)
+  assert.equal(current.persist.load({ id: 'older' }).graph.foldCount, 2)
+  const foreign = join(custom, 'sessions', 'foreign')
+  mkdirSync(foreign)
+  writeFileSync(join(foreign, 'graph.json'), data)
+  const blocked = current.persist.load({ id: 'foreign' })
+  assert.equal(blocked.deltaUnreadable, true)
+  assert.equal(current.persist.flush({ id: 'foreign' }, blocked.graph, { full: true }).ok, false)
+  assert.equal(readFileSync(join(foreign, 'graph.json'), 'utf8'), data)
+  const logDir = join(home, 'sessions', '--workspace--', 'session-prior')
+  mkdirSync(logDir, { recursive: true })
+  const log = join(logDir, 'session.v4.jsonl.zstd')
+  const rows = [{ type: 'session', version: 4, id: 'session-prior' }]
+  for (let seq = 1; seq <= 60; seq++) rows.push({ seq, type: seq % 2 ? 'user/message' : 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'private-evidence-' + seq }] } } })
+  writeFileSync(log, zstdCompressSync(Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n')))
+  const stamp = Date.now() - 600000
+  utimesSync(log, stamp / 1000, stamp / 1000)
+  const priorDir = join(custom, 'sessions', 'prior')
+  mkdirSync(priorDir)
+  writeFileSync(join(priorDir, 'graph.json'), JSON.stringify({ version: 1, sessionId: 'prior', cwd: home,
+    rootUserNodeIds: ['n1'], nodes: { n1: { id: 'n1', kind: 'user', seq: 1, text: 'prior', constraints: [], ts: stamp },
+      n2: { id: 'n2', kind: 'agent', seq: 60, text: 'end', ts: stamp } }, edges: {}, order: ['n1', 'n2'],
+    stateIndex: {}, foldMarks: [], createdAt: stamp, updatedAt: stamp }))
+  const report = await panel({ ...once, revision: legacy.revision })
+  assert.equal(report.report?.persisted, true, JSON.stringify(report))
+  assert.equal(report.report.segments, 1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].agentPreset, 'lazy-tools-kifu-offline-summary')
+  assert.equal(calls[0].agentOptions.model, 'test')
+  const updated = await panel({ action: 'state', sessionId: 'prior' })
+  assert.equal(updated.foldMarks[0].trigger, 'archive-offline')
+  assert.ok(!JSON.stringify([report, updated]).includes('private-evidence-'))
+  await continued.dispose()
+  await save([], ['standard'])
+  const disabled = await panel({ action: 'state', sessionId: 'prior' })
+  assert.equal(disabled.canBackfill, false)
+  assert.deepEqual(disabled.activePresets, [])
+  assert.deepEqual(disabled.foldMarks, updated.foldMarks)
+  assert.equal(readFileSync(path, 'utf8'), data)
+  console.log('Kifu panel settings, stale writes, access checks, old records and custom root passed.')
   console.log('DSH opt-in, stale save, retained Agent, multi-preset, disable, reload and cold start passed.')
 } finally {
   await root.fiber.dispose()
