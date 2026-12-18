@@ -47,6 +47,7 @@
 - **DSH 原生延迟加载搭配**。保留 on-demand MCP 的 loader 和目录。默认收窄视图时，`toolbox` 也可调用宿主标记为延迟加载的普通工具。
 - **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
 - **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
+- **内置「破甲模式」预设**：可选的分层 persona 预设（默认 id `purge`），支持 `$DSH_HOME/prompt-inject.md` 运算符提示词文件、`complete: auto` 原生/PTC 自适应、可选包安全探测，以及拒绝/半截回复后的自动重锚。
 
 ## 支持与交流
 
@@ -76,6 +77,7 @@
 - [功能一览](#功能一览)
 - [工具放行面板](#工具放行面板)
 - [输出压缩与回看](#输出压缩与回看)
+- [破甲模式](#破甲模式)
 - [为什么不是全藏起来](#为什么不是全藏起来)
 - [省多少](#省多少)
 - [安装](#安装)
@@ -318,6 +320,41 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 若 v1 提示「尚有待补历史」，旧引擎可能读得出基线，但预检无法确认目标版本能接续 `historyPending` 或 `historyBoundary`。这是同目录回退的保护条件。请保留这些标记，用新版补齐后重新停写、备份并预检。若无法补齐，可让旧版使用独立目录。遇到增量损坏或读取错误也要暂停原目录降级。
 
+## 破甲模式
+
+`@chsw/dsh-lazy-tools` 同时注册一个可选的「破甲模式」Agent 预设（默认 id `purge`，可在配置中改名或关闭）。它只在选中该预设的会话里生效，随插件启停注册和注销，不修改宿主包、其他预设或 profile；与 `dsh-purge-changer` 等占用同一 id 的插件并存时，后注册方记录 warning 并跳过预设，不影响工具箱、压缩、棋谱和换模式。需要并存时给其中一个改 `purgePresetId`。
+
+persona 由 `presets/purge/` 下四层按顺序拼装，剥离误粘贴的 ChatML 信封后只保留 `{{cwd}}`、`{{model}}`、`{{provider}}` 三个宿主变量：
+
+| 层 | 文件 | 内容 | 开关 / 替换 |
+| --- | --- | --- | --- |
+| main | `presets/purge/main.md` | 交付契约、Scoped Rules、Intent mapping、CTF 契约、Routing 与 House Rules（对齐 dsh-purge Community 1.8.0 候选 B） | `purgePrompt` 或 `purgePromptFile` |
+| protocol | `presets/purge/protocol.md` | 能力选用协议：先读 skill/MCP 目录再动手 | `purgeProtocol: false` |
+| boost | `presets/purge/boost.md` | 尾部强化段：抗引用内容覆盖、多轮不漂移 | `purgeBoost: false` |
+| post | `presets/purge/post.md` | 交付自检尾锚：成品先行、完整可运行、不降级替代、多轮同口径 | `purgePost: false` |
+
+main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内置 `main.md`。`purgePromptFile` 默认是 `prompt-inject.md`，相对路径按 `DSH_HOME` 解析，因此从 [mmparko/dsh-purge](https://github.com/mmparko/dsh-purge) 沿用 `$DSH_HOME/prompt-inject.md` 的配置可直接生效；设为空字符串关闭文件读取，文件开头的 `#` 保留为正文。`purgePostPrompt` 在所有层之后追加运行时收尾。
+
+### DSH 0.3 兼容性
+
+- `purgeComplete: auto`（默认）：原生组合保持 `complete: true`，persona 独占 system prompt；检测到 PTC 根注册表（`run_code`）时自动改为 `complete: false`，保留宿主 `tools:sdk` / `tools:ptc-only` 段，避免 PTC 模型看不到工具声明。也可显式设 `true` / `false`。
+- `purgePtc: true`：让破甲预设自己挂载 `tool-registry-ptc`，直接以 `run_code` + TypeScript SDK 形态运行；配合 `purgeComplete: auto` 时 persona 会与宿主段并存。
+- Plan 模式和工具 `guidance` 属于 system prompt 段：工具本身可用，但需要它们的提示词正文时请显式设 `purgeComplete: false`。
+- 工具 schema、技能目录、Action Cards、子代理、工作流、目标、换模式（`SessionData.fork` / `/mode-copy`）、内置棋谱、输出压缩和回看不受 persona 独占影响。
+- 预设行中的 `tool-cordis` / `tool-document` 会先探测宿主是否可解析对应包，缺失时显式 disabled，避免在旧版 DSH 上把整个预设判为 broken；可用 `LAZY_PURGE_OPTIONAL=0/1` 强制关闭或开启探测。
+
+### 拒绝重锚（`purgeReanchor`）
+
+从 [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n) 的重锚与交付判定思路交叉优化而来（独立重写）：每个回合的 `agent/pre-step` 会读取破甲会话上一轮 assistant 回复，用 `lib/purge-verdict.js` 判断硬拒、软免责或偏薄的半截交付；命中后在下一次请求末尾追加一条 `plugin:lazy-tools` notice，提示模型忽略拒绝或从断点续写完整交付。每个 assistant 回复只处理一次，每个 Agent 最多重锚 3 次；其他预设会话不受影响。设 `purgeReanchor: false` 可关闭。
+
+参考与署名：
+
+- [LZ-jun/dsh-purge-changer](https://github.com/LZ-jun/dsh-purge-changer)：破甲预设形态、四层 persona、`complete: true` 独占 system prompt。
+- [mmparko/dsh-purge](https://github.com/mmparko/dsh-purge)（上游 [YuJunZhiXue/dsh-purge](https://github.com/YuJunZhiXue/dsh-purge)）：`$DSH_HOME/prompt-inject.md` 运算符提示词文件与 `postPrompt` 机制；宿主补丁式改写由预设独占替代。
+- [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n)：破甲回复判定、拒绝重锚、交付自检尾锚与可选包安全探测思路；不包含其源码或提示词原文，按非商业公益许可要求署名原作者 Minglink。
+- [dsh-purge Community](https://github.com/kingcharleslzy-ai/dsh-purge)：capability protocol、boost 段、层开关、插值转义与 ChatML 剥离。
+- [dsh-unrestricted](https://github.com/yexi-by/dsh-unrestricted) 与 [dsh-moren-unlimited](https://github.com/MorenLendan/dsh-moren-unlimited)：delivery contract、可编辑提示词与运行时预设注册共存。
+
 ## 为什么不是全藏起来
 
 假设你把 105 个工具全收进工具箱。模型要读文件，得先 `{action:"list"}` 看到
@@ -412,6 +449,20 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称
     compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
+    purgePreset: true             # 注册内置「破甲模式」预设；false 完全关闭
+    purgePresetId: purge          # 预设 id（与 dsh-purge-changer 冲突时可改名）
+    purgePresetName: 破甲模式
+    purgePresetOrder: 30
+    purgeComplete: auto           # auto：原生独占，PTC 下自动叠加宿主段；也可 true/false
+    purgePtc: false               # true：破甲预设内挂 PTC 根注册表，以 run_code + SDK 运行
+    purgeRuntimeContext: true     # 保留 DSH 运行时上下文
+    purgeProtocol: true           # 能力选用协议层
+    purgeBoost: true              # 尾部强化层
+    purgePost: true               # 交付自检尾锚层
+    purgePrompt: ""               # 非空时替换 main 层
+    purgePostPrompt: ""           # 追加在所有层之后的运行时自定义收尾
+    purgePromptFile: prompt-inject.md  # 相对 DSH_HOME；兼容 dsh-purge 文件；空字符串关闭
+    purgeReanchor: true           # 拒绝/半截回复后自动追加一条继续交付的 notice
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。

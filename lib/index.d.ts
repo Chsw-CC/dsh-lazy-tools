@@ -51,6 +51,45 @@ export interface Config {
   archiveOld?: boolean
   /** Let the context menu switch to the copied Session after success (default true). */
   openNew?: boolean
+  /** Register the bundled purge Agent preset (default true). */
+  purgePreset?: boolean
+  /** Preset id for the bundled purge mode (default "purge"). */
+  purgePresetId?: string
+  /** Display name for the bundled purge mode (default "破甲模式"). */
+  purgePresetName?: string
+  /** Preset roster order (default 30). */
+  purgePresetOrder?: number
+  /**
+   * Make the purge persona the sole system-prompt section. `auto` (default) keeps
+   * complete isolation in native compositions and disables it under a PTC root so
+   * `tools:sdk` and `tools:ptc-only` remain visible.
+   */
+  purgeComplete?: boolean | 'auto'
+  /**
+   * Mount the DSH 0.3 PTC root inside the purge preset, exposing `run_code` with
+   * the generated TypeScript SDK instead of direct tool entries (default false).
+   */
+  purgePtc?: boolean
+  /** Keep DSH runtime-context snapshots in the purge preset (default true). */
+  purgeRuntimeContext?: boolean
+  /** Include the bundled capability protocol layer (default true). */
+  purgeProtocol?: boolean
+  /** Include the bundled boost layer (default true). */
+  purgeBoost?: boolean
+  /** Include the bundled post layer (default true). */
+  purgePost?: boolean
+  /** Replace the main layer with custom text when non-empty. */
+  purgePrompt?: string
+  /** Append a runtime tail after all shipped layers when non-empty. */
+  purgePostPrompt?: string
+  /**
+   * Operator prompt file used as the main layer when `purgePrompt` is empty.
+   * Relative paths resolve under DSH_HOME (default "prompt-inject.md"); an empty
+   * string disables it.
+   */
+  purgePromptFile?: string
+  /** Append a re-anchor notice after a purge-mode refusal or thin partial reply (default true). */
+  purgeReanchor?: boolean
 }
 
 export declare const Config: unknown

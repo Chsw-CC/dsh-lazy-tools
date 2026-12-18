@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.13.0
+
+- Bundle the 「破甲模式」 Agent preset (`purge`) with layered persona files under `presets/purge/`, live registration through `agentPresets.register()`, duplicate-id isolation, `purgePrompt` / `purgePostPrompt` / `purgePromptFile` overrides and prompt-variable escaping. The main layer defaults to `$DSH_HOME/prompt-inject.md` when present, matching dsh-purge's operator prompt workflow.
+- Cross-optimize the purge runtime with [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n): add the independent `lib/purge-verdict.js` refusal/fallback/thin-delivery classifier, opt-in `purgeReanchor` (`agent/pre-step` notice after a hard refusal or partial refusal, scoped to purge sessions, deduplicated and capped), a delivery self-check tail layer in `post.md`, and optional-package probing for `tool-cordis` / `tool-document` rows so older DSH hosts do not mark the preset broken. Attribution is recorded in README, `presets/purge/NOTICE.md` and the panel About page.
+- Keep `purgeComplete: auto` for DSH 0.3: native compositions keep the complete-persona isolation, while a PTC root automatically joins the host sections so `tools:sdk` and `tools:ptc-only` stay visible. `purgePtc` can mount `tool-registry-ptc` inside the preset. Plan mode and tool guidance sections require an explicit `purgeComplete: false` when their prompt text is needed.
+- Verify the release candidate against DSH `0.3.0-rc.4` with the full test suite and integration checks; existing 0.2.2 / 0.3.0 rc.1 / rc.3 CI coverage remains unchanged.
+
 ## 1.12.0
 
 - Keep `save_token_expand` direct by default. Recover a clipped single-tool schema with `query:"page"`, checking current visibility and a SHA-256 digest on continuation. Show runtime migration guidance and clarify when saved eager choices apply (#13).
