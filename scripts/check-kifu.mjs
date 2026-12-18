@@ -60,7 +60,7 @@ try {
   const configured = { ...member, config: { threshold: 0.81 } }
   assert.deepEqual(applyGroup({ config: [configured, ...companions] }).plugins[0].config,
     [{ ...configured, name: bundled }, ...companions])
-  const lazy = { id: 'lazy', name: '@chsw/dsh-lazy-tools', config: { archiveOld: false } }
+  const lazy = { id: 'lazy', name: '@chsw/dsh-lazy-tools', config: { archiveOld: false, purgePreset: false } }
   await loader.root.update([standard, preset('ptc'), lazy])
   await loader.await()
   async function check(expected, ptc = base) {
@@ -127,7 +127,7 @@ try {
   await check(base, bundled)
   await loader.root.update([])
   await loader.await()
-  await loader.root.update([{ ...lazy, config: { kifuPresets: ['standard'] } }, preset('standard'), preset('ptc')])
+  await loader.root.update([{ ...lazy, config: { kifuPresets: ['standard'], purgePreset: false } }, preset('standard'), preset('ptc')])
   await check(bundled)
   assert.equal(globalThis[Symbol.for('dsh-gokifu.engine')], undefined)
   console.log('DSH opt-in, stale save, retained Agent, multi-preset, disable, reload and cold start passed.')

@@ -1,7 +1,7 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "1.12.0",
-  "description": "按需收纳工具，精简命令输出并回看原文，支持带历史换模式及按模式开启内置棋谱压缩。",
+  "version": "1.13.0",
+  "description": "按需收纳工具，精简命令输出并回看原文，支持带历史换模式、按模式开启内置棋谱压缩，并内置可配置的「破甲模式」预设与拒绝重锚。",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -13,7 +13,11 @@
     "tokens",
     "lazy",
     "toolbox",
-    "skills"
+    "skills",
+    "ptc",
+    "purge",
+    "preset",
+    "破甲"
   ],
   "exports": {
     ".": {
@@ -28,6 +32,7 @@
   },
   "files": [
     "lib",
+    "presets",
     "assets",
     "compact/LICENSE",
     "compact/src/engine.mjs",
@@ -42,6 +47,7 @@
     "test:cards": "node scripts/check-action-cards.mjs",
     "test:discovery": "node scripts/check-discovery.mjs",
     "test:mode-copy": "bun test tests/mode-copy.test.mjs tests/mode-menu.test.mjs",
+    "test:purge": "bun test tests/purge-preset.test.mjs tests/purge-reanchor.test.mjs",
     "test:registry": "node scripts/check-registry.mjs",
     "test:compression": "node scripts/check-compression.mjs",
     "test:kifu": "node scripts/check-kifu.mjs",
