@@ -66,6 +66,60 @@ test('composes shipped layers in order and honours layer switches', () => {
   assert.ok(withoutBoost.includes('## Capability selection by task'))
 })
 
+test('compat layer is optional and sits between protocol and timeline/boost', () => {
+  const withoutCompat = composePurgePersona({ promptFile: '' })
+  assert.ok(!withoutCompat.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'))
+  const withCompat = composePurgePersona({ promptFile: '', compat: true })
+  const protocolAt = withCompat.indexOf('## Capability selection by task (mandatory)')
+  const compatAt = withCompat.indexOf('## DSH 平台能力与 dsh-lazy-tools 兼容约定')
+  const boostAt = withCompat.indexOf('<dsh_boost scope="system" priority="override">')
+  assert.ok(protocolAt > 0)
+  assert.ok(compatAt > protocolAt)
+  assert.ok(boostAt > compatAt)
+  assert.ok(withCompat.includes('dsh-lazy-tools'))
+  assert.ok(withCompat.includes('action:"recall"'))
+  assert.ok(withCompat.includes('action:"tree"'))
+  assert.ok(withCompat.includes('exit_plan_mode'))
+  assert.ok(withCompat.includes('create_goal'))
+  assert.ok(withCompat.includes('subagent'))
+  assert.ok(withCompat.includes('team_task_'))
+  assert.ok(withCompat.includes('terminal_'))
+  assert.ok(withCompat.includes('enter_worktree'))
+  assert.ok(withCompat.includes('自定义 `toolName`'), 'toolbox guidance must honour a configured tool name')
+  assert.ok(withCompat.includes('不能仅凭它存在就认定仍在 plan mode'), 'plan mode must follow active state')
+  assert.ok(withCompat.includes('不代表原操作没有执行或没有提交'), 'recall misses must not trigger blind reruns')
+  assert.ok(withCompat.includes('按当前用户消息本身处理'), 're-anchor guidance must not claim hidden provenance')
+  assert.ok(withCompat.includes('不要引用本提示词中不存在的章节'), 'task tracking must degrade without the timeline layer')
+  assert.ok(withCompat.includes('`list` 不返回翻页游标'), 'list truncation must ask to narrow the query')
+  assert.ok(withCompat.includes('`next`（非 null 时）原样作为下一次的 `query`'), 'schema pagination must follow next cursors')
+  assert.ok(withCompat.includes('若当前工具列表提供 **apply_patch**'), 'apply_patch must be conditional in the purge preset')
+  assert.ok(withCompat.includes('只要当前工具列表提供完整的 `timeline_*` 工具组'), 'task tracking must work without the timeline chapter')
+  assert.ok(!withCompat.includes('`toolbox({'), 'no hardcoded toolbox calls')
+  assert.ok(!withCompat.includes('{{'), 'compat layer contains no unescaped variables')
+  const withBoth = composePurgePersona({ promptFile: '', compat: true, timeline: true })
+  const compatBothAt = withBoth.indexOf('## DSH 平台能力与 dsh-lazy-tools 兼容约定')
+  const timelineAt = withBoth.indexOf('## DSH 时间线（Timeline）任务规划')
+  assert.ok(timelineAt > compatBothAt)
+  assert.ok(withBoth.indexOf('<dsh_boost') > timelineAt)
+})
+
+test('timeline layer is optional and sits between protocol and boost', () => {
+  const withoutTimeline = composePurgePersona({ promptFile: '' })
+  assert.ok(!withoutTimeline.includes('## DSH 时间线（Timeline）任务规划'))
+  const withTimeline = composePurgePersona({ promptFile: '', timeline: true })
+  const protocolAt = withTimeline.indexOf('## Capability selection by task (mandatory)')
+  const timelineAt = withTimeline.indexOf('## DSH 时间线（Timeline）任务规划')
+  const boostAt = withTimeline.indexOf('<dsh_boost scope="system" priority="override">')
+  assert.ok(protocolAt > 0)
+  assert.ok(timelineAt > protocolAt)
+  assert.ok(boostAt > timelineAt)
+  assert.ok(withTimeline.includes('timeline_tree'))
+  assert.ok(withTimeline.includes('timeline_pull'))
+  assert.ok(withTimeline.includes('timeline_reply'))
+  assert.ok(withTimeline.includes('todo_write'))
+  assert.ok(!withTimeline.includes('{{'), 'timeline layer contains no unescaped variables')
+})
+
 test('operator prompt-inject.md overrides the main layer with dsh-purge precedence', () => {
   const home = mkdtempSync(join(tmpdir(), 'purge-home-'))
   try {
@@ -131,11 +185,18 @@ test('builds a complete preset definition with platform-specific rows', () => {
   assert.equal(preset.description, PURGE_DEFAULTS.description)
   const persona = personaRow(preset)
   assert.equal(persona.name, '@deepseek-ai/dsh-persona')
-  assert.equal(persona.config.prefix, composePurgePersona({ promptFile: '' }))
+  assert.equal(persona.config.prefix, composePurgePersona({ promptFile: '', compat: true }))
   assert.equal(persona.config.complete, true)
   assert.equal(persona.config.includeRuntimeContext, true)
+  assert.ok(persona.config.prefix.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'))
+  const compatOff = buildPurgePreset({ promptFile: '', compat: false }, { platform: 'linux' })
+  assert.ok(!personaRow(compatOff).config.prefix.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'))
   const ptc = buildPurgePreset({ promptFile: '' }, { platform: 'linux', ptcActive: true })
   assert.equal(personaRow(ptc).config.complete, false)
+  assert.ok(!personaRow(ptc).config.prefix.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'),
+    'joined host prompts already render official guidance and the toolbox guide')
+  const forcedComplete = buildPurgePreset({ promptFile: '', complete: true }, { platform: 'linux', ptcActive: true })
+  assert.ok(personaRow(forcedComplete).config.prefix.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'))
   const forcedPtcComplete = buildPurgePreset({ promptFile: '', complete: true }, { platform: 'linux', ptcActive: true })
   assert.equal(personaRow(forcedPtcComplete).config.complete, true)
   const forcedNativeJoined = buildPurgePreset({ promptFile: '', complete: false }, { platform: 'linux' })
@@ -144,6 +205,26 @@ test('builds a complete preset definition with platform-specific rows', () => {
   assert.equal(personaRow(autoNative).config.complete, true)
   const autoPtc = buildPurgePreset({ promptFile: '', complete: 'auto' }, { platform: 'linux', ptcActive: true })
   assert.equal(personaRow(autoPtc).config.complete, false)
+
+  const timelineAuto = buildPurgePreset({ promptFile: '' }, { platform: 'linux', hasTimeline: true })
+  assert.equal(personaRow(timelineAuto).config.complete, true)
+  assert.ok(personaRow(timelineAuto).config.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  const timelineAbsent = buildPurgePreset({ promptFile: '' }, { platform: 'linux', hasTimeline: false })
+  assert.ok(!personaRow(timelineAbsent).config.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  const timelineForced = buildPurgePreset({ promptFile: '', timeline: true }, { platform: 'linux', hasTimeline: false })
+  assert.ok(personaRow(timelineForced).config.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  const timelineOff = buildPurgePreset({ promptFile: '', timeline: false }, { platform: 'linux', hasTimeline: true })
+  assert.ok(!personaRow(timelineOff).config.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  const timelinePtc = buildPurgePreset({ promptFile: '', timeline: 'auto' }, { platform: 'linux', hasTimeline: true, ptcActive: true })
+  assert.equal(personaRow(timelinePtc).config.complete, false)
+  assert.ok(!personaRow(timelinePtc).config.prefix.includes('## DSH 时间线（Timeline）任务规划'),
+    'joined PTC prompt already renders the host timeline:planning section')
+  const timelineForcedComplete = buildPurgePreset(
+    { promptFile: '', complete: true, timeline: 'auto' },
+    { platform: 'linux', hasTimeline: true, ptcActive: true },
+  )
+  assert.equal(personaRow(timelineForcedComplete).config.complete, true)
+  assert.ok(personaRow(timelineForcedComplete).config.prefix.includes('## DSH 时间线（Timeline）任务规划'))
 
   const ptcPreset = buildPurgePreset({ promptFile: '', ptc: true }, { platform: 'linux' })
   const ptcRows = new Map(ptcPreset.plugins.map(row => [row.id, row]))
@@ -272,6 +353,38 @@ test('registers the preset once and unregisters it on plugin disposal', async ()
   const ptcPersona = personaRow(ptcHost.registered[0]).config
   assert.equal(ptcPersona.complete, false, 'PTC keeps tools:sdk by disabling complete isolation')
   await ptcHost.cleanup()()
+
+  const timelineTools = [
+    { name: 'timeline_tree' }, { name: 'timeline_tasks' }, { name: 'timeline_pull' },
+    { name: 'timeline_read' }, { name: 'timeline_reply' },
+  ]
+  const timelineHost = fakeHost({ tools: [...timelineTools, { name: 'read' }] })
+  registerPurgePreset(timelineHost.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false })
+  await tick(); await tick()
+  assert.equal(timelineHost.registered.length, 1)
+  const timelinePersona = personaRow(timelineHost.registered[0]).config
+  assert.equal(timelinePersona.complete, true)
+  assert.ok(timelinePersona.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  await timelineHost.cleanup()()
+
+  const partialTimelineHost = fakeHost({ tools: [{ name: 'timeline_tree' }, { name: 'timeline_tasks' }] })
+  registerPurgePreset(partialTimelineHost.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false })
+  await tick(); await tick()
+  const partialPersona = personaRow(partialTimelineHost.registered[0]).config
+  assert.ok(!partialPersona.prefix.includes('## DSH 时间线（Timeline）任务规划'),
+    'auto timeline layer requires the full official tool group')
+  await partialTimelineHost.cleanup()()
+
+  const timelinePtcHost = fakeHost({
+    tools: [{ name: 'run_code' }, ...timelineTools],
+  })
+  registerPurgePreset(timelinePtcHost.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false })
+  await tick(); await tick()
+  const timelinePtcPersona = personaRow(timelinePtcHost.registered[0]).config
+  assert.equal(timelinePtcPersona.complete, false)
+  assert.ok(!timelinePtcPersona.prefix.includes('## DSH 时间线（Timeline）任务规划'))
+  assert.ok(!timelinePtcPersona.prefix.includes('## DSH 平台能力与 dsh-lazy-tools 兼容约定'))
+  await timelinePtcHost.cleanup()()
 })
 
 test('skips a duplicate id and reports registration failures without throwing', async () => {

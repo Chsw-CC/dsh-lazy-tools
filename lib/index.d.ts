@@ -90,6 +90,21 @@ export interface Config {
   purgePromptFile?: string
   /** Append a re-anchor notice after a purge-mode refusal or thin partial reply (default true). */
   purgeReanchor?: boolean
+  /**
+   * Adapt DSH Timeline for the purge preset. `auto` (default) appends the
+   * bundled Timeline layer to the sole persona only when complete isolation is
+   * active and Timeline tools are detected; joined host prompts already show
+   * DSH's own timeline:planning section. `true` forces the layer under complete
+   * isolation even if detection missed; `false` disables the compensation layer.
+   */
+  purgeTimeline?: boolean | 'auto'
+  /**
+   * Append the bundled DSH platform and dsh-lazy-tools compatibility layer while
+   * complete persona isolation hides official tool guidance and this plugin's
+   * toolbox guide (default true). Has no effect in joined prompts
+   * (`purgeComplete: false` / PTC auto), where the host sections are visible.
+   */
+  purgeCompat?: boolean
 }
 
 export declare const Config: unknown
