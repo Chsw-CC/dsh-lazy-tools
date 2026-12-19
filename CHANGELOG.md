@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.0
+
+- Adapt the purge preset to all DSH official plugin features and every dsh-lazy-tools feature while `complete: true` hides ordinary prompt sections. Add `presets/purge/compat.md` (default `purgeCompat: true`) covering file/search/shell guidance (read/glob/grep/edit, conditional apply_patch when the tool is registered, exit-code checks), background jobs and persistent terminals, AGENTS.md/CLAUDE.md conventions, the plugin's own toolbox list/schema/call/tree/skill/plugins actions, output-compression recall IDs, `purge-reanchor` notices, Plan mode read-only policy and `exit_plan_mode`, Goals, Todo/Timeline choice, native `skill` and action cards, `ask_user_question`, schedule, `present`/`document_*`, web/MCP untrusted-data rules, subagent/workflow/team task board, worktree tools, and official experimental extensions (forge, session query, ralph, UI/background bundles).
+- Keep joined prompts (`purgeComplete: false` or PTC auto) free of the compatibility layer because the host already renders its official guidance and the plugin's toolbox guide; `purgeCompat: false` disables the layer explicitly. Dynamic contexts (approval, sandbox, skill catalog, subagent/timeline state) and tools remain host-managed.
+- Harden the guidance from review: use the configured toolbox entry name (or point to the actual tool list entry), base Plan mode state on current host notices/tool results rather than `exit_plan_mode` presence, require checking side effects before retrying after a recall miss, treat `[lazy-tools:purge-reanchor]` as a normal user-role continuation instruction without assuming hidden provenance metadata, correct `list`/`schema`/`tree` pagination (narrow `list` queries, follow schema `next` cursors, copy `tree` Next query), make `apply_patch` conditional on registration, and only auto-enable the Timeline layer when the full `timeline_*` tool group is visible; the compat layer keeps task-tree tracking when the Timeline chapter is omitted and reports only genuinely missing tool capabilities.
+- Add tests for compat layer ordering, complete/PTC gating, component coverage, configured toolbox wording and config defaults; update README, NOTICE and package/client version to 2.2.0.
+
+## 2.1.0
+
+- Adapt the purge preset for DSH Timeline (`@deepseek-ai/dsh-timeline`). When Timeline is active and the purge persona uses `complete: true` (sole system prompt section), DSH hides its `timeline:planning` guidance section while keeping Timeline tools and required plan/maintenance contexts; the new `presets/purge/timeline.md` layer restores the task-tree, checkpoint, `timeline_pull`, discussion, priority and worker-reporting conventions, and notes that Timeline replaces Todo by default (restricting `todo_write` when `allowTodo` is false).
+- Add `purgeTimeline: 'auto' | boolean` (default `auto`): `auto` appends the Timeline layer only under complete isolation and when Timeline tools (`timeline_tree` / `timeline_tasks`) are detected; joined prompts (`complete: false` or PTC) already render DSH's `timeline:planning` and skip the compensation layer. `true` forces it under complete isolation, `false` disables it.
+- Add tests for layer ordering, auto/PTC/forced/disabled detection and preset registration with Timeline tools; document Timeline adaptation and attribution.
+
 ## 2.0.0
 
 - Whole-plugin audit release after the 2.0 review pass; no breaking API changes to existing toolbox, compression, mode-copy or kifu settings.

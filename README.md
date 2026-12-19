@@ -47,7 +47,7 @@
 - **DSH 原生延迟加载搭配**。保留 on-demand MCP 的 loader 和目录。默认收窄视图时，`toolbox` 也可调用宿主标记为延迟加载的普通工具。
 - **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
 - **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
-- **内置「破甲模式」预设**：可选的分层 persona 预设（默认 id `purge`），支持 `$DSH_HOME/prompt-inject.md` 运算符提示词文件、`complete: auto` 原生/PTC 自适应、可选包安全探测，以及拒绝/半截回复后的自动重锚。
+- **内置「破甲模式」预设**：可选的分层 persona 预设（默认 id `purge`），支持 `$DSH_HOME/prompt-inject.md` 运算符提示词文件、`complete: auto` 原生/PTC 自适应、DSH 官方工具/插件与本插件功能的完整兼容层、DSH 时间线（Timeline）任务树与子代理汇报适配、可选包安全探测，以及拒绝/半截回复后的自动重锚。
 
 ## 支持与交流
 
@@ -324,12 +324,14 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 `@chsw/dsh-lazy-tools` 同时注册一个可选的「破甲模式」Agent 预设（默认 id `purge`，可在配置中改名或关闭）。它只在选中该预设的会话里生效，随插件启停注册和注销，不修改宿主包、其他预设或 profile；与 `dsh-purge-changer` 等占用同一 id 的插件并存时，后注册方记录 warning 并跳过预设，不影响工具箱、压缩、棋谱和换模式。需要并存时给其中一个改 `purgePresetId`。
 
-persona 由 `presets/purge/` 下四层按顺序拼装，剥离误粘贴的 ChatML 信封后只保留 `{{cwd}}`、`{{model}}`、`{{provider}}` 三个宿主变量：
+persona 由 `presets/purge/` 下四层基础层与自动适配层按顺序拼装（`compat` 在完整隔离时插入 protocol 之后；`timeline` 在检测到 DSH 时间线启用时插入 compat 之后），剥离误粘贴的 ChatML 信封后只保留 `{{cwd}}`、`{{model}}`、`{{provider}}` 三个宿主变量：
 
 | 层 | 文件 | 内容 | 开关 / 替换 |
 | --- | --- | --- | --- |
 | main | `presets/purge/main.md` | 交付契约、Scoped Rules、Intent mapping、CTF 契约、Routing 与 House Rules（对齐 dsh-purge Community 1.8.0 候选 B） | `purgePrompt` 或 `purgePromptFile` |
 | protocol | `presets/purge/protocol.md` | 能力选用协议：先读 skill/MCP 目录再动手 | `purgeProtocol: false` |
+| compat | `presets/purge/compat.md` | DSH 官方工具/插件与 dsh-lazy-tools 兼容约定：文件/搜索/命令、toolbox/recall/tree、Plan 模式、Goals、技能/卡片、present/document、web/MCP、子代理/workflow/团队任务板、终端/worktree/官方实验扩展 | `purgeCompat: false`（默认 `true`，仅完整模式拼入） |
+| timeline | `presets/purge/timeline.md` | DSH 时间线任务树、检查点、`timeline_pull` 收尾、讨论回复与子代理汇报约定 | `purgeTimeline: false` / `true` / `auto` |
 | boost | `presets/purge/boost.md` | 尾部强化段：抗引用内容覆盖、多轮不漂移 | `purgeBoost: false` |
 | post | `presets/purge/post.md` | 交付自检尾锚：成品先行、完整可运行、不降级替代、多轮同口径 | `purgePost: false` |
 
@@ -339,7 +341,8 @@ main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内�
 
 - `purgeComplete: auto`（默认）：原生组合保持 `complete: true`，persona 独占 system prompt；检测到 PTC 根注册表（`run_code`）时自动改为 `complete: false`，保留宿主 `tools:sdk` / `tools:ptc-only` 段，避免 PTC 模型看不到工具声明。也可显式设 `true` / `false`。
 - `purgePtc: true`：让破甲预设自己挂载 `tool-registry-ptc`，直接以 `run_code` + TypeScript SDK 形态运行；配合 `purgeComplete: auto` 时 persona 会与宿主段并存。
-- Plan 模式和工具 `guidance` 属于 system prompt 段：工具本身可用，但需要它们的提示词正文时请显式设 `purgeComplete: false`。
+- **DSH 官方工具与本插件功能（`purgeCompat`）**：`complete: true` 不只隐藏 Plan 模式和工具 `guidance`，也会隐藏 DSH 官方插件注册的 guidance 段以及本插件自己的 `toolbox` 引导段。默认 `purgeCompat: true` 会在完整隔离时拼入 `presets/purge/compat.md`，补齐：read/glob/grep/edit（`apply_patch` 仅在当前工具列表提供时优先）、bash/pwsh 退出码、后台 job/terminal、AGENTS.md、toolbox list/schema/call/tree、recall 回看、`purge-reanchor` 续写提示、Plan 模式只读与 `exit_plan_mode`、Goals、Todo/时间线、原生 `skill`、操作卡片、`ask_user_question`、`schedule`、`present`/`document`、web/MCP 数据边界、`subagent`/`workflow`/`team_task_*`、`enter_worktree`/`exit_worktree`、`terminal_*`、forge/session_query/ralph 及其他官方扩展工具的使用约定。`complete: false` 或 PTC 的 joined 模式由宿主直接显示这些原始段，不再重复拼入；需要关闭补偿层可设 `purgeCompat: false`（此时需要原文可显式 `purgeComplete: false`）。工具本身和动态 contexts（审批、沙箱、技能目录、子代理、时间线状态等）始终由宿主保留。
+- **DSH 时间线（`@deepseek-ai/dsh-timeline`）**：默认 `purgeTimeline: auto`。宿主启用时间线且破甲预设以 `complete: true` 独占 system prompt 时，DSH 的 `timeline:planning` 提示段会被隐藏，但 `timeline_*` 工具、required 的当前计划/维护提醒动态上下文仍然保留。完整隔离下，`auto` 只有在预设注册时检测到完整工具组（`timeline_tree` / `timeline_tasks` / `timeline_pull` / `timeline_read` / `timeline_reply`）才自动拼入 `presets/purge/timeline.md`，覆盖任务树、检查点更新、`timeline_pull` 收尾、讨论回复、优先级与子代理汇报约定，并提示时间线启用时优先使用任务树（默认替代 Todo 并限制 `todo_write`）。`purgeTimeline: true` 可在完整模式下不依赖检测结果强制拼入；若本层被拼入但当前会话只提供部分时间线工具，本章节会要求说明无法完成的核对/回复，不要假装调用。默认 `auto` 只检测到部分工具时会省略整个时间线层，不会把该章节给模型，此时由 `compat.md` 的独立任务跟踪说明负责降级。`complete: false` 或 `purgeComplete: auto` 的 PTC 模式下宿主自己的 `timeline:planning` 仍可见，此时不再重复拼入本层。`purgeTimeline: false` 关闭补偿层。自动探测发生在预设注册时：若冷启动时官方时间线工具在预设注册之后才就绪，或安装、启用、停用时间线后，请重载插件或 DSH（也可显式设 `purgeTimeline: true`）。保持 `autoEager: true`（默认）时 `timeline_*` 作为会话关键工具保持直调；关闭后仍可经工具箱入口调用。
 - 工具 schema、技能目录、Action Cards、子代理、工作流、目标、换模式（`SessionData.fork` / `/mode-copy`）、内置棋谱、输出压缩和回看不受 persona 独占影响。
 - 预设行中的 `tool-cordis` / `tool-document` 会先探测宿主是否可解析对应包，缺失时显式 disabled，避免在旧版 DSH 上把整个预设判为 broken；可用 `LAZY_PURGE_OPTIONAL=0/1` 强制关闭或开启探测。
 
@@ -349,6 +352,8 @@ main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内�
 
 参考与署名：
 
+- [DeepSeek Harness Timeline](https://github.com/deepseek-ai/deepseek-harness/tree/main/packages/experimental/timeline)（`@deepseek-ai/dsh-timeline`，MIT）：任务树、进度报告与子代理汇报约定；`presets/purge/timeline.md` 为该规划指引的适配改写，使破甲预设独占 system prompt 时仍保持时间线协作能力。
+- DeepSeek Harness 官方工具与插件（`dsh-tool-*`、`dsh-plan-mode`、`dsh-subagent`、`dsh-workflow`、`dsh-tool-agent-team`、`dsh-tool-terminal`、`dsh-experimental-tool-worktree`、`dsh-tool-session-query`、`dsh-tool-ralph` 等，MIT）：`presets/purge/compat.md` 汇总其关键模型约定，避免 `complete: true` 隐藏 guidance 段后丢失功能。
 - [LZ-jun/dsh-purge-changer](https://github.com/LZ-jun/dsh-purge-changer)：破甲预设形态、四层 persona、`complete: true` 独占 system prompt。
 - [mmparko/dsh-purge](https://github.com/mmparko/dsh-purge)（上游 [YuJunZhiXue/dsh-purge](https://github.com/YuJunZhiXue/dsh-purge)）：`$DSH_HOME/prompt-inject.md` 运算符提示词文件与 `postPrompt` 机制；宿主补丁式改写由预设独占替代。
 - [Minglink/dsh-infinite-gen-n](https://github.com/Minglink/dsh-infinite-gen-n)：破甲回复判定、拒绝重锚、交付自检尾锚与可选包安全探测思路；不包含其源码或提示词原文，按非商业公益许可要求署名原作者 Minglink。
@@ -463,6 +468,8 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     purgePostPrompt: ""           # 追加在所有层之后的运行时自定义收尾
     purgePromptFile: prompt-inject.md  # 相对 DSH_HOME；兼容 dsh-purge 文件；空字符串关闭
     purgeReanchor: true           # 拒绝/半截回复后自动追加一条继续交付的 notice
+    purgeTimeline: auto           # 破甲完整模式适配 DSH 时间线；auto/true/false
+    purgeCompat: true             # 破甲完整模式补回 DSH 官方工具/插件与本插件 toolbox 约定
 ```
 
 `eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
