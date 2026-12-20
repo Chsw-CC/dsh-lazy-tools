@@ -91,6 +91,7 @@ test('leaves truncated, unterminated and unexpected structures unchanged', () =>
     sdk.replace('interface ToolOutputMap {\n', 'interface ToolOutputMap { trailing\n'),
     sdk.slice(0, sdk.indexOf('declare const tools: {') + 'declare const tools: {'.length),
     sdk.slice(0, sdk.indexOf('interface ToolArgsMap {') + 'interface ToolArgsMap {'.length + 10),
+    sdk.replace('  nested: { a: { b: { c: string } } };', '  nested: [string;'),
     'prefix interface ToolOutputMap {\n  a: { b: string };\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare const tools: {\n}\n',
     '',
     'no interfaces here',
@@ -104,6 +105,8 @@ test('leaves truncated, unterminated and unexpected structures unchanged', () =>
   assert.deepEqual(foldToolOutputMap(undefined), {
     changed: false, text: '', beforeChars: 0, afterChars: 0, savedChars: 0,
   })
+  const tuples = sdk.replace('  nested: { a: { b: { c: string } } };', '  nested: [string, { c: number }];')
+  assert.equal(foldToolOutputMap(tuples).changed, true, 'valid tuple types still fold')
 })
 
 test('dry mode counts potential savings without returning a modified presentation', () => {

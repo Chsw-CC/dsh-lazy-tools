@@ -6,6 +6,7 @@
 - Add opt-in `adaptive` resident tuning. Scan recent local session logs, including `toolbox` call targets and PTC `tool/ptc-dispatch` sub-calls deduplicated by subCallId, and apply a 7-day hot / 30-day idle dual-window policy per working directory. Promotions persist in a separate, clearable overlay file (`plugins-data/dsh-lazy-tools/adaptive.json`) and only apply to new sessions from a frozen snapshot; manual rules and protection win. Default off and dry run; shows candidates, reasons and thresholds in the tool-call tab with rescan/clear actions. Implements #20.
 - Bound the scan by file count and byte size, tolerate corrupt zstd frames and partial lines, and fall back safely on a corrupt profile cache.
 - Harden the review pass: validate stored project records, keep previous overlays for projects a scan could not see, preserve last-call lookback for a long `demoteIdleDays`, honour `neverPromote` for cached promotions, let manual lazy rules win, count PTC `toolbox` targets, keep valid zstd prefixes, require complete `ToolArgsMap`/`tools` blocks before folding, and gate the adaptive panel endpoint on `adaptive.enabled`.
+- Harden the second review pass: filter stale logs before the file budget and sort newer first, protect partially scanned projects from idle demotion, keep active promotions before new candidates under `maxPromoted`, re-read the shared profile before merging, refuse to overwrite an unreadable cache, bound decompressed output, and validate all delimiter pairs before folding.
 
 ## 2.2.0
 

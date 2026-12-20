@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
@@ -131,6 +131,27 @@ test('a corrupt frame after valid frames still decodes the valid prefix', async 
   assert.ok(scan.error)
 })
 
+test('output budget stops a high-ratio decompression instead of materialising it', async () => {
+  const big = zstdCompressSync(Buffer.from('x'.repeat(10_000)))
+  const decoded = await decodeSessionLog(big, { maxOutputBytes: 100 })
+  assert.equal(decoded.oversized, true)
+  assert.equal(decoded.text, '')
+})
+
+test('the file limit is applied after filtering stale logs and prefers newer logs', async () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    const oldPath = putSession(home, 'a-old', 's1', [sessionHeader('s1', 'C:/old', now), toolCall(now - DAY, 'read')])
+    utimesSync(oldPath, new Date(now - 100 * DAY), new Date(now - 100 * DAY))
+    putSession(home, 'z-new', 's2', [sessionHeader('s2', 'C:/new', now), toolCall(now - DAY, 'read')])
+    const result = await scanAdaptiveHistory({ home, now, maxFiles: 1 })
+    assert.equal(result.files, 1)
+    assert.ok(result.projects[adaptiveProjectKey('C:/new')])
+    assert.equal(result.projects[adaptiveProjectKey('C:/old')], undefined)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('PTC dispatch of a toolbox target counts the target name, not toolbox', async () => {
   const now = 1_800_000_000_000
   const home = fixture(now)
@@ -208,6 +229,24 @@ test('a project below minSamples has no new promotion candidates and keeps previ
   assert.ok(!result.decisions.some(d => d.action === 'promote'))
 })
 
+test('a cap keeps active previous promotions before new candidates and an incomplete scan never demotes', () => {
+  const now = 1_800_000_000_000
+  const settings = normalizeAdaptiveConfig({ enabled: true, dryRun: false, maxPromoted: 1 })
+  const stats = {
+    calls: { recent: 20, history: 260 }, sessions: { recent: 4, history: 8 }, promoted: ['a'],
+    tools: {
+      a: { recent: 5, recentSessions: 2, history: 10, historySessions: 2, lastAt: now - DAY },
+      z: { recent: 9, recentSessions: 3, history: 20, historySessions: 3, lastAt: now - DAY },
+    },
+  }
+  const capped = evaluateAdaptiveProject(stats, settings, now)
+  assert.deepEqual(capped.promoted, ['a'], 'the active existing promotion keeps its slot')
+  assert.ok(!capped.decisions.some(d => d.action === 'promote' && d.tool === 'z'))
+  const incomplete = evaluateAdaptiveProject({ ...stats, complete: false }, settings, now)
+  assert.ok(incomplete.promoted.includes('a'))
+  assert.ok(incomplete.decisions.some(d => d.tool === 'a' && d.action === 'keep' && d.reason === 'incomplete-scan'))
+})
+
 test('refresh persists an atomic overlay, a fresh instance reads it, and clear rolls it back', async () => {
   const now = 1_800_000_000_000
   const { home, cwd } = usageFixture(now)
@@ -233,6 +272,15 @@ test('refresh persists an atomic overlay, a fresh instance reads it, and clear r
     assert.deepEqual(fresh.overlayMap(), tuning.overlayMap(), 'cache is read before any new scan')
     assert.deepEqual(fresh.clear().projects, [])
     assert.equal(fresh.overlayMap(), undefined)
+
+    // A refresh started before a clear must not swallow the next refresh.
+    putSession(home, 'again', 's3', [sessionHeader('s3', cwd, now), toolCall(now - DAY, 'read'), toolCall(now - DAY, 'read')])
+    const first = fresh.refresh()
+    fresh.clear()
+    const second = fresh.refresh()
+    assert.notEqual(first, second, 'a new refresh starts instead of reusing the pre-clear in-flight scan')
+    await Promise.all([first, second])
+    assert.ok(fresh.snapshot().projects.length > 0)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
@@ -253,6 +301,8 @@ test('dry run records the candidates but never produces an overlay; corrupt JSON
     assert.match(broken.snapshot().error, /profile/)
     assert.deepEqual(broken.snapshot().projects, [])
     assert.equal(broken.overlayMap(), undefined)
+    await broken.refresh()
+    assert.equal(readFileSync(path, 'utf8'), '{ not json', 'a read error never gets overwritten by a refresh')
     writeFileSync(path, JSON.stringify({ version: 1, updatedAt: 1, scan: null, projects: { '/work/': null } }))
     const invalidProject = createAdaptiveTuning({ enabled: true, dryRun: false }, { home, now: () => now })
     assert.match(invalidProject.snapshot().error, /profile/)
