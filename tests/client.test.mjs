@@ -266,6 +266,61 @@ test('hint advice uses exact ratios before rounding and stays independent of dir
   }
 })
 
+test('quick tidy follows hint share thresholds and usage frequency without touching restricted tools', async () => {
+  const { document, click, calls, flush, fixture, plugin } = await boot()
+  const owner = plugin.tools[0].owner
+  const make = (name, share, mode, extra = {}) => ({
+    name, description: name, mode, canTranslate: false, owner,
+    deferCost: { hintTokens: share, schemaTokens: 100 }, ...extra,
+  })
+  const tools = [
+    make('over50', 51, 'lazy'),
+    make('above35frequent', 40, 'lazy'),
+    make('above35rare', 40, 'lazy'),
+    make('at35', 35, 'eager'),
+    make('below35', 20, 'eager'),
+    make('risky', 20, 'lazy', { risk: 'image' }),
+    make('guarded', 20, 'eager', { protected: true }),
+  ]
+  plugin.tools = tools
+  plugin.toolCount = tools.length
+  plugin.adjustableCount = tools.length - 1
+  plugin.protectedCount = 1
+  fixture.groups = [{ key: 'quick', count: tools.length, mode: 'partial', tokens: 700, tools }]
+  fixture.usage = [{ id: 's1', lastAt: 1000, calls: [['above35frequent', 2], ['over50', 1]],
+    turns: [[1, [['above35frequent', 1]]], [2, [['above35frequent', 1]]], [3, []], [4, []], [5, []]] }]
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="usage"]')
+  await flush()
+  assert.equal(document.querySelector('[data-control="quick-tidy"]').hidden, false)
+  click('[data-action="quick-tidy"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { quickTidy: { eager: ['over50', 'above35frequent', 'risky'], lazy: ['at35', 'below35'] } })
+  assert.match(document.querySelector('[data-control="message"]').textContent, /2 个收纳.*3 个放行/)
+})
+
+test('quick tidy reports no change when every accessible tool already matches its target', async () => {
+  const { document, click, calls, flush, fixture, plugin } = await boot()
+  const owner = plugin.tools[0].owner
+  const tools = [{ name: 'settled', description: 'x', mode: 'lazy', canTranslate: false, owner,
+    deferCost: { hintTokens: 20, schemaTokens: 100 } }]
+  plugin.tools = tools
+  plugin.toolCount = 1
+  plugin.adjustableCount = 1
+  fixture.groups = [{ key: 'quick', count: 1, mode: 'lazy', tokens: 100, tools }]
+  fixture.usage = [{ id: 's1', lastAt: 1, calls: [], turns: [] }]
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="usage"]')
+  await flush()
+  const before = calls.length
+  click('[data-action="quick-tidy"]')
+  await flush()
+  assert.equal(calls.length, before)
+  assert.match(document.querySelector('[data-control="message"]').textContent, /没有需要更改/)
+})
+
 test('plugin, group and tool notices follow rescans and preserve the complete action scope while searching', async () => {
   const { document, window, plugin, fixture, calls, flush, click } = await boot()
   const [weather, ui] = plugin.tools
