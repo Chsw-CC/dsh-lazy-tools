@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'bun:test'
@@ -272,5 +272,69 @@ test('a corrupt usage store is ignored rather than breaking statistics', () => {
     writeFileSync(storePath, '{ not json')
     assert.deepEqual(createUsage('lookup', () => '', { storePath }).snapshot(), [])
     assert.equal(usageStorePath('/tmp/home'), join('/tmp/home', 'plugins-data', 'dsh-lazy-tools', 'usage.json'))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('restoring caps turn history at MAX_TURNS without touching session totals', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lazy-usage-turns-'))
+  const storePath = join(dir, 'usage.json')
+  try {
+    const turns = Array.from({ length: 120 }, (_, i) => [i + 1, [['read', 1]]])
+    writeFileSync(storePath, JSON.stringify({ version: 1, savedAt: 1, sessions: [
+      { id: 'bound', preset: '', lastAt: 1, calls: [['read', 123]], turns },
+    ] }))
+    const [row] = createUsage('lookup', () => '', { storePath }).snapshot()
+    assert.equal(row.turns.length, 100)
+    assert.equal(row.turns[0][0], 21)
+    assert.deepEqual(row.calls, [['read', 123]])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a successful write is always recoverable within the same byte budget', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lazy-usage-size-'))
+  const storePath = join(dir, 'usage.json')
+  const options = { storePath, maxStoreBytes: 1200 }
+  try {
+    const usage = createUsage('lookup', a => a.preset, options)
+    const agent = { id: 'big', preset: 'writer' }
+    for (let turn = 1; turn <= 40; turn++) {
+      usage.beginTurn(agent, turn)
+      await usage.track(call('big', 'read', { agent }), pass)
+      await usage.track(call('big', 'write', { agent }), pass)
+    }
+    assert.equal(usage.flush(), true)
+    assert.ok(statSync(storePath).size <= 1200)
+    const [row] = createUsage('lookup', a => a.preset, options).snapshot()
+    assert.ok(row.calls.reduce((sum, [, count]) => sum + count, 0) > 0)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a disposed usage instance cannot schedule a late write after reload', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lazy-usage-dispose-'))
+  const storePath = join(dir, 'usage.json')
+  try {
+    const usage = createUsage('lookup', () => '', { storePath })
+    const agent = { id: 'late' }
+    await usage.track(call('late', 'read', { agent }), pass)
+    assert.equal(usage.dispose(), true)
+    await usage.track(call('late', 'late_tool', { agent }), pass)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(readFileSync(storePath, 'utf8').includes('late_tool'), false)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('restored rows distinguish a reused session id by its createdAt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lazy-usage-identity-'))
+  const storePath = join(dir, 'usage.json')
+  try {
+    const first = createUsage('lookup', undefined, { storePath })
+    await first.track(call('same', 'old_call', { agent: { id: 'same', session: { id: 'same', header: { createdAt: 1 } } } }), pass)
+    first.flush()
+    const second = createUsage('lookup', undefined, { storePath })
+    await second.track(call('same', 'new_call', { agent: { id: 'same', session: { id: 'same', header: { createdAt: 2 } } } }), pass)
+    const rows = second.snapshot()
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows.find(row => row.calls.some(([name]) => name === 'old_call')).calls, [['old_call', 1]])
+    assert.deepEqual(rows.find(row => row.calls.some(([name]) => name === 'new_call')).calls, [['new_call', 1]])
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
