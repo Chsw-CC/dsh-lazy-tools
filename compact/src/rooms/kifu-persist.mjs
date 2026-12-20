@@ -539,6 +539,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         };
       }
       const reason = String(error?.message ?? error);
+      // This load observed a broken/replaced baseline; the old cached hash is
+      // no longer a usable optimistic-concurrency token for the repair write.
+      baseHash.delete(key);
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
       incompleteGraphs.add(graph);
       // 读取异常不证明文件损坏。沿用磁盘图恢复路径，读回并合并前禁止任何提交。
@@ -1114,6 +1117,19 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const problems = validate(graph);
       if (problems.length > 0) {
         warn(`chess-context: 棋谱不变量告警 ${problems.length} 条：${problems.slice(0, 3).join("; ")}`);
+      }
+
+      // Optimistic cross-instance guard: a different engine generation may
+      // have committed a newer baseline since this graph was loaded. Never
+      // replace or append against that baseline with our stale graph.
+      const baseWhenLoaded = baseHash.get(key);
+      if (baseWhenLoaded !== undefined) {
+        let diskNow = null;
+        try { diskNow = port.existsSync(p.graphFile) ? base16(port.readFileSync(p.graphFile, "utf8")) : null; } catch { /* unreadable counts as changed */ }
+        if (diskNow !== baseWhenLoaded) {
+          return { ok: false, error: "棋谱基线已被其他实例更新，已拒绝用旧图覆盖；请重新加载", dirtyKept: true,
+            baselineReplaced: false, deltaCleared: false };
+        }
       }
 
       const dirty = peekDirty(graph);

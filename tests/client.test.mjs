@@ -275,6 +275,7 @@ test('quick tidy follows hint share thresholds and usage frequency without touch
   })
   const tools = [
     make('over50', 51, 'lazy'),
+    make('at50', 50, 'eager'),
     make('above35frequent', 40, 'lazy'),
     make('above35rare', 40, 'lazy'),
     make('at35', 35, 'eager'),
@@ -296,8 +297,39 @@ test('quick tidy follows hint share thresholds and usage frequency without touch
   assert.equal(document.querySelector('[data-control="quick-tidy"]').hidden, false)
   click('[data-action="quick-tidy"]')
   await flush()
-  assert.deepEqual(calls.at(-1).payload, { quickTidy: { eager: ['over50', 'above35frequent', 'risky'], lazy: ['at35', 'below35'] } })
-  assert.match(document.querySelector('[data-control="message"]').textContent, /2 个收纳.*3 个放行/)
+  assert.deepEqual(calls.at(-1).payload, { quickTidy: { eager: ['over50', 'above35frequent', 'risky'], lazy: ['at50', 'at35', 'below35'] } })
+  assert.match(document.querySelector('[data-control="message"]').textContent, /3 个收纳.*3 个放行/)
+})
+
+test('quick tidy stays hidden outside usage and is disabled for an inherited preset', async () => {
+  const { document, window, click, calls, flush, fixture, plugin } = await boot()
+  const owner = plugin.tools[0].owner
+  const tools = [{ name: 'over50', description: 'x', mode: 'lazy', canTranslate: false, owner,
+    deferCost: { hintTokens: 60, schemaTokens: 100 } }]
+  plugin.tools = tools
+  plugin.toolCount = 1
+  plugin.adjustableCount = 1
+  fixture.groups = [{ key: 'quick', count: 1, mode: 'lazy', tokens: 100, tools }]
+  fixture.usage = [{ id: 's1', lastAt: 1, calls: [], turns: [] }]
+  fixture.presets = [{ id: 'writer', name: 'Writer', custom: false }]
+  click('[data-action="refresh"]')
+  await flush()
+  const block = document.querySelector('[data-control="quick-tidy"]')
+  assert.equal(block.hidden, true, 'not shown on a non-usage tab even when usage data exists')
+  click('[data-action="usage"]')
+  await flush()
+  const preset = document.querySelector('[data-control="preset"]')
+  ;[...preset.options].find(option => option.value === 'writer').selected = true
+  fixture.preset = 'writer'
+  preset.dispatchEvent(new window.Event('change', { bubbles: true }))
+  await flush()
+  assert.equal(block.hidden, false)
+  assert.equal(block.querySelector('button').disabled, true)
+  assert.match(document.querySelector('[data-control="quick-tidy-note"]').textContent, /默认方案.*独立方案/)
+  const before = calls.length
+  click('[data-action="quick-tidy"]')
+  await flush()
+  assert.equal(calls.length, before, 'must not POST a non-custom preset')
 })
 
 test('quick tidy reports no change when every accessible tool already matches its target', async () => {
