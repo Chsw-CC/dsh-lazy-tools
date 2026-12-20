@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0
+
+- Add 「调用统计 → 一键收纳」: hint share above 50% or deferral-restricted tools stay direct; above 35% uses the existing usage-frequency recommendation; the rest are deferred. The bulk plan validates unique known names and writes only the current scope.
+- Restore the complete built-in Kifu panel: session overview, node/failure/today statistics, recent fold marks, schema-driven compaction settings and confirmed manual backfill. It reads existing GOkifu directories read-only through `kifuGraphDir` and shares `kifuConfig` across opted-in presets.
+- Let the bundled offline-backfill guard apply `tools.restrict({ allow: [] })` before any tool registry exists in the isolated composition (no inherited-tool enumeration dependency).
+
 ## 2.3.1
 
 - Persist tool-call usage statistics in `<DSH_HOME>/plugins-data/dsh-lazy-tools/usage.json` so the "调用统计" panel keeps its counts after a plugin update or restart. Only session id, preset, call counts, turn numbers and timestamps are stored (never prompts, arguments or results); the existing 100-session / 100-turn bounds apply. Writes are atomic and a corrupt or missing store is ignored.

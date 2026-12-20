@@ -31,6 +31,10 @@ export interface Config {
   kifuTools?: boolean
   /** Replace basic compaction in the named presets. Empty by default. Enables the tree with hideOthers. */
   kifuPresets?: string[]
+  /** Existing GOkifu root containing sessions. Empty uses the current DSH home. */
+  kifuGraphDir?: string
+  /** Shared overrides for the opted-in Kifu presets. */
+  kifuConfig?: Record<string, boolean | number | string>
   /** Permit local compression of long model-facing CLI output. Default true. */
   compressOutputs?: boolean
   /** Minimum text length, in UTF-16 code units. Default 1200, range 256–65536. */

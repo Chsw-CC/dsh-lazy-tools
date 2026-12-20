@@ -134,6 +134,17 @@ export async function ensureOfflineSummaryPreset(ctx, { bundled = false } = {}) 
         if (!/Duplicate agent preset/i.test(String(error?.message ?? error))) throw error;
       });
     registry.set(presets, pending);
+    // The bundled preset is registered on demand. Retire only our own
+    // registration when its owning composition leaves, never a duplicate.
+    if (bundled && typeof ctx.effect === "function") {
+      const cleanup = async () => {
+        if (registry.get(presets) === pending) registry.delete(presets);
+        const unregister = await pending.catch(() => null);
+        if (typeof unregister === "function") await unregister();
+      };
+      try { ctx.effect(() => cleanup, "lazy-tools: retire offline summary preset"); }
+      catch { await cleanup(); return { id: null, stage: "register" }; }
+    }
   }
   try {
     await pending;
@@ -560,6 +571,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     // ★ A2-2：落盘层交给 R01（kifu-persist）。engine 只留 graphs 缓存、debounce 定时器与日志。
     this.persist = createPersistStore({
       port: createFsPort(nodeFs),
+      verifyOwner: this.#bundled,
       root: graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() }),
       onWarn: (level, line) => this.ctx?.logger?.[level]?.(line),
     });
@@ -860,6 +872,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * @returns {string[]}
    */
   #historyHomes() {
+    // A custom graph directory contains records, never a second trusted session log store.
+    if (this.constructor.historyHome) return [this.constructor.historyHome()];
     const homes = [];
     const push = (h) => {
       if (typeof h === "string" && h !== "" && h !== "." && h !== nodePath.sep && !homes.includes(h)) homes.push(h);
@@ -4128,11 +4142,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         callModel,
         maxSessions: 1,
         singleSegment: true,
+        // Keep the directory lease until the detached child has actually settled.
+        afterSettlement: async () => { if (modelSettled !== null) await modelSettled; },
       });
       // deadline 可能先结束 offline race；等子代理 dispose/result 收尾后才释放按钮锁。
       if (modelSettled !== null) await modelSettled;
       const reportMissing = report === null || report === undefined;
-      const noDebt = !reportMissing && Number(report?.due ?? 0) === 0;
+      const scanUnconfirmed = !reportMissing && report?.scanIncomplete === true;
+      const noDebt = !reportMissing && !scanUnconfirmed && Number(report?.due ?? 0) === 0;
       const wrote = Number(report?.segments ?? 0) > 0;
       const resultId = String(report?.results?.[0]?.id ?? "");
       const firstResult = report?.results?.[0];
@@ -4152,9 +4169,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 持久层已确认基线提交（rename 成功）时，只读回读失败不能把已提交的一段误报为未落盘。
       if (!persisted && commitConfirmed) persisted = true;
       const flushError = typeof report?.results?.[0]?.persistError === "string" ? report.results[0].persistError : null;
-      const ok = !reportMissing && childError === null && flushError === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
+      const scanMessage = scanUnconfirmed && Number(report?.due ?? 0) === 0 ? (typeof report?.scanError === "string" && report.scanError !== "" ? report.scanError : "无法确认补折范围，请恢复目录访问后重试") : null;
+      const ok = !reportMissing && childError === null && flushError === null && scanMessage === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
       const stopped = report?.results?.[0]?.stopped;
-      const error = childError ?? report?.error ?? flushError ?? (report?.cancelled === true ? "补折已取消" : null) ??
+      const error = childError ?? report?.error ?? flushError ?? scanMessage ?? (report?.cancelled === true ? "补折已取消" : null) ??
         (reportMissing ? "补折执行没有返回报告" : null) ?? (wrote && !persisted ? "折痕落盘校验失败" : null) ??
         (ok ? null : `补折未写回${typeof stopped === "string" && stopped !== "" ? `（${stopped}）` : ""}`);
       return {
@@ -4168,10 +4186,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         due: Number(report?.due ?? 0),
         segments: Number(report?.segments ?? 0),
         persisted,
+        ...(scanUnconfirmed ? { scanIncomplete: true } : {}),
         results: Array.isArray(report?.results) ? report.results : [],
         ...(report?.busy === true ? { busy: true } : {}),
         ...(error === null ? {} : { error }),
-        report: noDebt ? "没有待补折会话" : flushError !== null ? "折痕落盘失败" : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
+        report: noDebt ? "没有待补折会话" : scanMessage !== null ? "无法确认补折范围" : flushError !== null ? "折痕落盘失败" : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
       };
     } catch (error) {
       return { ok: false, subagent: true, dispatched: false, error: String(error?.message ?? error).slice(0, 300) };
@@ -4266,25 +4285,45 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
   async #autoBackfillTick(options = {}) {
     if (options?.manual !== true && this.chess.autoBackfill === false) return;
     if (this._autoBackfillBusy === true) return { busy: true, error: "已有一轮补折在跑" };
+    const release = this.constructor.acquireBackfill?.(this);
+    if (release === null) return { busy: true, error: "当前预设未接管补折或已有补折任务在运行" };
     this._autoBackfillBusy = true;
     const started = Date.now();
     try {
       const root = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
-      const home = nodePath.basename(root) === "chess-context" ? nodePath.dirname(root) : nodePath.dirname(nodePath.dirname(root));
+      const home = this.constructor.historyHome?.() ?? (nodePath.basename(root) === "chess-context" ? nodePath.dirname(root) : nodePath.dirname(nodePath.dirname(root)));
+      let scanIncomplete = false;
+      let scanError = null;
+      let sessionIds = [];
+      try {
+        sessionIds = nodeFs
+          .readdirSync(nodePath.join(root, "sessions"), { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => d.name);
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          scanIncomplete = true;
+          scanError = String(error?.message ?? error).slice(0, 300);
+        }
+      }
       const listed = listDebts({
-        sessionIds: (() => {
-          try {
-            return nodeFs
-              .readdirSync(nodePath.join(root, "sessions"), { withFileTypes: true })
-              .filter((d) => d.isDirectory())
-              .map((d) => d.name);
-          } catch {
-            return [];
-          }
-        })(),
+        sessionIds,
         minEvents: Number(this.chess.closeoutMinEvents) || 40,
         limit: 50,
-        loadGraph: (id) => this.persist.load({ id, cwd: "" }).graph,
+        loadGraph: (id) => {
+          try {
+            const loaded = this.persist.load({ id, cwd: "" });
+            if (loaded?.incomplete === true || loaded?.deltaUnreadable === true) {
+              scanIncomplete = true;
+              scanError ??= "部分棋谱无法完整读取";
+            }
+            return loaded.graph;
+          } catch (error) {
+            scanIncomplete = true;
+            scanError ??= String(error?.message ?? error).slice(0, 300);
+            return null;
+          }
+        },
       });
       // ★ C542：**积压多的时候自动加量**。真机（2026-11-04）：52 个欠账 + 19 个"归档了但没 closeout"，
       //   每轮只补 1 个 ⇒ 要 26 小时才追平，而欠账还在长。这里按积压量自适应：
@@ -4380,6 +4419,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         max,
         picked: [],
         results: [],
+        scanIncomplete: scanIncomplete === true,
+        ...(scanError === null ? {} : { scanError }),
         // 本次按钮选择只落在报告与后续局部参数里；全局 summarization* 保持原值。
         provider: typeof options?.provider === "string" && options.provider !== "" ? options.provider : null,
         model: typeof options?.model === "string" && options.model !== "" ? options.model : null,
@@ -4578,6 +4619,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (options?.signal?.aborted === true) report.cancelled = true;
       report.segMs = Math.round(this._backfillSegMs || 0);
       report.doneMs = Date.now() - started;
+      if (typeof options?.afterSettlement === "function") await options.afterSettlement();
       writeReport();
       return report;
     } catch (error) {
@@ -4591,6 +4633,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       }
     } finally {
       this._autoBackfillBusy = false;
+      release?.();
     }
 
     /**
@@ -4732,7 +4775,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   这也解释了为什么沙盒彩排一次都没进过离线分支。
       const root0 = graphRoot({ graphDir: this.chess.graphDir, dshHome: resolveHome() });
       const base0 = nodePath.basename(root0);
-      const home = base0 === "chess-context" ? nodePath.dirname(root0) : nodePath.dirname(nodePath.dirname(root0));
+      const home = this.constructor.historyHome?.() ?? (base0 === "chess-context" ? nodePath.dirname(root0) : nodePath.dirname(nodePath.dirname(root0)));
       // I12/I2：与自动补账筛选共用同一候选顺序（标准日志优先），逐候选尝试读取与身份校验，
       // 实际读入前复核该文件 mtime（刚写入的活日志不读）。
       const logCandidates = Array.isArray(providedLogCandidates) ? providedLogCandidates : findSessionLogExactCandidates(home, id);

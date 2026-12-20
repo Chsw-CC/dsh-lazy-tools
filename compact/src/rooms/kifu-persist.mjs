@@ -187,7 +187,7 @@ export function checkV1Rollback(root, port = createFsPort()) {
  */
 const pendingCutoffOf = (graph) => normalizeHistoryPending(graph?.historyPending) ?? 0;
 
-export function createPersistStore({ port = createFsPort(), root = "", onWarn = () => {}, onStep = null } = {}) {
+export function createPersistStore({ port = createFsPort(), root = "", onWarn = () => {}, onStep = null, verifyOwner = false } = {}) {
   /** 每会话的基线哈希（16 位）—— delta 帧都带它；基线重写后旧帧自然失效。 */
   const baseHash = new Map();
   /** 已写过三层树的会话（2000 边时 4000 文件会卡事件循环，只首次与 fold 后写）。 */
@@ -395,6 +395,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       let baselineVersion = null;
       try { baselineVersion = JSON.parse(text)?.version ?? null; } catch { baselineVersion = null; }
       let graph = fromJSON(text);
+      if (verifyOwner && graph.sessionId !== key) {
+        // A valid graph belonging to someone else must never be quarantined or overwritten.
+        text = undefined;
+        throw new Error("棋谱会话标识不匹配");
+      }
       // 磁盘基线版本是降级兼容状态的权威来源：新进程加载 v3 基线后必须记住仍需全量重写回 v1，
       // 即便本进程尚未新增交接，清除最后一项交接后的首次落盘也必须降回 v1，不能依赖 idle 全量写。
       if (baselineVersion === GRAPH_COMPAT_VERSION) rollbackCompatBaseline.add(key);
@@ -534,6 +539,9 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         };
       }
       const reason = String(error?.message ?? error);
+      // This load observed a broken/replaced baseline; the old cached hash is
+      // no longer a usable optimistic-concurrency token for the repair write.
+      baseHash.delete(key);
       const graph = createGraph({ sessionId: key, cwd: cwd ?? process.cwd() });
       incompleteGraphs.add(graph);
       // 读取异常不证明文件损坏。沿用磁盘图恢复路径，读回并合并前禁止任何提交。
@@ -579,6 +587,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (!port.existsSync(p.graphFile)) return { exists: false, ok: false };
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
+      if (verifyOwner && graph.sessionId !== key) throw new Error("棋谱会话标识不匹配");
       return { exists: true, ok: true, graph };
     } catch (error) {
       return { exists: true, ok: false, error: String(error?.message ?? error) };
@@ -623,6 +632,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       let diskBase;
       try {
         diskBase = fromJSON(baseText);
+        if (verifyOwner && diskBase.sessionId !== key) throw new Error("棋谱会话标识不匹配");
       } catch (error) {
         return { ok: false, error: `delta 尚未成功读取，且基线无法解析：${String(error?.message ?? error)}` };
       }
@@ -1107,6 +1117,19 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       const problems = validate(graph);
       if (problems.length > 0) {
         warn(`chess-context: 棋谱不变量告警 ${problems.length} 条：${problems.slice(0, 3).join("; ")}`);
+      }
+
+      // Optimistic cross-instance guard: a different engine generation may
+      // have committed a newer baseline since this graph was loaded. Never
+      // replace or append against that baseline with our stale graph.
+      const baseWhenLoaded = baseHash.get(key);
+      if (baseWhenLoaded !== undefined) {
+        let diskNow = null;
+        try { diskNow = port.existsSync(p.graphFile) ? base16(port.readFileSync(p.graphFile, "utf8")) : null; } catch { /* unreadable counts as changed */ }
+        if (diskNow !== baseWhenLoaded) {
+          return { ok: false, error: "棋谱基线已被其他实例更新，已拒绝用旧图覆盖；请重新加载", dirtyKept: true,
+            baselineReplaced: false, deltaCleared: false };
+        }
       }
 
       const dirty = peekDirty(graph);
