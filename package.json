@@ -26,7 +26,7 @@
     },
     "./client": "./lib/client.js",
     "./kifu-engine": "./lib/kifu-engine.js",
-    "./kifu-offline-guard": "./compact/src/rooms/offline-tool-guard.mjs",
+    "./kifu-offline-guard": "./lib/kifu-offline-guard.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -35,6 +35,7 @@
     "presets",
     "assets",
     "compact/LICENSE",
+    "compact/src/ui.mjs",
     "compact/src/engine.mjs",
     "compact/src/rooms/*.mjs",
     "cordis.patch.yml",

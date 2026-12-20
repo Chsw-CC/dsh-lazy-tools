@@ -187,7 +187,7 @@ export function checkV1Rollback(root, port = createFsPort()) {
  */
 const pendingCutoffOf = (graph) => normalizeHistoryPending(graph?.historyPending) ?? 0;
 
-export function createPersistStore({ port = createFsPort(), root = "", onWarn = () => {}, onStep = null } = {}) {
+export function createPersistStore({ port = createFsPort(), root = "", onWarn = () => {}, onStep = null, verifyOwner = false } = {}) {
   /** 每会话的基线哈希（16 位）—— delta 帧都带它；基线重写后旧帧自然失效。 */
   const baseHash = new Map();
   /** 已写过三层树的会话（2000 边时 4000 文件会卡事件循环，只首次与 fold 后写）。 */
@@ -395,6 +395,11 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       let baselineVersion = null;
       try { baselineVersion = JSON.parse(text)?.version ?? null; } catch { baselineVersion = null; }
       let graph = fromJSON(text);
+      if (verifyOwner && graph.sessionId !== key) {
+        // A valid graph belonging to someone else must never be quarantined or overwritten.
+        text = undefined;
+        throw new Error("棋谱会话标识不匹配");
+      }
       // 磁盘基线版本是降级兼容状态的权威来源：新进程加载 v3 基线后必须记住仍需全量重写回 v1，
       // 即便本进程尚未新增交接，清除最后一项交接后的首次落盘也必须降回 v1，不能依赖 idle 全量写。
       if (baselineVersion === GRAPH_COMPAT_VERSION) rollbackCompatBaseline.add(key);
@@ -579,6 +584,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       if (!port.existsSync(p.graphFile)) return { exists: false, ok: false };
       const text = port.readFileSync(p.graphFile, "utf8");
       const graph = fromJSON(text);
+      if (verifyOwner && graph.sessionId !== key) throw new Error("棋谱会话标识不匹配");
       return { exists: true, ok: true, graph };
     } catch (error) {
       return { exists: true, ok: false, error: String(error?.message ?? error) };
@@ -623,6 +629,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       let diskBase;
       try {
         diskBase = fromJSON(baseText);
+        if (verifyOwner && diskBase.sessionId !== key) throw new Error("棋谱会话标识不匹配");
       } catch (error) {
         return { ok: false, error: `delta 尚未成功读取，且基线无法解析：${String(error?.message ?? error)}` };
       }
