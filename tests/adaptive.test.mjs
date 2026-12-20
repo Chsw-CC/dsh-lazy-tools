@@ -113,6 +113,51 @@ test('zstd frame scan and decode agree with node zstd on concatenated frames', a
   assert.equal((await decodeSessionLog(both.subarray(0, both.length - 2))).text, '{"type":"x"}\n')
 })
 
+test('a corrupt frame after valid frames still decodes the valid prefix', async () => {
+  const good = zstdCompressSync(Buffer.from('{"type":"x"}\n'))
+  const mixed = Buffer.concat([good, Buffer.from([0, 0, 0, 0, 0])])
+  const decoded = await decodeSessionLog(mixed)
+  assert.equal(decoded.text, '{"type":"x"}\n')
+  assert.equal(decoded.badFrames, 1)
+  const scan = scanZstdFrames(mixed)
+  assert.equal(scan.frames.length, 1)
+  assert.ok(scan.error)
+})
+
+test('PTC dispatch of a toolbox target counts the target name, not toolbox', async () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    const cwd = 'C:/ptc-toolbox'
+    putSession(home, 'ptc', 's1', [
+      sessionHeader('s1', cwd, now),
+      { type: 'tool/ptc-dispatch-start', time: now - DAY, data: { subCallId: 't1', name: 'toolbox', arguments: { action: 'call', tool: 'target_tool', arguments: {} } } },
+      { type: 'tool/ptc-dispatch', time: now - DAY + 1, data: { subCallId: 't1', name: 'toolbox', arguments: { action: 'call', tool: 'target_tool', arguments: {} } } },
+    ])
+    const result = await scanAdaptiveHistory({ home, now })
+    const project = result.projects[adaptiveProjectKey(cwd)]
+    assert.equal(project.tools.target_tool.recent, 1)
+    assert.equal(project.tools.toolbox, undefined)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('a lookback older than the count window still measures demote idle days', async () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    const cwd = 'C:/lookback'
+    putSession(home, 'lb', 's1', [sessionHeader('s1', cwd, now), toolCall(now - 45 * DAY, 'old_tool')])
+    const scan = await scanAdaptiveHistory({ home, now, settings: { windows: [7, 30], demoteIdleDays: 60 } })
+    const project = scan.projects[adaptiveProjectKey(cwd)]
+    assert.equal(project.tools.old_tool.lastAt, now - 45 * DAY)
+    assert.equal(project.tools.old_tool.history, 0)
+    const settings = { ...normalizeAdaptiveConfig({ enabled: true, dryRun: false }), minSamples: 0, minSessions: 0, demoteIdleDays: 60 }
+    const kept = evaluateAdaptiveProject({ ...project, promoted: ['old_tool'] }, settings, now)
+    assert.ok(kept.promoted.includes('old_tool'))
+    assert.ok(!kept.decisions.some(d => d.action === 'demote'))
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('dual-window policy promotes only recent hot tools and demotes only idle automatic promotions', () => {
   const now = 1_800_000_000_000
   const settings = normalizeAdaptiveConfig({ enabled: true, dryRun: false })
@@ -134,6 +179,9 @@ test('dual-window policy promotes only recent hot tools and demotes only idle au
   assert.ok(!result.decisions.some(d => d.tool === 'always_block' && d.action === 'promote'), 'neverPromote wins')
   assert.ok(!result.decisions.some(d => d.tool === 'warm_tool' && d.action === 'promote'), 'below threshold stays as is')
   assert.equal(result.eligible, true)
+  const blockedPrevious = evaluateAdaptiveProject({ ...stats, promoted: [...stats.promoted, 'always_block'] }, { ...settings, neverPromote: ['always_block'] }, now)
+  assert.ok(!blockedPrevious.promoted.includes('always_block'), 'neverPromote also withdraws a cached promotion')
+  assert.ok(blockedPrevious.decisions.some(d => d.tool === 'always_block' && d.action === 'demote' && d.reason === 'never-promote'))
 })
 
 test('a project below minSamples has no new promotion candidates and keeps previous promotions', () => {
@@ -168,6 +216,10 @@ test('refresh persists an atomic overlay, a fresh instance reads it, and clear r
     assert.ok(Array.isArray(saved.projects[key].promoted))
     assert.ok(typeof saved.projects[key].toolHash === 'string')
     assert.ok(saved.projects[key].window.from < saved.projects[key].window.to)
+    rmSync(join(home, 'sessions'), { recursive: true, force: true })
+    const afterMissing = await tuning.refresh()
+    assert.ok(afterMissing.projects.some(p => p.key === key), 'a project absent from scan keeps its old overlay')
+    assert.deepEqual(tuning.overlayMap()[key].promote, ['cua', 'read'])
 
     const fresh = createAdaptiveTuning({ enabled: true, dryRun: false, minSamples: 5, minSessions: 1, promoteMinCalls: 2, promoteMinSessions: 1 }, { home, now: () => now })
     assert.equal(fresh.snapshot().updatedAt, now)
@@ -194,6 +246,10 @@ test('dry run records the candidates but never produces an overlay; corrupt JSON
     assert.match(broken.snapshot().error, /profile/)
     assert.deepEqual(broken.snapshot().projects, [])
     assert.equal(broken.overlayMap(), undefined)
+    writeFileSync(path, JSON.stringify({ version: 1, updatedAt: 1, scan: null, projects: { '/work/': null } }))
+    const invalidProject = createAdaptiveTuning({ enabled: true, dryRun: false }, { home, now: () => now })
+    assert.match(invalidProject.snapshot().error, /profile/)
+    assert.deepEqual(invalidProject.snapshot().projects, [])
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
@@ -211,4 +267,6 @@ test('an adaptive overlay applies only to its own project and a snapshot is froz
   assert.ok(visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('weather'), 'existing snapshot stays frozen')
   assert.ok(!visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('bash'))
   assert.ok(!visibility.resolve(visibility.snapshot(selection, ''), index, undefined, undefined, 'c:\\work\\').has('weather'), 'a later snapshot sees the next overlay')
+  const lazy = visibility.snapshot({ ...selection, tools: { weather: 'lazy' } }, '')
+  assert.ok(!visibility.resolve(lazy, index, undefined, undefined, 'c:\\work\\').has('weather'), 'a manual lazy choice keeps priority over the overlay')
 })

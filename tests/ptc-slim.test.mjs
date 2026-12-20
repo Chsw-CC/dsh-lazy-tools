@@ -89,6 +89,8 @@ test('leaves truncated, unterminated and unexpected structures unchanged', () =>
     sdk.replace('interface ToolArgsMap {', 'interface OtherArgsMap {'),
     sdk.replace('interface ToolOutputMap {', 'interface ToolOutputMap { /*'),
     sdk.replace('interface ToolOutputMap {\n', 'interface ToolOutputMap { trailing\n'),
+    sdk.slice(0, sdk.indexOf('declare const tools: {') + 'declare const tools: {'.length),
+    sdk.slice(0, sdk.indexOf('interface ToolArgsMap {') + 'interface ToolArgsMap {'.length + 10),
     'prefix interface ToolOutputMap {\n  a: { b: string };\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare const tools: {\n}\n',
     '',
     'no interfaces here',

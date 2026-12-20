@@ -1901,17 +1901,26 @@ test('adaptive overlay adds an auto-promoted tool to a new agent view only', asy
   process.env.DSH_HOME = home
   try {
     const key = adaptiveProjectKey('C:/work/alpha')
+    const betaKey = adaptiveProjectKey('C:/work/beta')
     const dir = join(home, 'plugins-data', 'dsh-lazy-tools')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'adaptive.json'), JSON.stringify({ version: 1, updatedAt: 1, scan: null,
-      projects: { [key]: { key, cwd: 'C:/work/alpha', promoted: ['research_a'], decisions: [] } } }))
-    definitions = liveDefinitions().concat([{ name: 'research_a', description: 'Research' }])
+      projects: {
+        [key]: { key, cwd: 'C:/work/alpha', promoted: ['research_a'], decisions: [] },
+        [betaKey]: { key: betaKey, cwd: 'C:/work/beta', promoted: ['other_hot'], decisions: [] },
+      } }))
+    definitions = liveDefinitions().concat([{ name: 'research_a', description: 'Research' }, { name: 'other_hot', description: 'Hot' }])
     restricted.length = 0
     apply(makeContext(), { adaptive: { enabled: true, dryRun: false } })
     const agent = makeAgent('adaptive-new')
     agent.session = { header: { cwd: 'C:/work/alpha' } }
     await handlers.get('agent/pre-step')({ agent }, async () => ({}))
     assert.ok(restricted.at(-1).allow.includes('research_a'), 'the cached overlay applies to the new session')
+    assert.ok(!restricted.at(-1).allow.includes('other_hot'))
+    agent.session.header.cwd = 'C:/work/beta'
+    await handlers.get('agent/pre-step')({ agent }, async () => ({}))
+    assert.ok(restricted.at(-1).allow.includes('other_hot'), 'a directory change re-applies the other project overlay')
+    assert.ok(!restricted.at(-1).allow.includes('research_a'))
     await new Promise(resolve => setTimeout(resolve, 20))
   } finally {
     rmSync(home, { recursive: true, force: true })
