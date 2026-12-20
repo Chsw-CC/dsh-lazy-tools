@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0
+
+- Add opt-in `ptcSlim` (`off`/`dry`/`on`). `on` folds the generated `tools:sdk` `ToolOutputMap` interface to `type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };` while keeping `ToolArgsMap`, descriptions, call signatures and runtime behavior intact. The block is found by a TypeScript-aware brace/quote/comment/template scanner; a truncated, unexpected, already folded or `complete` prompt is left untouched. `dry` only collects potential savings in the output tab. Implements #21.
+- Add opt-in `adaptive` resident tuning. Scan recent local session logs, including `toolbox` call targets and PTC `tool/ptc-dispatch` sub-calls deduplicated by subCallId, and apply a 7-day hot / 30-day idle dual-window policy per working directory. Promotions persist in a separate, clearable overlay file (`plugins-data/dsh-lazy-tools/adaptive.json`) and only apply to new sessions from a frozen snapshot; manual rules and protection win. Default off and dry run; shows candidates, reasons and thresholds in the tool-call tab with rescan/clear actions. Implements #20.
+- Bound the scan by file count and byte size, tolerate corrupt zstd frames and partial lines, and fall back safely on a corrupt profile cache.
+
 ## 2.2.0
 
 - Adapt the purge preset to all DSH official plugin features and every dsh-lazy-tools feature while `complete: true` hides ordinary prompt sections. Add `presets/purge/compat.md` (default `purgeCompat: true`) covering file/search/shell guidance (read/glob/grep/edit, conditional apply_patch when the tool is registered, exit-code checks), background jobs and persistent terminals, AGENTS.md/CLAUDE.md conventions, the plugin's own toolbox list/schema/call/tree/skill/plugins actions, output-compression recall IDs, `purge-reanchor` notices, Plan mode read-only policy and `exit_plan_mode`, Goals, Todo/Timeline choice, native `skill` and action cards, `ask_user_question`, schedule, `present`/`document_*`, web/MCP untrusted-data rules, subagent/workflow/team task board, worktree tools, and official experimental extensions (forge, session query, ralph, UI/background bundles).

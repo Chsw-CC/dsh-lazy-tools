@@ -39,6 +39,12 @@ export interface Config {
   compressionTools?: string[]
   /** Exclusions override inclusion. A trailing * matches names by prefix. */
   compressionExclude?: string[]
+  /**
+   * Fold `tools:sdk`'s generated `ToolOutputMap` to an `unknown` mapped type
+   * while keeping tool arguments and call signatures (default "off").
+   * `dry` counts potential savings in the panel without rewriting the prompt.
+   */
+  ptcSlim?: 'off' | 'dry' | 'on'
   /** Allow fallback skill discovery and reading when the native loader is absent (default true). */
   skills?: boolean
   /**
@@ -105,6 +111,20 @@ export interface Config {
    * (`purgeComplete: false` / PTC auto), where the host sections are visible.
    */
   purgeCompat?: boolean
+  /** Opt-in adaptive resident tuning from local session logs (default false, dry run by default). */
+  adaptive?: {
+    enabled?: boolean
+    dryRun?: boolean
+    /** [recentDays, historyDays] (default [7, 30]). */
+    windows?: number[]
+    minSamples?: number
+    promoteMinCalls?: number
+    demoteIdleDays?: number
+    minSessions?: number
+    promoteMinSessions?: number
+    maxPromoted?: number
+    neverPromote?: string[]
+  }
 }
 
 export declare const Config: unknown

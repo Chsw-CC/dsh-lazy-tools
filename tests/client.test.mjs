@@ -341,6 +341,59 @@ test('output preferences have an independent reset, visible savings and safe ren
   assert.equal(node('cards').hidden, false)
 })
 
+test('output tab shows PTC output-type dry-run and active statistics from the panel API', async () => {
+  const settings = { enabled: true, minChars: 1200, include: [], exclude: [], builtins: ['bash'], rows: [] }
+  const { document, click, fixture, flush } = await boot([], settings)
+  const node = key => document.querySelector('[data-control="' + key + '"]')
+  fixture.ptcSlim = { mode: 'dry', inspected: 2, foldable: 2, applied: 0, savedChars: 1234 }
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="output"]')
+  assert.equal(node('ptc-slim').hidden, false)
+  assert.match(node('ptc-slim-mode').textContent, /试运行/)
+  assert.match(node('ptc-slim-stats').textContent, /可折叠次数2/)
+  assert.match(node('ptc-slim-stats').textContent, /累计节省字符1,234/)
+  fixture.ptcSlim = { mode: 'on', inspected: 3, foldable: 3, applied: 3, savedChars: 4321 }
+  click('[data-action="refresh"]')
+  await flush()
+  assert.match(node('ptc-slim-mode').textContent, /已启用/)
+  assert.match(node('ptc-slim-stats').textContent, /已折叠次数3/)
+  assert.match(node('ptc-slim-stats').textContent, /累计节省字符4,321/)
+  fixture.ptcSlim = { mode: 'off', inspected: 0, foldable: 0, applied: 0, savedChars: 0 }
+  click('[data-action="refresh"]')
+  await flush()
+  assert.equal(node('ptc-slim').hidden, false)
+  assert.match(node('ptc-slim-mode').textContent, /未启用/)
+  assert.equal(node('ptc-slim-stats').textContent, '')
+  fixture.ptcSlim = undefined
+  click('[data-action="refresh"]')
+  await flush()
+  assert.equal(node('ptc-slim').hidden, true)
+})
+
+test('usage tab renders adaptive candidates and its buttons call the adaptive endpoint', async () => {
+  const { document, click, fixture, flush, calls } = await boot()
+  fixture.usage = []
+  fixture.adaptive = { mode: 'dry', enabled: true, dryRun: true, projects: [{
+    key: 'c:\\work\\alpha', cwd: 'C:\\work\\alpha', sessions: { history: 2 }, calls: { history: 5 }, eligible: true,
+    decisions: [{ tool: 'read', action: 'promote', recent: 3, recentSessions: 1, history: 4, historySessions: 2 }],
+  }] }
+  click('[data-action="refresh"]')
+  await flush()
+  click('[data-action="usage"]')
+  await flush()
+  assert.equal(document.querySelector('[data-control="adaptive"]').hidden, false)
+  assert.match(document.querySelector('[data-control="adaptive-mode"]').textContent, /试运行/)
+  assert.match(document.querySelector('[data-control="adaptive-body"]').textContent, /read/)
+  click('[data-action="adaptive-refresh"]')
+  await flush()
+  assert.equal(calls.at(-1).url, '/lazy-tools/api/adaptive')
+  assert.deepEqual(calls.at(-1).payload, { action: 'refresh' })
+  click('[data-action="adaptive-clear"]')
+  await flush()
+  assert.deepEqual(calls.at(-1).payload, { action: 'clear' })
+})
+
 test('shares stay visible below 35% and separate full plugin size from deferrable size', async () => {
   const { document, click, fixture, plugin, flush } = await boot()
   const cost = { hintTokens: 40, schemaTokens: 100 }

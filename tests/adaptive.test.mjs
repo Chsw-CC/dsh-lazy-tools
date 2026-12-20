@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { test } from 'bun:test'
+import {
+  adaptiveProjectKey, adaptiveStorePath, createAdaptiveTuning, decodeSessionLog,
+  evaluateAdaptiveProject, normalizeAdaptiveConfig, scanAdaptiveHistory, scanZstdFrames,
+} from '../lib/adaptive.js'
+import { createVisibility } from '../lib/visibility.js'
+
+const DAY = 86_400_000
+
+function fixture(now) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-lazy-adaptive-'))
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  return home
+}
+
+function putSession(home, bucket, id, records, { compressed = true, extra = '' } = {}) {
+  const dir = join(home, 'sessions', bucket, id)
+  mkdirSync(dir, { recursive: true })
+  const text = records.map(record => JSON.stringify(record)).join('\n') + '\n' + extra
+  const path = join(dir, compressed ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl')
+  writeFileSync(path, compressed ? zstdCompressSync(Buffer.from(text)) : text)
+  return path
+}
+
+function sessionHeader(id, cwd, createdAt) {
+  return { type: 'session', version: 4, id, createdAt, cwd, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }
+}
+
+function toolCall(time, name, extra = {}) {
+  return { type: 'tool/call', seq: 1, time, data: { callId: 'call_' + Math.random().toString(36).slice(2), name, arguments: '{}', ...extra } }
+}
+
+function usageFixture(now) {
+  const home = fixture(now)
+  const cwd = 'C:\\work\\alpha'
+  putSession(home, 'alpha', 's1', [
+    sessionHeader('s1', cwd, now - 30 * DAY),
+    toolCall(now - 1 * DAY, 'read'),
+    toolCall(now - 1 * DAY, 'read'),
+    toolCall(now - 1 * DAY, 'run_code'),
+    { type: 'tool/ptc-dispatch-start', seq: 2, time: now - DAY, data: { subCallId: 's1:ptc:1', rootCallId: 'c', parentCallId: 'c', name: 'cua', arguments: {} } },
+    { type: 'tool/ptc-dispatch', seq: 3, time: now - DAY + 2, data: { subCallId: 's1:ptc:1', rootCallId: 'c', parentCallId: 'c', name: 'cua', arguments: {}, isError: false, content: [] } },
+    { type: 'tool/ptc-dispatch-start', seq: 4, time: now - DAY, data: { subCallId: 's1:ptc:2', name: 'cua', arguments: {} } },
+    toolCall(now - DAY, 'toolbox', { arguments: JSON.stringify({ action: 'call', tool: 'grep', arguments: {} }) }),
+    toolCall(now - DAY, 'defer_execute_tool', { arguments: JSON.stringify({ tool: 'weather_now' }) }),
+    toolCall(now - DAY, 'mcp__x__load_tools'),
+    toolCall(now - 20 * DAY, 'read'),
+  ], { extra: 'not json\n' })
+  putSession(home, 'alpha', 's2', [
+    sessionHeader('s2', cwd, now - 2 * DAY),
+    toolCall(now - 2 * DAY, 'read'),
+  ])
+  putSession(home, 'beta', 's3', [
+    sessionHeader('s3', 'D:/elsewhere', now - 2 * DAY),
+    toolCall(now - 2 * DAY, 'bash'),
+  ])
+  return { home, cwd, now }
+}
+
+test('scans native calls, toolbox targets, legacy defer targets and deduplicates PTC start/settle events', async () => {
+  const now = 1_800_000_000_000
+  const { home, cwd } = usageFixture(now)
+  try {
+    const result = await scanAdaptiveHistory({ home, now })
+    const key = adaptiveProjectKey(cwd)
+    assert.equal(result.files, 3)
+    assert.equal(result.badLines, 1)
+    const project = result.projects[key]
+    assert.ok(project)
+    assert.equal(project.tools.read.recent, 3, 'two in s1 plus one in s2; the 20-day read is outside the recent window')
+    assert.equal(project.tools.read.history, 4)
+    assert.equal(project.tools.read.recentSessions, 2)
+    assert.equal(project.tools.cua.recent, 2, 'two distinct subCallIds; the start and settle of s1:ptc:1 count once')
+    assert.equal(project.tools.cua.history, 2)
+    assert.equal(project.tools.grep.recent, 1)
+    assert.equal(project.tools.weather_now.recent, 1)
+    assert.equal(project.tools.run_code, undefined)
+    assert.equal(project.tools.toolbox, undefined)
+    assert.equal(project.tools.mcp__x__load_tools, undefined)
+    assert.equal(result.projects[adaptiveProjectKey('D:/elsewhere')].tools.bash.recent, 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('reads plain jsonl logs and tolerates torn or corrupt zstd frames', async () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    putSession(home, 'plain', 'p1', [sessionHeader('p1', 'C:/plain', now), toolCall(now - DAY, 'read')], { compressed: false })
+    putSession(home, 'bad', 'b1', [sessionHeader('b1', 'C:/bad', now)], { compressed: true })
+    writeFileSync(join(home, 'sessions', 'bad', 'b1', 'session.v4.jsonl.zstd'), Buffer.from([1, 2, 3, 4, 5]))
+    const result = await scanAdaptiveHistory({ home, now })
+    assert.equal(result.files, 2)
+    assert.equal(result.projects[adaptiveProjectKey('C:/plain')].tools.read.recent, 1)
+    assert.equal(result.badFrames, 1)
+    assert.ok(result.skippedFiles >= 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('zstd frame scan and decode agree with node zstd on concatenated frames', () => {
+  const a = zstdCompressSync(Buffer.from('{"type":"x"}\n'))
+  const b = zstdCompressSync(Buffer.from('{"type":"y"}\n'))
+  const both = Buffer.concat([a, b])
+  const scan = scanZstdFrames(both)
+  assert.equal(scan.frames.length, 2)
+  const decoded = decodeSessionLog(both)
+  assert.equal(decoded.text, '{"type":"x"}\n{"type":"y"}\n')
+  assert.equal(decoded.badFrames, 0)
+  assert.deepEqual(decodeSessionLog(both.subarray(0, both.length - 2)).text, '{"type":"x"}\n')
+})
+
+test('dual-window policy promotes only recent hot tools and demotes only idle automatic promotions', () => {
+  const now = 1_800_000_000_000
+  const settings = normalizeAdaptiveConfig({ enabled: true, dryRun: false })
+  const stats = {
+    calls: { recent: 12, history: 260 }, sessions: { recent: 4, history: 8 },
+    promoted: ['old_idle', 'old_active'],
+    tools: {
+      hot_tool: { recent: 5, recentSessions: 2, history: 10, historySessions: 3, lastAt: now - DAY },
+      warm_tool: { recent: 1, recentSessions: 1, history: 300, historySessions: 8, lastAt: now - DAY },
+      old_idle: { recent: 0, recentSessions: 0, history: 0, historySessions: 0, lastAt: 0 },
+      old_active: { recent: 0, recentSessions: 0, history: 5, historySessions: 2, lastAt: now - 10 * DAY },
+      always_block: { recent: 9, recentSessions: 3, history: 9, historySessions: 3, lastAt: now - DAY },
+    },
+  }
+  const result = evaluateAdaptiveProject(stats, { ...settings, neverPromote: ['always_block'] }, now)
+  assert.deepEqual(result.promoted, ['hot_tool', 'old_active'])
+  assert.ok(result.decisions.some(d => d.tool === 'hot_tool' && d.action === 'promote'))
+  assert.ok(result.decisions.some(d => d.tool === 'old_idle' && d.action === 'demote' && d.reason === 'idle'))
+  assert.ok(!result.decisions.some(d => d.tool === 'always_block' && d.action === 'promote'), 'neverPromote wins')
+  assert.ok(!result.decisions.some(d => d.tool === 'warm_tool' && d.action === 'promote'), 'below threshold stays as is')
+  assert.equal(result.eligible, true)
+})
+
+test('a project below minSamples has no new promotion candidates and keeps previous promotions', () => {
+  const now = 1_800_000_000_000
+  const settings = normalizeAdaptiveConfig({ enabled: true, dryRun: false })
+  const stats = {
+    calls: { recent: 2, history: 2 }, sessions: { recent: 1, history: 1 },
+    promoted: ['kept_tool'],
+    tools: {
+      hot: { recent: 2, recentSessions: 1, history: 2, historySessions: 1, lastAt: now },
+      kept_tool: { recent: 0, recentSessions: 0, history: 0, historySessions: 0, lastAt: 0 },
+    },
+  }
+  const result = evaluateAdaptiveProject(stats, settings, now)
+  assert.equal(result.eligible, false)
+  assert.deepEqual(result.promoted, ['kept_tool'])
+  assert.ok(!result.decisions.some(d => d.action === 'promote'))
+})
+
+test('refresh persists an atomic overlay, a fresh instance reads it, and clear rolls it back', async () => {
+  const now = 1_800_000_000_000
+  const { home, cwd } = usageFixture(now)
+  try {
+    const tuning = createAdaptiveTuning({ enabled: true, dryRun: false, minSamples: 5, minSessions: 1, promoteMinCalls: 2, promoteMinSessions: 1 }, { home, now: () => now })
+    assert.equal(tuning.overlayMap(), undefined, 'no cache before the first refresh')
+    const after = await tuning.refresh()
+    const key = adaptiveProjectKey(cwd)
+    assert.ok(after.projects.some(p => p.key === key))
+    assert.deepEqual(tuning.overlayMap()[key].promote, ['cua', 'read'])
+    const saved = JSON.parse(readFileSync(adaptiveStorePath(home), 'utf8'))
+    assert.equal(saved.version, 1)
+    assert.ok(Array.isArray(saved.projects[key].promoted))
+    assert.ok(typeof saved.projects[key].toolHash === 'string')
+    assert.ok(saved.projects[key].window.from < saved.projects[key].window.to)
+
+    const fresh = createAdaptiveTuning({ enabled: true, dryRun: false, minSamples: 5, minSessions: 1, promoteMinCalls: 2, promoteMinSessions: 1 }, { home, now: () => now })
+    assert.equal(fresh.snapshot().updatedAt, now)
+    assert.deepEqual(fresh.overlayMap(), tuning.overlayMap(), 'cache is read before any new scan')
+    assert.deepEqual(fresh.clear().projects, [])
+    assert.equal(fresh.overlayMap(), undefined)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('dry run records the candidates but never produces an overlay; corrupt JSON falls back safely', async () => {
+  const now = 1_800_000_000_000
+  const { home } = usageFixture(now)
+  try {
+    const dry = createAdaptiveTuning({ enabled: true, dryRun: true, minSamples: 5, minSessions: 1, promoteMinCalls: 2, promoteMinSessions: 1 }, { home, now: () => now })
+    const state = await dry.refresh()
+    assert.equal(state.mode, 'dry')
+    assert.equal(dry.overlayMap(), undefined)
+    const key = adaptiveProjectKey('C:\\work\\alpha')
+    assert.ok(state.projects.find(p => p.key === key).decisions.some(d => d.action === 'promote' && d.tool === 'read'))
+
+    const path = adaptiveStorePath(home)
+    writeFileSync(path, '{ not json')
+    const broken = createAdaptiveTuning({ enabled: true, dryRun: false }, { home, now: () => now })
+    assert.match(broken.snapshot().error, /profile/)
+    assert.deepEqual(broken.snapshot().projects, [])
+    assert.equal(broken.overlayMap(), undefined)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('an adaptive overlay applies only to its own project and a snapshot is frozen for the session', () => {
+  const index = new Map(['toolbox', 'read', 'weather'].map(name => [name, { name, description: name }]))
+  const registry = { conditionalNames: () => new Set() }
+  let overlays = { 'c:\\work\\': { promote: ['weather'] } }
+  const visibility = createVisibility({ get: () => undefined }, registry,
+    { toolName: 'toolbox', eager: [], autoEager: true, hideOthers: true }, {}, { overlayMap: () => overlays })
+  const selection = { eager: [], groups: {}, tools: {}, categories: {}, presets: {} }
+  const snapshot = visibility.snapshot(selection, '')
+  assert.ok(visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('weather'))
+  assert.ok(!visibility.resolve(snapshot, index, undefined, undefined, 'd:\\other\\').has('weather'))
+  overlays = { 'c:\\work\\': { promote: ['bash'] } }
+  assert.ok(visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('weather'), 'existing snapshot stays frozen')
+  assert.ok(!visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('bash'))
+  assert.ok(!visibility.resolve(visibility.snapshot(selection, ''), index, undefined, undefined, 'c:\\work\\').has('weather'), 'a later snapshot sees the next overlay')
+})
