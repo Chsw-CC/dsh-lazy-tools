@@ -1,6 +1,6 @@
 {
   "name": "@chsw/dsh-lazy-tools",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "按需收纳工具，精简命令输出并回看原文，支持带历史换模式、按模式开启内置棋谱压缩，并内置可配置的「破甲模式」预设与拒绝重锚。",
   "license": "MIT",
   "type": "module",
@@ -52,6 +52,7 @@
     "test:compression": "node scripts/check-compression.mjs",
     "test:kifu": "node scripts/check-kifu.mjs",
     "test:bash": "node scripts/check-bash.mjs",
+    "test:ptc-slim": "node scripts/check-ptc-slim.mjs",
     "check": "node --check lib/index.js && bun test tests/",
     "measure": "node scripts/measure-first-call.mjs",
     "bench": "node scripts/bench-catalog.mjs",

@@ -40,6 +40,8 @@
 - **核心工具常驻，长尾工具按需发现**：常用工具直接调用，低频工具与静态 MCP 工具收进统一的 `toolbox`；DSH 原生 on-demand MCP 与 `deferLoading` 工具也能一起工作。
 - **精细放行面板**：按插件、功能分类、工具分组或 Agent 预设调整放行范围，支持搜索、中文简介机翻、提示词占比估算、风险提醒与收纳建议。
 - **调用统计与推荐**：按轮次与会话统计真实调用，识别从未下发给模型的工具，并给出放行或收纳建议。
+- **自适应常驻调优（可选）**：按工作区读取最近 30 天的本地会话日志，7 天 / 30 天双窗口把近期高频工具自动加入常驻，并撤回长期不用的自动加项。默认关闭，默认只试运行。
+- **PTC 返回类型折叠（可选）**：`ptcSlim: dry|on` 可把 `tools:sdk` 的 `ToolOutputMap` 折叠成 `unknown` 映射类型，保留 `ToolArgsMap` 与调用签名。
 - **本地输出压缩与回看**：精简测试、构建、Git、搜索等命令输出，支持 `&&` 链式与管道到 `head`、`tail`、`cat` 的命令，并可凭回看编号取回原文。
 - **工作区规则**：用 `projects` 和 `noDefer` 为不同项目目录设置独立规则，进入对应目录自动生效。
 - **运行时识别**：运行时自动放行 UI、图片和上下文压缩工具，后装的同类插件无需等待本插件更新也能生效。
@@ -153,6 +155,16 @@
 - 从全局和预设的选择开始，先收纳 `defer`，再放行 `eager`。工具名仅支持 `*` 通配。全局 `noDefer` 固定项和受保护工具优先。收纳仍允许通过工具箱访问，不能用作权限控制。
 - 规则随会话的预设选择一起冻结。每步开始读取宿主已确认的目录，仅切换到另一条规则或离开匹配范围时才因目录变化重建视图。单次 Shell 的 `cd` 不会切换会话。缺少目录服务时使用会话初始目录。
 - 面板显示全局或预设的基础方案和固定项，保存或重置基础方案会保留这两个字段。修改或删除字段后，新建会话验证效果。
+
+### 自适应常驻调优（`adaptive`）
+
+默认关闭。数据只来自本机 `<DSH_HOME>/sessions` 的会话日志，由插件在后台扫描，不在模型步骤内执行；只保留每个工具在 7 天和 30 天窗口的调用次数、覆盖会话数及最后调用时间，不保存提示词或工具输出。
+
+- 用 `adaptive.enabled: true` 开启。默认 `dryRun: true` 只把候选和依据显示在「工具放行 → 调用统计」下方，不改变工具可见性；确认结果后设 `dryRun: false` 才会把 `promote` 候选加入自动覆盖层。
+- 项目（会话 cwd）的 30 天样本达到 `minSamples`（默认 200 次调用）和 `minSessions`（默认 2 个会话）后，近期窗口（`windows[0]`，默认 7 天）内调用达到 `promoteMinCalls`（默认 3）且覆盖 `promoteMinSessions`（默认 2）个会话的工具才会成为 promote 候选。
+- 自动加入过的工具距上次调用超过 `demoteIdleDays`（默认 30 天）时撤回。手工 `eager`、`projects`、`noDefer` 和受保护工具（受保护名单、条件工具、`run_code` 等）不会被自动改成收纳；`neverPromote` 支持精确名字或 `*` 通配。
+- 自动结果只写入 `<DSH_HOME>/plugins-data/dsh-lazy-tools/adaptive.json` 的独立覆盖层，不改写 `eager.json`。候选在新建会话读取的冻结快照里生效，已有会话不变。面板「调用统计」下的「重新扫描」重新读取日志，「清空结果」清除覆盖层与缓存。
+- 首次启用时先读缓存，再异步扫描；损坏或缺失的缓存按空配置处理。扫描容忍损坏的 zstd 帧和半行，坏帧与半行单独计数后跳过；文件数、总字节有上限。
 
 ### 按 Agent 预设和功能收纳
 
@@ -272,6 +284,12 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 插件在提交摘要前检查全部来源，只在宿主最终采用该摘要时保存对应原文。保持压缩开启时，调整阈值不会清空已采用的编号。工具被临时禁用或排除期间无法回看，恢复原工具和权限后可在有效期内继续使用。重新注册的同名工具不能读取原工具的记录。
 
 回看缓存仅在内存中，每个智能体最多 8 条，插件实例最多 64 条，合计按 UTF-16 估算不超过 4 MiB。这里不改变宿主自身的日志与会话留存策略。面板统计仅记录本次插件运行期间的计数。估算净节省等于压缩前后 Token 差额减去回看原文的估算量，实际账单还取决于模型、缓存和其余上下文。
+
+### PTC SDK 返回类型折叠（`ptcSlim`）
+
+默认 `off`。设为 `dry` 时只统计可折叠的字符数并显示在「输出压缩」页，不改写提示词；设为 `on` 时在 `system-prompt/assemble` 后把 `tools:sdk` 段落中生成的 `interface ToolOutputMap { ... }` 替换为 `type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };`，紧邻的 `type ToolName` 和 `tools` 声明仍成立。`ToolArgsMap`、参数说明和调用签名完整保留，运行时行为不变。
+
+只替换结构完整、可识别的生成块：内容截断、已经折叠、`complete` 独占的提示词段落或结构不符时原样跳过。折叠后模型读不到返回字段的类型，需要精确返回类型时保持关闭。
 
 ### 带历史复制到另一模式
 
@@ -454,6 +472,18 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称
     compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
+    ptcSlim: off                  # off / dry / on：折叠 tools:sdk 的 ToolOutputMap 返回类型
+    adaptive:                     # 可选：按本地会话日志自动常驻高频工具，默认关闭
+      enabled: false
+      dryRun: true
+      windows: [7, 30]
+      minSamples: 200
+      promoteMinCalls: 3
+      demoteIdleDays: 30
+      minSessions: 2
+      promoteMinSessions: 2
+      maxPromoted: 20
+      neverPromote: []
     purgePreset: true             # 注册内置「破甲模式」预设；false 完全关闭
     purgePresetId: purge          # 预设 id（与 dsh-purge-changer 冲突时可改名）
     purgePresetName: 破甲模式
@@ -513,7 +543,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 ## 行为边界
 
-插件建立目录时临时解除自身的限制，按当前 Agent 读取仍受其他插件限制的工具集。已被宿主隐藏的工具不会因此重新开放。依赖参数的守卫和审批仍在实际调用时判断，目录中可见的工具也可能被拒绝。PTC 模式依赖宿主按可见范围生成 SDK，未折叠常驻工具的 `ToolOutputMap` 返回类型。
+插件建立目录时临时解除自身的限制，按当前 Agent 读取仍受其他插件限制的工具集。已被宿主隐藏的工具不会因此重新开放。依赖参数的守卫和审批仍在实际调用时判断，目录中可见的工具也可能被拒绝。PTC 模式依赖宿主按可见范围生成 SDK；默认保留常驻工具的 `ToolOutputMap` 返回类型，可用 `ptcSlim` 选择 dry / on。
 
 - **失败开放**：工具箱自身没注册成功时不收窄视图（否则 agent 会失去全部能力），下一步重试；
   连续失败 3 次后保持全开，不再打扰注册表。

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, mock, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { adaptiveProjectKey } from '../lib/adaptive.js'
 
 // The developer's saved tool visibility and compression preferences are not test fixtures.
 let previousHome
@@ -624,6 +625,51 @@ test('config schema keeps includePlugins volatile and accepts eager:false', () =
   assert.equal(Config({ purgePromptFile: '' }).purgePromptFile, '')
   assert.equal(Config({ purgePreset: false, purgeProtocol: false }).purgePreset, false)
   assert.equal(Config({ purgePreset: false, purgeProtocol: false }).purgeProtocol, false)
+  assert.equal(parsed.ptcSlim, 'off')
+  assert.equal(Config({ ptcSlim: 'dry' }).ptcSlim, 'dry')
+  assert.equal(Config({ ptcSlim: 'on' }).ptcSlim, 'on')
+  assert.equal(parsed.adaptive.enabled, false)
+  assert.equal(parsed.adaptive.dryRun, true)
+  assert.deepEqual([...parsed.adaptive.windows], [7, 30])
+  assert.equal(parsed.adaptive.minSamples, 200)
+  assert.equal(parsed.adaptive.promoteMinCalls, 3)
+  assert.equal(parsed.adaptive.demoteIdleDays, 30)
+  assert.equal(Config({ adaptive: { enabled: true, dryRun: false } }).adaptive.enabled, true)
+})
+
+test('ptcSlim is opt-in and folds tools:sdk only in on mode', async () => {
+  const sdk = [
+    'interface ToolArgsMap {',
+    '  read: { path: string };',
+    '}',
+    '',
+    'interface ToolOutputMap {',
+    '  read: { text: string };',
+    '}',
+    '',
+    'type ToolName = keyof ToolOutputMap',
+    'declare const tools: {',
+    '  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;',
+    '}',
+  ].join('\n')
+  const presentation = () => ({ sections: [{ name: 'tools:sdk', text: sdk }] })
+  mount()
+  assert.equal(handlers.has('system-prompt/assemble'), false, 'off registers no listener')
+
+  mount({ ptcSlim: 'dry' })
+  const dryHandler = handlers.get('system-prompt/assemble')
+  const dryInput = presentation()
+  const dryResult = await dryHandler(dryInput, {}, async () => dryInput)
+  assert.equal(dryResult, dryInput)
+  assert.equal(dryResult.sections[0].text, sdk)
+
+  mount({ ptcSlim: 'on' })
+  const onHandler = handlers.get('system-prompt/assemble')
+  const onInput = presentation()
+  const onResult = await onHandler(onInput, {}, async () => onInput)
+  assert.equal(onResult.sections[0].text.includes('interface ToolOutputMap'), false)
+  assert.match(onResult.sections[0].text, /type ToolOutputMap = \{ \[K in keyof ToolArgsMap\]: unknown \};/)
+  assert.match(onResult.sections[0].text, /interface ToolArgsMap/)
 })
 
 test('registers exactly one toolbox tool and a stable guide section', () => {
@@ -1846,4 +1892,40 @@ test('0.3 registry: a name the step did not declare is refused, not dispatched',
   const exec = { ...makeExec(agent), toolStep }
   await assert.rejects(() => toolbox.execute({ action: 'call', tool: 'weather', arguments: {} }, exec), /unknown tool/)
   assert.equal(prepared.length, 0, 'an undeclared name never reaches the pipeline')
+})
+
+test('adaptive overlay adds an auto-promoted tool to a new agent view only', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const previous = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'lazy-adaptive-'))
+  process.env.DSH_HOME = home
+  try {
+    const key = adaptiveProjectKey('C:/work/alpha')
+    const betaKey = adaptiveProjectKey('C:/work/beta')
+    const dir = join(home, 'plugins-data', 'dsh-lazy-tools')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'adaptive.json'), JSON.stringify({ version: 1, updatedAt: 1, scan: null,
+      projects: {
+        [key]: { key, cwd: 'C:/work/alpha', promoted: ['research_a'], decisions: [] },
+        [betaKey]: { key: betaKey, cwd: 'C:/work/beta', promoted: ['other_hot'], decisions: [] },
+      } }))
+    definitions = liveDefinitions().concat([{ name: 'research_a', description: 'Research' }, { name: 'other_hot', description: 'Hot' }])
+    restricted.length = 0
+    apply(makeContext(), { adaptive: { enabled: true, dryRun: false } })
+    const agent = makeAgent('adaptive-new')
+    agent.session = { header: { cwd: 'C:/work/alpha' } }
+    await handlers.get('agent/pre-step')({ agent }, async () => ({}))
+    assert.ok(restricted.at(-1).allow.includes('research_a'), 'the cached overlay applies to the new session')
+    assert.ok(!restricted.at(-1).allow.includes('other_hot'))
+    agent.session.header.cwd = 'C:/work/beta'
+    await handlers.get('agent/pre-step')({ agent }, async () => ({}))
+    assert.ok(restricted.at(-1).allow.includes('other_hot'), 'a directory change re-applies the other project overlay')
+    assert.ok(!restricted.at(-1).allow.includes('research_a'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    mount()
+  }
 })
