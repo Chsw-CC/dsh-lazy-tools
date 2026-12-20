@@ -9,8 +9,15 @@ import {
   evaluateAdaptiveProject, normalizeAdaptiveConfig, scanAdaptiveHistory, scanZstdFrames,
 } from '../lib/adaptive.js'
 import { createVisibility } from '../lib/visibility.js'
+import { sessionDirectory } from '../lib/workspaces.js'
 
 const DAY = 86_400_000
+
+test('UNC project keys match the workspace session directory normalisation', () => {
+  for (const path of ['//HOST/share/project', 'C:/work/alpha', '/home/user/project']) {
+    assert.equal(adaptiveProjectKey(path), sessionDirectory({ get: () => undefined }, { header: { cwd: path } }), path)
+  }
+})
 
 function fixture(now) {
   const home = mkdtempSync(join(tmpdir(), 'dsh-lazy-adaptive-'))
