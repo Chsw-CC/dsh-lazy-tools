@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.1
+
+- Persist tool-call usage statistics in `<DSH_HOME>/plugins-data/dsh-lazy-tools/usage.json` so the "调用统计" panel keeps its counts after a plugin update or restart. Only session id, preset, call counts, turn numbers and timestamps are stored (never prompts, arguments or results); the existing 100-session / 100-turn bounds apply. Writes are atomic and a corrupt or missing store is ignored.
+
 ## 2.3.0
 
 - Add opt-in `ptcSlim` (`off`/`dry`/`on`). `on` folds the generated `tools:sdk` `ToolOutputMap` interface to `type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };` while keeping `ToolArgsMap`, descriptions, call signatures and runtime behavior intact. The block is found by a TypeScript-aware brace/quote/comment/template scanner; a truncated, unexpected, already folded or `complete` prompt is left untouched. `dry` only collects potential savings in the output tab. Implements #21.

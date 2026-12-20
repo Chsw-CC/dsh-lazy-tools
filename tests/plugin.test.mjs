@@ -1929,3 +1929,33 @@ test('adaptive overlay adds an auto-promoted tool to a new agent view only', asy
     mount()
   }
 })
+
+test('usage totals survive a plugin reload through the shared store', async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { usageStorePath } = await import('../lib/usage.js')
+  const previous = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'lazy-usage-reload-'))
+  process.env.DSH_HOME = home
+  try {
+    definitions = liveDefinitions()
+    handlers.clear()
+    apply(makeContext(), {})
+    const agent = makeAgent('usage-reload')
+    agent.session = { id: 'usage-reload' }
+    const dispatch = handlers.get('tools/execute')
+    await dispatch({ name: 'weather', agent }, () => ({ ok: true }))
+    await new Promise(resolve => setTimeout(resolve, 350))
+    let saved = JSON.parse(readFileSync(usageStorePath(), 'utf8'))
+    assert.deepEqual(saved.sessions.find(row => row.id === 'usage-reload').calls, [['weather', 1]])
+    apply(makeContext(), {})
+    await handlers.get('tools/execute')({ name: 'weather', agent }, () => ({ ok: true }))
+    await new Promise(resolve => setTimeout(resolve, 350))
+    saved = JSON.parse(readFileSync(usageStorePath(), 'utf8'))
+    assert.deepEqual(saved.sessions.find(row => row.id === 'usage-reload').calls, [['weather', 2]])
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    mount()
+  }
+})
