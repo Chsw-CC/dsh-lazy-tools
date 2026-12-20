@@ -174,7 +174,8 @@ test('a lookback older than the count window still measures demote idle days', a
   const home = fixture(now)
   try {
     const cwd = 'C:/lookback'
-    putSession(home, 'lb', 's1', [sessionHeader('s1', cwd, now), toolCall(now - 45 * DAY, 'old_tool')])
+    const oldPath = putSession(home, 'lb', 's1', [sessionHeader('s1', cwd, now), toolCall(now - 45 * DAY, 'old_tool')])
+    utimesSync(oldPath, new Date(now - 45 * DAY), new Date(now - 45 * DAY))
     const scan = await scanAdaptiveHistory({ home, now, settings: { windows: [7, 30], demoteIdleDays: 60 } })
     const project = scan.projects[adaptiveProjectKey(cwd)]
     assert.equal(project.tools.old_tool.lastAt, now - 45 * DAY)
@@ -184,6 +185,14 @@ test('a lookback older than the count window still measures demote idle days', a
     assert.ok(kept.promoted.includes('old_tool'))
     assert.ok(!kept.decisions.some(d => d.action === 'demote'))
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('a readdir failure marks the scan incomplete', async () => {
+  const now = 1_800_000_000_000
+  const home = join(tmpdir(), 'dsh-lazy-adaptive-missing-' + now)
+  const result = await scanAdaptiveHistory({ home, now })
+  assert.equal(result.readErrors, 1)
+  assert.equal(result.complete, false)
 })
 
 test('dual-window policy promotes only recent hot tools and demotes only idle automatic promotions', () => {
@@ -279,7 +288,8 @@ test('refresh persists an atomic overlay, a fresh instance reads it, and clear r
     fresh.clear()
     const second = fresh.refresh()
     assert.notEqual(first, second, 'a new refresh starts instead of reusing the pre-clear in-flight scan')
-    await Promise.all([first, second])
+    const results = await Promise.all([first, second])
+    assert.match(results[0].error ?? '', /superseded/, 'a superseded refresh is reported as a failure')
     assert.ok(fresh.snapshot().projects.length > 0)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
@@ -303,6 +313,10 @@ test('dry run records the candidates but never produces an overlay; corrupt JSON
     assert.equal(broken.overlayMap(), undefined)
     await broken.refresh()
     assert.equal(readFileSync(path, 'utf8'), '{ not json', 'a read error never gets overwritten by a refresh')
+    writeFileSync(path, JSON.stringify({ version: 1, updatedAt: 1, scan: null, projects: {} }))
+    const recovered = await broken.refresh()
+    assert.equal(recovered.error, undefined, 'a recovered profile can be scanned again')
+    assert.equal(recovered.updatedAt, now)
     writeFileSync(path, JSON.stringify({ version: 1, updatedAt: 1, scan: null, projects: { '/work/': null } }))
     const invalidProject = createAdaptiveTuning({ enabled: true, dryRun: false }, { home, now: () => now })
     assert.match(invalidProject.snapshot().error, /profile/)

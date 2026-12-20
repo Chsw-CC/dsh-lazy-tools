@@ -92,6 +92,7 @@ test('leaves truncated, unterminated and unexpected structures unchanged', () =>
     sdk.slice(0, sdk.indexOf('declare const tools: {') + 'declare const tools: {'.length),
     sdk.slice(0, sdk.indexOf('interface ToolArgsMap {') + 'interface ToolArgsMap {'.length + 10),
     sdk.replace('  nested: { a: { b: { c: string } } };', '  nested: [string;'),
+    sdk.replace('  nested: { a: { b: { c: string } } };', '  nested: `${Foo[}`;'),
     'prefix interface ToolOutputMap {\n  a: { b: string };\n}\n\ntype ToolName = keyof ToolOutputMap\n\ndeclare const tools: {\n}\n',
     '',
     'no interfaces here',

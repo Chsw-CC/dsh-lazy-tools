@@ -7,6 +7,7 @@
 - Bound the scan by file count and byte size, tolerate corrupt zstd frames and partial lines, and fall back safely on a corrupt profile cache.
 - Harden the review pass: validate stored project records, keep previous overlays for projects a scan could not see, preserve last-call lookback for a long `demoteIdleDays`, honour `neverPromote` for cached promotions, let manual lazy rules win, count PTC `toolbox` targets, keep valid zstd prefixes, require complete `ToolArgsMap`/`tools` blocks before folding, and gate the adaptive panel endpoint on `adaptive.enabled`.
 - Harden the second review pass: filter stale logs before the file budget and sort newer first, protect partially scanned projects from idle demotion, keep active promotions before new candidates under `maxPromoted`, re-read the shared profile before merging, refuse to overwrite an unreadable cache, bound decompressed output, and validate all delimiter pairs before folding.
+- Address the third review pass: use `cutoffLookback` for the session file mtime filter, record directory read failures as an incomplete scan, cancel superseded scans and report a superseded refresh as a failure, check the cache before creating the refresh task so a recovery can be retried, and validate delimiters inside template interpolations.
 
 ## 2.2.0
 
