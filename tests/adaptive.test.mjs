@@ -101,16 +101,16 @@ test('reads plain jsonl logs and tolerates torn or corrupt zstd frames', async (
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
-test('zstd frame scan and decode agree with node zstd on concatenated frames', () => {
+test('zstd frame scan and decode agree with node zstd on concatenated frames', async () => {
   const a = zstdCompressSync(Buffer.from('{"type":"x"}\n'))
   const b = zstdCompressSync(Buffer.from('{"type":"y"}\n'))
   const both = Buffer.concat([a, b])
   const scan = scanZstdFrames(both)
   assert.equal(scan.frames.length, 2)
-  const decoded = decodeSessionLog(both)
+  const decoded = await decodeSessionLog(both)
   assert.equal(decoded.text, '{"type":"x"}\n{"type":"y"}\n')
   assert.equal(decoded.badFrames, 0)
-  assert.deepEqual(decodeSessionLog(both.subarray(0, both.length - 2)).text, '{"type":"x"}\n')
+  assert.equal((await decodeSessionLog(both.subarray(0, both.length - 2))).text, '{"type":"x"}\n')
 })
 
 test('dual-window policy promotes only recent hot tools and demotes only idle automatic promotions', () => {
