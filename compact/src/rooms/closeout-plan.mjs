@@ -287,7 +287,9 @@ export function advanceGap(next, key, covered, complete) {
     .slice()
     .sort((a, b) => a.start - b.start);
   let touched = false;
-  let prefixStarted = false;
+  // 稀疏缺口（事件数 < 坐标跨度）上一轮成功分段后 from 可能停在 chunk.end+1（下一真实事件坐标之前）；
+  // 本轮第一段仍属于计划前缀，必须继续按 chunk.events 扣减，而不能当成只有后缀被覆盖（r3-00）。
+  let prefixStarted = events < end - from + 1;
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;

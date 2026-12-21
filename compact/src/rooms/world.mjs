@@ -17,7 +17,8 @@ import { sha, hashSet } from "./kifu-model.mjs";
 
 const MAX_STAT_FILES = 200;
 
-const isNonEmptyPath = (p) => typeof p === "string" && p.trim() !== "";
+// 只拒绝空字符串：名为 " " / "  " 的文件在主流文件系统上合法，trim() 会把它们误丢（r3-05）。
+const isNonEmptyPath = (p) => typeof p === "string" && p.length > 0;
 
 /**
  * 1.9.0 及以前把单个路径字符串逐字符遍历，历史脏数据是一组单字符（含 `/`、`\`、`:`、`.`）。

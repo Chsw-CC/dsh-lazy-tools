@@ -252,8 +252,13 @@ export function findCompactionPluginMembers(inputLines) {
   {
     let quote = null;
     let flowDepth = 0;
+    let plainContinuation = false;
     const scan = (line) => {
-      let nodeStart = quote === null;
+      const continuedPlain = plainContinuation;
+      plainContinuation = false;
+      let plainOpened = false;
+      let sawColon = false;
+      let nodeStart = quote === null && !continuedPlain;
       for (let i = 0; i < line.length; i += 1) {
         const ch = line[i];
         if (quote === '"') {
@@ -273,10 +278,24 @@ export function findCompactionPluginMembers(inputLines) {
         if (ch === "[" || ch === "{") { flowDepth += 1; nodeStart = true; continue; }
         if (ch === "]" || ch === "}") { flowDepth = Math.max(0, flowDepth - 1); nodeStart = false; continue; }
         if (ch === ",") { if (flowDepth > 0) nodeStart = true; continue; }
-        if (ch === ":" && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
+        if (ch === ":" && (i + 1 >= line.length || /\s/.test(line[i + 1]))) {
+          sawColon = true;
+          nodeStart = true;
+          // 映射键值以普通标量开头时，后续行是该普通标量的续行，行首不再重新进入“节点起点”
+          // （r3-06：`prefix: Say "hello` 的续行里行首/行中的引号只是正文，不能开启跨行引号）。
+          if (flowDepth === 0) {
+            let j = i + 1;
+            while (j < line.length && (line[j] === " " || line[j] === "\t")) j += 1;
+            if (j < line.length && !/[\[\]{},"'|>!&*#%@`]/.test(line[j])) plainOpened = true;
+          }
+          continue;
+        }
         if ((ch === "-" || ch === "?") && nodeStart && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
         if ((ch === '"' || ch === "'") && nodeStart) { quote = ch; nodeStart = false; continue; }
         nodeStart = false;
+      }
+      if (quote === null) {
+        plainContinuation = flowDepth === 0 && (plainOpened || (continuedPlain && !sawColon && line.trim() !== ""));
       }
     };
     for (let i = 0; i < lines.length; i += 1) {

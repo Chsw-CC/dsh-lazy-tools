@@ -442,7 +442,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
   let bytesBefore = 0;
   let bytesAfter = 0;
   const perSession = [];
-  const sessionCounts = {};
+  const sessionCounts = Object.create(null); // 防 __proto__ 等会话名触发原型 setter（r3-04）
   const indexesRepaired = [];
   const badGraphs = [...dry.badGraphs];
   for (const dir of targetSessions) {
@@ -843,7 +843,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   const samples = [];
   const badGraphs = [];
   const comparisons = [];
-  const currentCounts = {};
+  const currentCounts = Object.create(null); // 防 __proto__ 等会话目录名触发原型 setter（r3-04）
   let applyInfoParsed = null;
   const selected = only?.length ? new Set(only) : null;
   const pendingRecords = new Map();
@@ -968,8 +968,15 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       }
     }
     let sameScope = selected === null;
-    if (Array.isArray(applyInfoParsed.scopeSessions)) {
-      const appliedScope = new Set(applyInfoParsed.scopeSessions);
+    // 旧版 APPLY.json 没有 scopeSessions：用其逐会话计数/记录推断 apply 范围；只要调用方传入的
+    // only 恰好覆盖同一范围，就仍要比较全局计数（arch2 旧记录按原范围复核不得跳过总计校验）。
+    const scopeList = Array.isArray(applyInfoParsed.scopeSessions)
+      ? applyInfoParsed.scopeSessions
+      : (applyCounts !== null
+        ? Object.keys(applyCounts)
+        : (Array.isArray(applyInfoParsed.perSession) ? applyInfoParsed.perSession.map((rec) => rec?.session).filter((sid) => typeof sid === "string") : null));
+    if (scopeList !== null) {
+      const appliedScope = new Set(scopeList);
       sameScope = appliedScope.size === sessions.length && sessions.every((dir) => appliedScope.has(nodePath.basename(dir)));
     }
     if (sameScope) {

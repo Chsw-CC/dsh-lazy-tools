@@ -318,7 +318,13 @@ export function sanitizeSummaryIds(text, graph, range) {
     for (const match of src.matchAll(re)) {
       // `e107/e113`、`n1/e20` 这类纯图编号用斜杠连接时是摘要引用（offline-fold 允许的写法），
       // 不是文件路径：不能整段保护，否则其中不存在的编号会被漏清洗。真实路径含目录名/扩展名，不匹配此形状。
-      if (re === pathRe && /^[en][0-9]{1,4}(?:\/[en][0-9]{1,4})+$/.test(match[0])) continue;
+      if (re === pathRe && /^[en][0-9]{1,4}(?:\/[en][0-9]{1,4})+$/.test(match[0])) {
+        // 只有独立引用（前后都不是 `/` `\` `.`）才排除；`e20/e9999.js` / `e20/e9999/x` 是真实路径的
+        // 前缀，必须继续保护（r3-01：否则 pathRe 只护到 e20/e9999 外，或漏护后被清洗成 e20/e?.js）。
+        const before = match.index > 0 ? src[match.index - 1] : "";
+        const after = src[match.index + match[0].length] ?? "";
+        if (!/[.\/\\]/.test(before) && !/[.\/\\]/.test(after)) continue;
+      }
       if (match[0].length > 0) protectedRanges.push([match.index, match.index + match[0].length]);
     }
   }

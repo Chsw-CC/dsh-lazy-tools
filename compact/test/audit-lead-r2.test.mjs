@@ -40,6 +40,15 @@ tests["r03 稀疏坐标分段全部成功时缺口必须清空"] = (t) => {
   });
   t.eq(partial.partial, true, "未折完保持 partial");
   t.eq(partial.offlineUncoveredHead?.events, 2, "剩余事件数 = 6 - 2 - 2 = 2");
+  t.eq(partial.offlineUncoveredHead?.from, 41, "前缀消费后游标推进到已覆盖段之后");
+  // r3-00：下一次补折只剩最后一个稀疏分段；虽然 from=41 < start=50，仍必须识别为前缀并清账。
+  const resumed = applyCloseoutOutcome(partial, {
+    tier: "chunked", folded: 1, chunks: 1,
+    covered: [{ start: 50, end: 60, events: 2 }],
+    remaining: [],
+  });
+  t.eq(resumed.offlineUncoveredHead, undefined, "续折的最后稀疏分段必须扣减掉剩余缺口");
+  t.eq(resumed.partial, undefined, "全部事件覆盖后不得仍为 partial");
 };
 
 tests["r04 斜杠连接的图编号引用不得被当成文件路径保护"] = (t) => {
@@ -49,6 +58,11 @@ tests["r04 斜杠连接的图编号引用不得被当成文件路径保护"] = (
   t.includes(got.text, "src/e20/e9999.mjs", "真实文件路径仍原样保护");
   t.eq(got.removed.includes("e9999"), true, "removed 记录 e9999");
   t.eq(got.removed.includes("e20"), false, "真实存在的 e20 不记录");
+  // r3-01：e20/e9999.js 是真实文件路径（pathRe 只匹配到 e20/e9999 这一段，fileRe 因前界不匹配），必须保护前缀。
+  const got2 = sanitizeSummaryIds("保留 e20/e9999.js；清理独立 e20/e9999", graph, { start: 1, end: 2 });
+  t.includes(got2.text, "e20/e9999.js", "带扩展名的真实路径前缀不得被当纯编号组合清洗");
+  t.includes(got2.text, "独立 e20/e?", "独立斜杠引用仍逐项清洗");
+  t.eq(got2.removed.includes("e9999"), true, "仅独立引用的 e9999 被记录移除");
 };
 
 tests["r05 回滚只保留快照之后提交的版本；快照前的旧提交不得覆盖快照里的更晚结算"] = (t) => {
@@ -98,6 +112,29 @@ tests["r06/r07 存活进程的锁即使超龄也不回收；失效锁原子回�
     t.eq(got.ok, true, "闸门释放后死进程遗留锁可回收");
     t.eq(releaseGraphLock(got), true, "释放自己的锁");
     t.eq(nodeFs.existsSync(lockFile), false, "锁文件已移除");
+    // r3-03：无法解析的闸门无法确认持有者，绝不能删除/进入回收。
+    nodeFs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, at: Date.now(), token: "dead-r3" }), "utf8");
+    nodeFs.writeFileSync(`${lockFile}.reclaim`, "", "utf8");
+    const malformedGate = acquireGraphLock(dir);
+    t.eq(malformedGate.ok, false, "空/损坏闸门无法确认持有者时拒绝回收");
+    t.eq(nodeFs.existsSync(`${lockFile}.reclaim`), true, "无法确认所有权的闸门不得删除");
+    t.includes(nodeFs.readFileSync(lockFile, "utf8"), "dead-r3", "不得绕过闸门删除死锁");
+    nodeFs.rmSync(`${lockFile}.reclaim`, { force: true });
+    // r3-02：释放锁时临时 rm 失败应保留重试路径，下次 acquire 自动清理自己结束操作的遗留锁。
+    const held = acquireGraphLock(dir);
+    t.eq(held.ok, true, "回收后可正常获取");
+    const realRm = nodeFs.rmSync;
+    nodeFs.rmSync = (target, options) => {
+      if (String(target) === lockFile) { const err = new Error("injected EACCES"); err.code = "EACCES"; throw err; }
+      return realRm(target, options);
+    };
+    let releaseFailed;
+    try { releaseFailed = releaseGraphLock(held); } finally { nodeFs.rmSync = realRm; }
+    t.eq(releaseFailed, false, "临时 rm 失败导致本次释放返回 false");
+    t.eq(nodeFs.existsSync(lockFile), true, "遗留锁仍在盘上");
+    const retried = acquireGraphLock(dir);
+    t.eq(retried.ok, true, "下一次 acquire 必须重试清理本进程已结束操作的遗留锁");
+    t.eq(releaseGraphLock(retried), true, "新锁可正常释放");
   } finally {
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
@@ -112,6 +149,9 @@ tests["r11 合法重复单字符路径恢复，带路径标点的历史污染仍
     const w2 = createWorldTracker({ cwd: dir });
     w2.restore(["a", "b", "c"]);
     t.eq(w2.size, 3, "三个不同单字符文件名也是合法路径，不得仅凭长度丢弃");
+    const ws = createWorldTracker({ cwd: dir });
+    ws.touch("  ");
+    t.eq(ws.size, 1, "r3-05：仅由空格组成的合法文件名不得被 trim 误丢");
     const polluted = createWorldTracker({ cwd: dir });
     polluted.restore(["D", ":", "/", "p", "r", "o", "j", "/", "a", "."]);
     t.eq(polluted.size, 0, "带路径标点的逐字符污染仍过滤");
@@ -156,6 +196,24 @@ tests["r12/r13 YAML 结构扫描：普通标量逗号后的引号不跨行；引
   t.eq(foundQuoted.members.length, 1, "闭合引号后的真实 plugins 成员被找到");
   t.eq(foundQuoted.members[0]?.idIndex, 8, "成员行号指向真实 plugins 之后");
   t.eq(Number.isInteger(foundQuoted.members[0]?.nameIndex), true, "闭合引号之后的结构必须重新可见");
+
+  // r3-06：普通标量续行里的引号也只是正文，不得开启跨行引号吞掉后续真实 plugins。
+  const multiPlain = [
+    "- id: preset-r306",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    persona:",
+    '      prefix: Say "hello',
+    '      world "still plain',
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ];
+  const foundMulti = findCompactionPluginMembers(multiPlain);
+  t.eq(foundMulti.structured, true, "普通标量多行续行仍识别结构化 preset");
+  t.eq(foundMulti.members.length, 1, "续行引号不得屏蔽真实 plugins 成员");
+  t.eq(foundMulti.members[0]?.idIndex, 7, "成员行号指向真实 plugins 之后");
 };
 
 tests["r09/r10 合并插入同 ID 更新时保留 |+ 尾部空行与块标量正文的空白缩进"] = (t) => {

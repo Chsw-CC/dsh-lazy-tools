@@ -37,6 +37,8 @@ test('r16 confirmations with trailing punctuation still re-anchor; new requests 
   assert.equal(reanchorFor('yes!'), true, 'yes! is confirmation')
   assert.equal(reanchorFor('可以。'), true, '可以。 is confirmation')
   assert.equal(reanchorFor('好的!!'), true, '好的!! is confirmation')
+  assert.equal(reanchorFor('好好'), true, '好好 is confirmation')
+  assert.equal(reanchorFor('好好好。'), true, '好好好。 is confirmation')
   assert.equal(reanchorFor('OK, now write something else'), false, 'a new request is not confirmation')
   assert.equal(reanchorFor('可以，不过先换个话题'), false, 'switch topic is a new request')
 })
@@ -48,4 +50,12 @@ test('r14 instead-detection stays correct for long punctuation-free input', () =
   reanchorFor('explain '.repeat(10000))
   const ms = performance.now() - started
   assert.ok(ms < 1000, `long punctuation-free input must stay fast (took ${ms.toFixed(0)}ms)`)
+  // r3-07：长内联代码里的 instead 替换请求不能被 200 字符界漏掉，也不能被代码里的 continue 误当继续。
+  const longReplace = 'Please explain `for (;;) { continue; /*' + 'x'.repeat(220) + '*/ }` instead'
+  assert.equal(reanchorFor(longReplace), false, 'long explain ... instead must still count as a replacement request')
+  // r3-08：尾部非标点字符使剥离失败时仍必须线性；旧正则回溯在 32k 句点上会显著变慢。
+  const started2 = performance.now()
+  reanchorFor('OK' + '.'.repeat(32000) + 'x')
+  const ms2 = performance.now() - started2
+  assert.ok(ms2 < 500, `trailing-punctuation strip must stay linear (took ${ms2.toFixed(0)}ms)`)
 })

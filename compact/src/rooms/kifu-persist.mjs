@@ -102,14 +102,50 @@ export function graphLockPath(dir) {
   return nodePath.join(dir, GRAPH_LOCK_NAME);
 }
 
+/** 已结束操作释放锁失败时保留 (lockFile → token)，下次 acquire 可重试清理自己的遗留锁（r3-02）。 */
+const pendingReleaseTokens = new Map();
+
 /**
- * 获取会话级写入锁（O_EXCL 创建锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥。
+ * 原子排他创建完整文件：先把 payload 写进唯一临时文件，再用 hard link 原子链接到目标名。
+ * 目标要么不存在（创建成功），要么已存在（EEXIST）；不会出现“文件已存在但内容尚未写完”的中间态。
+ * 不支持硬链接的文件系统退回 O_EXCL 直接写。
+ */
+function writeExclusiveAtomic(file, payload) {
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  nodeFs.writeFileSync(temp, payload, "utf8");
+  try {
+    try {
+      nodeFs.linkSync(temp, file);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST") return false;
+      try {
+        nodeFs.writeFileSync(file, payload, { encoding: "utf8", flag: "wx" });
+        return true;
+      } catch (fallbackError) {
+        if (fallbackError?.code === "EEXIST") return false;
+        throw fallbackError;
+      }
+    }
+  } finally {
+    try { nodeFs.rmSync(temp, { force: true }); } catch { /* 临时文件清理失败不影响结果 */ }
+  }
+}
+
+function processAlive(pid) {
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+/**
+ * 获取会话级写入锁（原子排他创建完整锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥。
  *
  * 所有权规则：
  *   · 持有进程仍存活（含当前进程）时绝不因超时回收——暂停/慢写入的持有者恢复后仍是唯一写方；
- *   · 只有持有进程已死，或锁文件损坏/无 pid 且超过 staleMs，才允许回收；
- *   · 回收通过独立的 `.reclaim` 闸门串行化：闸门内重新读取并确认旧锁仍失效后只 unlink 旧锁，
- *     释放闸门后才用 O_EXCL 竞争新锁。不会 rename 别人的新锁，两个回收者也不可能同时进入临界区。
+ *   · 只有持有进程已死，或无法解析的遗留锁且超过保守时限，才允许回收；
+ *   · 回收通过 `.reclaim` 闸门串行化：闸门也原子创建（内容完整后才可见），无法确认持有者的闸门
+ *     绝不删除；确认持有者已死时用 rename 原子取走并核对内容所有权，清理后重新竞争闸门；
+ *   · 闸门内重读确认旧锁仍是同一失效锁才 unlink，释放闸门后才竞争创建新锁。
  * 冲突时返回 ok:false，由调用方保留现有数据。
  */
 export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
@@ -136,20 +172,13 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
     try { info = JSON.parse(raw); } catch { info = null; }
     const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
     const at = info && Number.isFinite(Number(info.at)) ? Number(info.at) : (stat?.mtimeMs ?? Date.now());
-    let alive = false;
-    if (pid !== null) {
-      if (pid === process.pid) alive = true;
-      else {
-        try { process.kill(pid, 0); alive = true; } catch (error) { alive = error?.code === "EPERM"; }
-      }
-    }
-    return { raw, info, pid, age: Date.now() - at, alive };
+    return { raw, info, pid, age: Date.now() - at, alive: pid === null ? false : processAlive(pid) };
   };
   const reclaimable = (lock) => {
     if (lock.missing || lock.error) return false;
     if (lock.pid !== null) return lock.pid !== process.pid && !lock.alive; // 存活 PID 永不因超时被抢
-    // 无 pid 的损坏/半写锁：等短暂窗口后再按 staleMs 回收（写入者可能刚创建尚未写完，但 wx 创建是原子的）。
-    return lock.info === null ? lock.age > Math.min(staleMs, 5_000) : lock.age > staleMs;
+    // 无法解析/无 pid 的旧遗留锁：新锁已原子创建不会出现半写；仅对确实损坏的旧文件用保守时限回收。
+    return lock.info === null ? lock.age > Math.max(staleMs, 5_000) : lock.age > staleMs;
   };
   const gateFile = `${lockFile}.reclaim`;
   const acquireReclaimGate = () => {
@@ -157,77 +186,100 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
     const gatePayload = JSON.stringify({ pid: process.pid, at: Date.now(), token: gateToken });
     for (let attempt = 0; attempt < 6; attempt += 1) {
       try {
-        nodeFs.writeFileSync(gateFile, gatePayload, { encoding: "utf8", flag: "wx" });
-        return { ok: true, gateToken };
-      } catch (error) {
-        if (error?.code !== "EEXIST") return { ok: false };
+        if (writeExclusiveAtomic(gateFile, gatePayload)) return { ok: true, gateToken };
+      } catch {
+        return { ok: false };
       }
-      // 闸门只在同步临界区持有（毫秒级）；若持有者已死可安全 unlink 后重新原子竞争闸门。
+      // 闸门已存在：先确认其持有者 PID。无法解析/无 PID ⇒ 无法确认所有权，绝不删除（返回 busy）。
+      let raw = "";
+      try { raw = nodeFs.readFileSync(gateFile, "utf8"); }
+      catch (error) { if (error?.code === "ENOENT") continue; return { ok: false }; }
+      let info = null;
+      try { info = JSON.parse(raw); } catch { info = null; }
+      const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
+      if (pid === null || processAlive(pid)) return { ok: false };
+      // 持有者已死：rename 是对固定路径的原子 CAS。只有 rename 成功者能清理；随后核对取走的正是
+      // 刚检查的那份闸门（raw 相同）；若误取到别人新建的新闸门，尽量原子 link 回去并退出。
+      const claim = `${gateFile}.claim-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       try {
-        const raw = nodeFs.readFileSync(gateFile, "utf8");
-        let info = null;
-        try { info = JSON.parse(raw); } catch { info = null; }
-        const pid = info && Number.isSafeInteger(Number(info.pid)) ? Number(info.pid) : null;
-        let alive = false;
-        if (pid !== null) {
-          if (pid === process.pid) alive = true;
-          else { try { process.kill(pid, 0); alive = true; } catch (e) { alive = e?.code === "EPERM"; } }
-        }
-        if (alive) return { ok: false };
-        nodeFs.rmSync(gateFile, { force: true });
+        nodeFs.renameSync(gateFile, claim);
       } catch (error) {
         if (error?.code === "ENOENT") continue;
         return { ok: false };
       }
+      let movedRaw = null;
+      try { movedRaw = nodeFs.readFileSync(claim, "utf8"); } catch { movedRaw = null; }
+      if (movedRaw !== raw) {
+        try { nodeFs.linkSync(claim, gateFile); } catch { /* 原位已有更新的闸门则保留它 */ }
+        try { nodeFs.rmSync(claim, { force: true }); } catch { /* 清理失败不影响 */ }
+        return { ok: false };
+      }
+      try { nodeFs.rmSync(claim, { force: true }); } catch { /* 死闸门清理失败则下轮 busy */ }
     }
     return { ok: false };
   };
   for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
-      nodeFs.writeFileSync(lockFile, payload, { encoding: "utf8", flag: "wx" });
-      return { ok: true, lockFile, token };
+      if (writeExclusiveAtomic(lockFile, payload)) return { ok: true, lockFile, token };
     } catch (error) {
-      if (error?.code !== "EEXIST") {
-        return { ok: false, error: `无法获取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
-      }
+      return { ok: false, error: `无法获取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
     }
     const observed = readLock();
     if (observed.missing) continue;
     if (observed.error) return { ok: false, error: `无法读取棋谱写入锁（${lockFile}）：${String(observed.error?.message ?? observed.error)}` };
+    // r3-02：本进程先前释放失败且 token 仍是自己的锁 ⇒ 先重试清理，再重新竞争。
+    const pendingToken = pendingReleaseTokens.get(lockFile);
+    if (pendingToken !== undefined && observed.info?.token === pendingToken) {
+      try {
+        nodeFs.rmSync(lockFile, { force: true });
+        pendingReleaseTokens.delete(lockFile);
+        continue;
+      } catch {
+        return { ok: false, busy: true, error: busyError };
+      }
+    }
     if (!reclaimable(observed)) return { ok: false, busy: true, error: busyError };
-    // 失效锁的回收：用独立闸门串行化；闸门内重读确认仍是失效锁，只移除旧锁（绝不 rename/移除新锁）。
+    // 失效锁的回收：用独立闸门串行化；闸门内重读确认仍是同一失效锁，只移除旧锁（绝不 rename/移除新锁）。
     const gate = acquireReclaimGate();
     if (!gate.ok) return { ok: false, busy: true, error: busyError };
     try {
       const again = readLock();
-      if (!again.missing && !again.error && reclaimable(again)) {
-        // 确认身份未被其他写方替换：与闸门外观察到的仍是同一份锁（内容相同）才 unlink。
-        if (again.raw === observed.raw) {
-          try { nodeFs.rmSync(lockFile, { force: true }); } catch { /* 下一轮 wx 会报告真实错误 */ }
-        }
+      if (!again.missing && !again.error && reclaimable(again) && again.raw === observed.raw) {
+        try { nodeFs.rmSync(lockFile, { force: true }); } catch { /* 下一轮原子创建会报告真实错误 */ }
       }
     } finally {
       try {
         const raw = nodeFs.readFileSync(gateFile, "utf8");
         let info = null;
         try { info = JSON.parse(raw); } catch { info = null; }
-        if (info?.token === gate.gateToken) nodeFs.rmSync(gateFile, { force: true });
+        if (info?.token === gate.gateToken) {
+          try { nodeFs.rmSync(gateFile, { force: true }); } catch { /* 闸门释放失败：持有者仍是我们，下次按存活 PID busy */ }
+        }
       } catch { /* 闸门已不存在 */ }
     }
-    // 释放闸门后再参与 O_EXCL 竞争：只可能有一个写入方成功创建并持有新锁。
+    // 释放闸门后再参与原子排他竞争：只可能有一个写入方成功创建并持有新锁。
   }
   return { ok: false, busy: true, error: `棋谱写入锁竞争失败（${lockFile}），已保留现有数据并拒绝提交` };
 }
 
-/** 只释放自己持有的锁（核对 token，避免误删其他写入方新建的锁）。 */
+/** 只释放自己持有的锁（核对 token，避免误删其他写入方新建的锁）；暂时失败登记待重试。 */
 export function releaseGraphLock(lock) {
   if (lock === null || lock === undefined || lock.ok !== true) return false;
+  let info = null;
   try {
-    const info = JSON.parse(nodeFs.readFileSync(lock.lockFile, "utf8"));
-    if (info?.token !== lock.token) return false;
+    info = JSON.parse(nodeFs.readFileSync(lock.lockFile, "utf8"));
+  } catch {
+    // 读不到（临时 EACCES/IO 或文件已消失）：登记 token，下次 acquire 读到同一 token 时重试清理。
+    pendingReleaseTokens.set(lock.lockFile, lock.token);
+    return false;
+  }
+  if (info?.token !== lock.token) return false;
+  try {
     nodeFs.rmSync(lock.lockFile, { force: true });
+    pendingReleaseTokens.delete(lock.lockFile);
     return true;
   } catch {
+    pendingReleaseTokens.set(lock.lockFile, lock.token);
     return false;
   }
 }
