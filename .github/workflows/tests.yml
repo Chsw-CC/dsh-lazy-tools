@@ -1,0 +1,114 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to check out for release tests
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: DSH ${{ matrix.dsh }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Pin the host in the test checkout
+        if: matrix.dsh != '0.3.0-rc.4'
+        env:
+          DSH_VERSION: ${{ matrix.dsh }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          const manifest = JSON.parse(fs.readFileSync('package.json'))
+          const deps = manifest.devDependencies
+          const version = process.env.DSH_VERSION
+          if (version.startsWith('0.2.')) {
+            deps['@deepseek-ai/cordis'] = '4.1.0'
+            delete deps['@deepseek-ai/dsh-tool-registry-native']
+            delete deps['@deepseek-ai/dsh-tool-registry-ptc']
+          }
+          if (version !== '0.3.0-rc.3') {
+            delete deps['@deepseek-ai/cordis-plugin-loader']
+            for (const key of ['agent-preset', 'agent-preset-registry', 'compaction', 'compaction-basic', 'llm']) delete deps['@deepseek-ai/dsh-' + key]
+          }
+          delete deps['@deepseek-ai/dsh-tool-bash']
+          for (const key of Object.keys(deps)) if (key.startsWith('@deepseek-ai/dsh-')) deps[key] = version
+          fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2))
+          JS
+
+      - name: Install test dependencies
+        run: npm install --no-package-lock --ignore-scripts
+
+      - name: Confirm installed host version
+        run: npm ls --depth=0 "@deepseek-ai/dsh-tools@${{ matrix.dsh }}"
+
+      - name: Syntax check
+        run: |
+          for file in lib/*.js scripts/*.mjs; do
+            node --check "$file"
+          done
+
+      - name: Test suite
+        run: bun test tests/
+
+      - name: DSH tool discovery and policy integration
+        run: bun run test:discovery
+
+      - name: DSH Native and PTC registry integration
+        if: startsWith(matrix.dsh, '0.3.')
+        run: bun run test:registry
+
+      - name: DSH PTC SDK output type folding
+        if: matrix.dsh == '0.3.0-rc.4'
+        run: bun run test:ptc-slim
+
+      - name: DSH output compression and recall
+        run: bun run test:compression
+
+      - name: DSH action card integration
+        run: bun run test:cards
+
+      - name: Check Bash schema, replay and recall
+        if: matrix.dsh == '0.3.0-rc.4'
+        run: node scripts/check-bash.mjs
+
+      - name: Verify bundled Kifu from the packed artifact
+        if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4'
+        run: |
+          mkdir -p .verify
+          tar -xzf "$(npm pack --silent --ignore-scripts)" -C .verify
+          cp scripts/check-kifu.mjs .verify/package/
+          node .verify/package/check-kifu.mjs
+
+      - name: First-call cost (informational)
+        run: node scripts/measure-first-call.mjs
