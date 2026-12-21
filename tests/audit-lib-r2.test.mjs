@@ -53,6 +53,8 @@ test('r14 instead-detection stays correct for long punctuation-free input', () =
   // r3-07：长内联代码里的 instead 替换请求不能被 200 字符界漏掉，也不能被代码里的 continue 误当继续。
   const longReplace = 'Please explain `for (;;) { continue; /*' + 'x'.repeat(220) + '*/ }` instead'
   assert.equal(reanchorFor(longReplace), false, 'long explain ... instead must still count as a replacement request')
+  assert.equal(reanchorFor('Explain `continue` instead'), false, 'capitalized Explain ... instead is a replacement request')
+  assert.equal(reanchorFor('Tell me `continue`, INSTEAD'), false, 'uppercase INSTEAD is still a replacement request')
   // r3-08：尾部非标点字符使剥离失败时仍必须线性；旧正则回溯在 32k 句点上会显著变慢。
   const started2 = performance.now()
   reanchorFor('OK' + '.'.repeat(32000) + 'x')

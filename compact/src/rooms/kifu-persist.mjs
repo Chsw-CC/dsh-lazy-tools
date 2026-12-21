@@ -104,6 +104,8 @@ export function graphLockPath(dir) {
 
 /** 已结束操作释放锁失败时保留 (lockFile → token)，下次 acquire 可重试清理自己的遗留锁（r3-02）。 */
 const pendingReleaseTokens = new Map();
+/** 已结束闸门操作释放失败时保留 (gateFile → gateToken)，下次 acquireReclaimGate 先重试清理（w4-01）。 */
+const pendingGateReleaseTokens = new Map();
 
 /**
  * 原子排他创建完整文件：先把 payload 写进唯一临时文件，再用 hard link 原子链接到目标名。
@@ -114,18 +116,16 @@ function writeExclusiveAtomic(file, payload) {
   const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   nodeFs.writeFileSync(temp, payload, "utf8");
   try {
+    // 硬链接不可用/失败时直接报错，不退回“先建空文件再写内容”的不安全路径：否则进程在写完身份前
+    // 中断会留下无法解析、且按所有权规则无法回收的锁/闸门（arch4）。调用方保留现有数据并返回错误。
     try {
       nodeFs.linkSync(temp, file);
       return true;
     } catch (error) {
       if (error?.code === "EEXIST") return false;
-      try {
-        nodeFs.writeFileSync(file, payload, { encoding: "utf8", flag: "wx" });
-        return true;
-      } catch (fallbackError) {
-        if (fallbackError?.code === "EEXIST") return false;
-        throw fallbackError;
-      }
+      const wrapped = new Error(`原子创建排他文件失败（${file}）：${String(error?.message ?? error)}`);
+      wrapped.code = error?.code ?? "ELINK";
+      throw wrapped;
     }
   } finally {
     try { nodeFs.rmSync(temp, { force: true }); } catch { /* 临时文件清理失败不影响结果 */ }
@@ -196,6 +196,18 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
       catch (error) { if (error?.code === "ENOENT") continue; return { ok: false }; }
       let info = null;
       try { info = JSON.parse(raw); } catch { info = null; }
+      // w4-01：本进程已结束的闸门操作若上次释放失败（临时 EACCES 等），token 一致时先重试清理，
+      // 否则存活 PID 会让闸门永远挡住本会话的后续写入。
+      const pendingGateToken = pendingGateReleaseTokens.get(gateFile);
+      if (pendingGateToken !== undefined && info?.token === pendingGateToken) {
+        try {
+          nodeFs.rmSync(gateFile, { force: true });
+          pendingGateReleaseTokens.delete(gateFile);
+          continue;
+        } catch {
+          return { ok: false };
+        }
+      }
       const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
       if (pid === null || processAlive(pid)) return { ok: false };
       // 持有者已死：rename 是对固定路径的原子 CAS。只有 rename 成功者能清理；随后核对取走的正是
@@ -253,9 +265,17 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
         let info = null;
         try { info = JSON.parse(raw); } catch { info = null; }
         if (info?.token === gate.gateToken) {
-          try { nodeFs.rmSync(gateFile, { force: true }); } catch { /* 闸门释放失败：持有者仍是我们，下次按存活 PID busy */ }
+          try {
+            nodeFs.rmSync(gateFile, { force: true });
+            pendingGateReleaseTokens.delete(gateFile);
+          } catch {
+            // 闸门释放失败：记录已结束操作的 token，下次 acquireReclaimGate 核对同一 token 后重试清理。
+            pendingGateReleaseTokens.set(gateFile, gate.gateToken);
+          }
         }
-      } catch { /* 闸门已不存在 */ }
+      } catch (error) {
+        if (error?.code !== "ENOENT") pendingGateReleaseTokens.set(gateFile, gate.gateToken);
+      }
     }
     // 释放闸门后再参与原子排他竞争：只可能有一个写入方成功创建并持有新锁。
   }

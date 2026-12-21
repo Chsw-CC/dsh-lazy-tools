@@ -49,6 +49,12 @@ tests["r03 稀疏坐标分段全部成功时缺口必须清空"] = (t) => {
   });
   t.eq(resumed.offlineUncoveredHead, undefined, "续折的最后稀疏分段必须扣减掉剩余缺口");
   t.eq(resumed.partial, undefined, "全部事件覆盖后不得仍为 partial");
+  // unverified finding 的保守处理：稀疏缺口只覆盖尾段且区间没有 events 计数时，不得清空整个缺口。
+  const suffixOnly = applyCloseoutOutcome({ offlineUncoveredHead: { from: 10, end: 60, events: 6 } }, {
+    tier: "chunked", folded: 1, chunks: 3, covered: [{ start: 50, end: 60 }], remaining: [],
+  });
+  t.eq(suffixOnly.offlineUncoveredHead?.events, 6, "无事件计数的单尾段覆盖不得删除整个稀疏缺口");
+  t.eq(suffixOnly.offlineUncoveredHead?.from, 10, "缺口起点保持不动");
 };
 
 tests["r04 斜杠连接的图编号引用不得被当成文件路径保护"] = (t) => {
@@ -63,6 +69,10 @@ tests["r04 斜杠连接的图编号引用不得被当成文件路径保护"] = (
   t.includes(got2.text, "e20/e9999.js", "带扩展名的真实路径前缀不得被当纯编号组合清洗");
   t.includes(got2.text, "独立 e20/e?", "独立斜杠引用仍逐项清洗");
   t.eq(got2.removed.includes("e9999"), true, "仅独立引用的 e9999 被记录移除");
+  // w4-00：句末英文句号不是文件扩展名，未知编号仍必须被清洗。
+  const got3 = sanitizeSummaryIds("见 e20/e9999. 结束", graph, { start: 1, end: 2 });
+  t.includes(got3.text, "e20/e?.", "句末点号后的未知编号必须清洗");
+  t.eq(got3.removed.includes("e9999"), true, "removed 记录句末点号前的 e9999");
 };
 
 tests["r05 回滚只保留快照之后提交的版本；快照前的旧提交不得覆盖快照里的更晚结算"] = (t) => {
@@ -135,6 +145,23 @@ tests["r06/r07 存活进程的锁即使超龄也不回收；失效锁原子回�
     const retried = acquireGraphLock(dir);
     t.eq(retried.ok, true, "下一次 acquire 必须重试清理本进程已结束操作的遗留锁");
     t.eq(releaseGraphLock(retried), true, "新锁可正常释放");
+    // w4-01：回收闸门释放遇临时错误时，保留已结束闸门操作的 token，下次回收先重试清理闸门。
+    nodeFs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, at: Date.now(), token: "dead-gate" }), "utf8");
+    const realRm2 = nodeFs.rmSync;
+    nodeFs.rmSync = (target, options) => {
+      if (String(target).endsWith(".reclaim")) { const err = new Error("injected gate EACCES"); err.code = "EACCES"; throw err; }
+      return realRm2(target, options);
+    };
+    let firstAcquire;
+    try { firstAcquire = acquireGraphLock(dir); } finally { nodeFs.rmSync = realRm2; }
+    t.eq(firstAcquire.ok, true, "回收死锁成功（闸门释放失败不撤销已拿到的主锁）");
+    t.eq(nodeFs.existsSync(`${lockFile}.reclaim`), true, "模拟：旧闸门文件仍在盘上");
+    t.eq(releaseGraphLock(firstAcquire), true, "释放主锁");
+    nodeFs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, at: Date.now(), token: "dead-gate-2" }), "utf8");
+    const secondAcquire = acquireGraphLock(dir);
+    t.eq(secondAcquire.ok, true, "下次回收必须按保存的闸门 token 重试清理旧闸门并拿到锁");
+    t.eq(nodeFs.existsSync(`${lockFile}.reclaim`), false, "旧闸门已清理且新闸门已正确释放");
+    t.eq(releaseGraphLock(secondAcquire), true, "释放主锁");
   } finally {
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
@@ -204,7 +231,7 @@ tests["r12/r13 YAML 结构扫描：普通标量逗号后的引号不跨行；引
     "  config:",
     "    persona:",
     '      prefix: Say "hello',
-    '      world "still plain',
+    '        world "still plain',
     "    plugins:",
     "      - id: compaction-basic",
     "        name: '@deepseek-ai/dsh-compaction-basic'",
@@ -214,6 +241,23 @@ tests["r12/r13 YAML 结构扫描：普通标量逗号后的引号不跨行；引
   t.eq(foundMulti.structured, true, "普通标量多行续行仍识别结构化 preset");
   t.eq(foundMulti.members.length, 1, "续行引号不得屏蔽真实 plugins 成员");
   t.eq(foundMulti.members[0]?.idIndex, 7, "成员行号指向真实 plugins 之后");
+
+  // w4-05：同级带引号键开始前必须结束普通标量续行，之后的真实 plugins 仍被识别。
+  const siblingQuotedKey = [
+    "- id: preset-w405",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    prefix: hello",
+    '    "x: ": goodbye',
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ];
+  const foundSibling = findCompactionPluginMembers(siblingQuotedKey);
+  t.eq(foundSibling.structured, true, "含同级带引号键的 preset 仍识别结构化");
+  t.eq(foundSibling.members.length, 1, "同级带引号键后的真实 plugins 成员不得被跨行引号屏蔽");
+  t.eq(foundSibling.members[0]?.idIndex, 6, "成员行号指向真实 plugins 之后");
 };
 
 tests["r09/r10 合并插入同 ID 更新时保留 |+ 尾部空行与块标量正文的空白缩进"] = (t) => {

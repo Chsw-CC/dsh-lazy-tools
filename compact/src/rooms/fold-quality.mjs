@@ -322,8 +322,13 @@ export function sanitizeSummaryIds(text, graph, range) {
         // 只有独立引用（前后都不是 `/` `\` `.`）才排除；`e20/e9999.js` / `e20/e9999/x` 是真实路径的
         // 前缀，必须继续保护（r3-01：否则 pathRe 只护到 e20/e9999 外，或漏护后被清洗成 e20/e?.js）。
         const before = match.index > 0 ? src[match.index - 1] : "";
-        const after = src[match.index + match[0].length] ?? "";
-        if (!/[.\/\\]/.test(before) && !/[.\/\\]/.test(after)) continue;
+        const end = match.index + match[0].length;
+        // 必须看匹配后的多个字符才能识别扩展名：tail=".js" 是路径一部分，tail=". " 是句末句号（w4-00）。
+        const tail = src.slice(end, end + 2);
+        // 只有仍是路径的一部分才保护：前接 `\` `/`，或后接 `/` `\` 或真正的扩展名（`.` + 字母数字）；
+        // 句末英文句号 `e20/e9999.` 不是文件扩展名，未知编号必须继续被清洗（w4-00）。
+        const joinedByPath = /[\/\\]/.test(before) || /^[\/\\]/.test(tail) || /^\.[A-Za-z0-9_-]/.test(tail);
+        if (!joinedByPath) continue;
       }
       if (match[0].length > 0) protectedRanges.push([match.index, match.index + match[0].length]);
     }

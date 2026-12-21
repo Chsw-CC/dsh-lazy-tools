@@ -172,7 +172,7 @@ export function touchedPaths(tool, args) {
 // 工具输出里的候选路径也只在本次运行使用。拒绝异常值，不截成另一个文件名。
 const FILE_PATH_TOOLS = new Set(["read", "read_file", "write", "write_file", "edit", "edit_file", "multi_edit", "apply_patch"]);
 function isFilePath(value) {
-  return typeof value === "string" && value.length <= 4096 && value.trim() !== "" &&
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 &&
     !/[\0\r\n]/.test(value) && !/^[a-z][a-z\d+.-]+:\/\//i.test(value);
 }
 

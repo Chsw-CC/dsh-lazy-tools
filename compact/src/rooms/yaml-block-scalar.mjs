@@ -253,8 +253,10 @@ export function findCompactionPluginMembers(inputLines) {
     let quote = null;
     let flowDepth = 0;
     let plainContinuation = false;
+    let plainOwnerIndent = -1;
     const scan = (line) => {
       const continuedPlain = plainContinuation;
+      const lineIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
       plainContinuation = false;
       let plainOpened = false;
       let sawColon = false;
@@ -286,7 +288,10 @@ export function findCompactionPluginMembers(inputLines) {
           if (flowDepth === 0) {
             let j = i + 1;
             while (j < line.length && (line[j] === " " || line[j] === "\t")) j += 1;
-            if (j < line.length && !/[\[\]{},"'|>!&*#%@`]/.test(line[j])) plainOpened = true;
+            if (j < line.length && !/[\[\]{},"'|>!&*#%@`]/.test(line[j])) {
+              plainOpened = true;
+              plainOwnerIndent = lineIndent;
+            }
           }
           continue;
         }
@@ -309,6 +314,12 @@ export function findCompactionPluginMembers(inputLines) {
       }
       if (kind.blockScalar && kind.propertyLine !== true) continue;
       if (lines[i].trim() === "" || lines[i].trim().startsWith("#")) continue;
+      // w4-05：普通标量续行只可能是比所属键更深缩进的行；同级/更浅的下一行是新键，必须结束续行
+      // 并恢复正常引号识别（例如 `"x: ": goodbye` 这样的带引号键）。
+      if (plainContinuation) {
+        const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+        if (lead <= plainOwnerIndent) plainContinuation = false;
+      }
       scan(lines[i]);
     }
   }

@@ -289,7 +289,10 @@ export function advanceGap(next, key, covered, complete) {
   let touched = false;
   // 稀疏缺口（事件数 < 坐标跨度）上一轮成功分段后 from 可能停在 chunk.end+1（下一真实事件坐标之前）；
   // 本轮第一段仍属于计划前缀，必须继续按 chunk.events 扣减，而不能当成只有后缀被覆盖（r3-00）。
-  let prefixStarted = events < end - from + 1;
+  // 仅当覆盖区间自带真实 events 计数时才启用该推断：无 events 的普通覆盖不允许把单个尾段当整段前缀
+  // （unverified finding：{from:10,end:60,events:6} 只覆盖 [50,60] 时不得清空整个缺口）。
+  const sparseGap = events < end - from + 1;
+  let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0;
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;
@@ -311,7 +314,8 @@ export function advanceGap(next, key, covered, complete) {
       continue;
     }
     // 只在成功段正好对齐缺口尾部时从后端扣减（保留中间未覆盖的事件）。
-    if (chunk.start > from && chunk.end >= end) {
+    // 稀疏缺口且区间未携带 events 计数时无法判断尾段实际事件数：保守跳过，不清账。
+    if (chunk.start > from && chunk.end >= end && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
       const backEvents = Number.isFinite(chunk.events) && chunk.events > 0 ? Math.min(chunk.events, events) : Math.min(end - chunk.start + 1, events);
       events -= Math.max(0, backEvents);
       end = chunk.start - 1;

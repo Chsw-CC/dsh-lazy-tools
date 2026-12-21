@@ -737,6 +737,11 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
 
   if (!mergeInputsUnchanged(loaded)) {
+    // w4-02：冲突返回时没有任何边提交；清掉内存里已加入 planned 的计数，避免 mergeMany 把它
+    // 当作成功合并累计（dry-run 在上面的 !apply 分支已提前返回，计划结果不受影响）。
+    result.merged = 0;
+    result.mergedIds.length = 0;
+    delete result.graphBytesAfter;
     result.errors.push(conflictError);
     return result;
   }
@@ -745,6 +750,9 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   result.backupDir = backupDir;
   // 备份期间仍可能被不遵守写入锁的旧版写入方更新：替换基线前再次逐字节核对。
   if (!mergeInputsUnchanged(loaded)) {
+    result.merged = 0;
+    result.mergedIds.length = 0;
+    delete result.graphBytesAfter;
     result.errors.push(conflictError);
     return result;
   }
@@ -972,12 +980,16 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
     // only 恰好覆盖同一范围，就仍要比较全局计数（arch2 旧记录按原范围复核不得跳过总计校验）。
     const scopeList = Array.isArray(applyInfoParsed.scopeSessions)
       ? applyInfoParsed.scopeSessions
-      : (applyCounts !== null
-        ? Object.keys(applyCounts)
-        : (Array.isArray(applyInfoParsed.perSession) ? applyInfoParsed.perSession.map((rec) => rec?.session).filter((sid) => typeof sid === "string") : null));
+      : (applyCounts !== null ? Object.keys(applyCounts) : null);
     if (scopeList !== null) {
       const appliedScope = new Set(scopeList);
       sameScope = appliedScope.size === sessions.length && sessions.every((dir) => appliedScope.has(nodePath.basename(dir)));
+    } else if (selected !== null && Number.isInteger(applyInfoParsed.sessions)
+      && applyInfoParsed.sessions === sessions.length && selected.size === sessions.length) {
+      // w4-03：旧版 perSession 只记录实际归档 residue 的会话，绝不能拿来推断扫描范围。
+      // 无 scopeSessions/sessionCounts 时，仅当调用方 only 恰好覆盖全部会话且数量等于 apply 记录的总会话数，
+      // 才认定范围一致；默认全范围（selected===null）已由 sameScope=true 处理。
+      sameScope = true;
     }
     if (sameScope) {
       if (applyInfoParsed.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfoParsed.fromBroken}，现在 ${fromBroken}`);
