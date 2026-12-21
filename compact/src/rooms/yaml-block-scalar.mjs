@@ -251,6 +251,7 @@ export function findCompactionPluginMembers(inputLines) {
   const quotedContinuation = lines.map(() => false);
   {
     let quote = null;
+    let flowDepth = 0;
     const scan = (line) => {
       let nodeStart = quote === null;
       for (let i = 0; i < line.length; i += 1) {
@@ -267,9 +268,11 @@ export function findCompactionPluginMembers(inputLines) {
         }
         if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
         if (ch === " " || ch === "\t" || ch === "\r") continue;
-        if (ch === "[" || ch === "{") { nodeStart = true; continue; }
-        if (ch === "]" || ch === "}") { nodeStart = false; continue; }
-        if (ch === ",") { nodeStart = true; continue; }
+        // 逗号只在流式集合（[...] / {...}）里是节点分隔符；块上下文普通标量里的 `, "` 只是正文，
+        // 不能让后续引号开启跨行引号状态（r12：`prefix: Say, "hello` 是普通标量）。
+        if (ch === "[" || ch === "{") { flowDepth += 1; nodeStart = true; continue; }
+        if (ch === "]" || ch === "}") { flowDepth = Math.max(0, flowDepth - 1); nodeStart = false; continue; }
+        if (ch === ",") { if (flowDepth > 0) nodeStart = true; continue; }
         if (ch === ":" && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
         if ((ch === "-" || ch === "?") && nodeStart && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
         if ((ch === '"' || ch === "'") && nodeStart) { quote = ch; nodeStart = false; continue; }
@@ -278,12 +281,14 @@ export function findCompactionPluginMembers(inputLines) {
     };
     for (let i = 0; i < lines.length; i += 1) {
       const kind = kinds[i];
-      if (kind.blockScalar && kind.propertyLine !== true) continue;
+      // 活动引号优先：跨行引号标量里的 `suffix: |` 只是字符串正文，不能让预计算的块标量跳过
+      // 吞掉引号续行（r13）；活动引号内每一行都必须送进 scan 以找到真正的闭合引号。
       if (quote !== null) {
         quotedContinuation[i] = true;
         scan(lines[i]);
         continue;
       }
+      if (kind.blockScalar && kind.propertyLine !== true) continue;
       if (lines[i].trim() === "" || lines[i].trim().startsWith("#")) continue;
       scan(lines[i]);
     }

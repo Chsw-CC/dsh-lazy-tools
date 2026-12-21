@@ -1392,6 +1392,10 @@ function dirtyOf(g) {
       orderDrop: [],
       committedNodes: new Map(),
       committedEdges: new Map(),
+      // ★ 提交代次：区分「快照之前就已落盘」与「快照之后成功落盘」的版本。回滚只能保留后者。
+      committedNodeGen: new Map(),
+      committedEdgeGen: new Map(),
+      commitSeq: 0,
       committedScalars: scalarSnapshotOf(g),
       edgeEndpoints: edgeEndpointSnapshotOf(g),
       edgeDocNodes: new Set(),
@@ -1489,8 +1493,11 @@ export function restoreFromSnapshot(g, snapshot, snapshotDirty = null) {
   const beforeDirty = peekDirty(g);
   // 只解析一次（真机图 3.6MB，解析两遍是白烧 30ms）
   const parsed = fromJSON(snapshot);
+  // 快照时刻已完成的提交代次；之后（gen > snapshotGen）的提交才是回滚必须保留的已落盘更新。
+  const live = dirtyOf(g);
+  const snapshotGen = snapshotDirty && Number.isFinite(snapshotDirty.commitSeq) ? snapshotDirty.commitSeq : live.commitSeq;
   // 先把引用抓出来：下面 `Object.assign` 会把 `g.nodes` / `g.edges` 换成快照的表
-  const kept = rollbackFloor(g, parsed, beforeDirty);
+  const kept = rollbackFloor(g, parsed, beforeDirty, snapshotGen);
   const previousDocNodes = new Set(dirtyOf(g).edgeDocNodes);
 
   Object.assign(g, parsed);
@@ -1512,10 +1519,19 @@ export function restoreFromSnapshot(g, snapshot, snapshotDirty = null) {
  *
  * @returns {{nodes: Array<{id:string,node:any}>, edges: Array<{id:string,edge:any}>}} 按 id 数字序（= 创建序）
  */
-function rollbackFloor(g, snapshotGraph, beforeDirty) {
+function rollbackFloor(g, snapshotGraph, beforeDirty, snapshotGen = Infinity) {
   const d = dirtyOf(g);
   const pendingNodes = new Set(beforeDirty?.nodes ?? []);
   const pendingEdges = new Set(beforeDirty?.edges ?? []);
+  const nodeGen = d.committedNodeGen ?? new Map();
+  const edgeGen = d.committedEdgeGen ?? new Map();
+  // 只有快照之后成功落盘的提交（gen > snapshotGen）才能盖过快照；快照之前的提交是旧状态。
+  const committedAfterSnapshot = (id, map, gens) => {
+    if (!map.has(id)) return undefined;
+    const gen = gens.get(id);
+    if (gen === undefined) return undefined;
+    return gen > snapshotGen ? map.get(id) : undefined;
+  };
   const num = (id) => {
     const n = Number(String(id).slice(1));
     return Number.isFinite(n) ? n : 0;
@@ -1523,8 +1539,15 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
   const nodes = [];
   for (const [id, node] of Object.entries(g.nodes ?? {})) {
     if (!node) continue;
-    if (snapshotGraph.nodes?.[id] !== undefined) continue; // 快照里有 ⇒ 回滚会带回来，不用管
-    const committed = d.committedNodes.get(id);
+    const snapNode = snapshotGraph.nodes?.[id];
+    const committed = committedAfterSnapshot(id, d.committedNodes, nodeGen);
+    if (snapNode !== undefined) {
+      // 快照已有该节点：若快照之后成功提交过不同内容，保留那次提交；否则快照本身即可反映提交前状态。
+      if (committed !== undefined && JSON.stringify(committed) !== JSON.stringify(snapNode)) {
+        nodes.push({ id, node: cloneEntity(committed) });
+      }
+      continue; // 快照里有 ⇒ 回滚会带回来，不用管
+    }
     if (committed !== undefined) {
       // 快照之后曾经成功落盘：即使之后又变 dirty，也保留最后一次已提交的内容并按提交记录重标。
       nodes.push({ id, node: cloneEntity(committed) });
@@ -1537,6 +1560,7 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
   for (const [id, committed] of d.committedNodes) {
     if (snapshotGraph.nodes?.[id] !== undefined) continue;
     if (g.nodes?.[id] !== undefined) continue;
+    if (committedAfterSnapshot(id, d.committedNodes, nodeGen) === undefined) continue;
     nodes.push({ id, node: cloneEntity(committed) });
   }
   nodes.sort((a, b) => num(a.id) - num(b.id));
@@ -1544,10 +1568,10 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
   for (const [id, edge] of Object.entries(g.edges ?? {})) {
     if (!edge) continue;
     const snap = snapshotGraph.edges?.[id];
+    const committed = committedAfterSnapshot(id, d.committedEdges, edgeGen);
     if (snap !== undefined) {
-      // 快照已有同 id 边：快照之后提交过更新版本（且内容与快照不同）⇒ 保留已提交版本，
-      // 即使它后来又被失败折叠改 dirty；否则未提交的 dirty 修改允许被快照覆盖。
-      const committed = d.committedEdges.get(id);
+      // 快照已有同 id 边：只有快照之后成功提交过且与快照不同的版本才保留。
+      // 快照之前提交的旧版本（gen <= snapshotGen）不得覆盖快照里更晚的未提交结算。
       if (committed !== undefined && JSON.stringify(committed) !== JSON.stringify(snap)) {
         edges.push({ id, edge: cloneEntity(committed) });
         continue;
@@ -1555,7 +1579,6 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
       if (!pendingEdges.has(id) && JSON.stringify(edge) !== JSON.stringify(snap)) edges.push({ id, edge });
       continue;
     }
-    const committed = d.committedEdges.get(id);
     if (committed !== undefined) {
       // 快照之后创建并成功落盘：不能用当前 dirty 状态否定它的提交记录。
       edges.push({ id, edge: cloneEntity(committed) });
@@ -1567,6 +1590,7 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
   for (const [id, committed] of d.committedEdges) {
     if (snapshotGraph.edges?.[id] !== undefined) continue;
     if (g.edges?.[id] !== undefined) continue;
+    if (committedAfterSnapshot(id, d.committedEdges, edgeGen) === undefined) continue;
     edges.push({ id, edge: cloneEntity(committed) });
   }
   edges.sort((a, b) => num(a.id) - num(b.id));
@@ -1643,6 +1667,7 @@ export function peekDirty(g) {
     delEdges: [...d.delEdges],
     orderAppend: [...d.orderAppend],
     orderDrop: [...d.orderDrop],
+    commitSeq: d.commitSeq ?? 0,
     empty:
       d.nodes.size === 0 && d.edges.size === 0 && d.delNodes.size === 0 && d.delEdges.size === 0 && d.orderAppend.length === 0 && d.orderDrop.length === 0,
   };
@@ -1652,10 +1677,23 @@ export function peekDirty(g) {
 export function clearDirty(g, { commit = true } = {}) {
   const d = dirtyOf(g);
   if (commit) {
-    for (const id of d.nodes) if (g.nodes?.[id] !== undefined) d.committedNodes.set(id, cloneEntity(g.nodes[id]));
-    for (const id of d.edges) if (g.edges?.[id] !== undefined) d.committedEdges.set(id, cloneEntity(g.edges[id]));
-    for (const id of d.delNodes) d.committedNodes.delete(id);
-    for (const id of d.delEdges) d.committedEdges.delete(id);
+    d.commitSeq = (d.commitSeq ?? 0) + 1;
+    for (const id of d.nodes) if (g.nodes?.[id] !== undefined) {
+      d.committedNodes.set(id, cloneEntity(g.nodes[id]));
+      d.committedNodeGen.set(id, d.commitSeq);
+    }
+    for (const id of d.edges) if (g.edges?.[id] !== undefined) {
+      d.committedEdges.set(id, cloneEntity(g.edges[id]));
+      d.committedEdgeGen.set(id, d.commitSeq);
+    }
+    for (const id of d.delNodes) {
+      d.committedNodes.delete(id);
+      d.committedNodeGen.delete(id);
+    }
+    for (const id of d.delEdges) {
+      d.committedEdges.delete(id);
+      d.committedEdgeGen.delete(id);
+    }
     d.committedScalars = scalarSnapshotOf(g);
   }
   d.nodes.clear();

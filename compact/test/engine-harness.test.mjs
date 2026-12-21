@@ -4740,3 +4740,60 @@ tests["架构发现A archiveSession 成功但 matchesSource 复核失败：引�
     t.eq(engine.compactCalls?.length ?? 0, 0, "取消归档后不得调用折叠模型");
   }
 };
+
+tests["r00/r01 归档复核证据独立于折叠去重，且无新证据的 disposed 不得清除待核对标记"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const { confirmArchive, pendingArchive } = await import("../../lib/archive-confirm.js");
+  class EmbeddedR2 extends Engine {
+    static pendingArchive = pendingArchive;
+  }
+  const id = "r00-r01-evidence";
+  const ctx = makeCtx({ measureTotal: () => 300_000 });
+  const engine = new EmbeddedR2(ctx, {
+    graphDir: nodePath.join(graphDir, id), auto: false, growthFloorTokens: 0, minFoldTokens: 0,
+    retainRatio: 0.1, closeoutMinEvents: 100000, closeoutTimeoutMs: 5000,
+  });
+  const session = await p22Session(ctx, id);
+  for (let i = 0; i < 6; i += 1) session.push("user/message", { source: { kind: "prompt" }, content: [{ type: "text", text: "继续" }] });
+  await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+  const archivedChange = (ids) => ({ domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: ids } });
+  const waitFor = async (predicate) => { for (let i = 0; i < 80 && !predicate(); i += 1) await new Promise((r) => setTimeout(r, 20)); };
+  const readG = () => readGraphReplayed(nodePath.join(graphDir, id), id);
+  // ① 第一次归档：已提交未复核，事件数很少不需要折叠 → 结清的 closeout 留下待核对证据。
+  await confirmArchive(id, async () => {
+    await ctx.emitRaw("domain/changed", archivedChange([id]));
+    return { archived: false, committed: true, verified: false, reason: "first-offline" };
+  });
+  await waitFor(() => engine.closedOutAt.has(id));
+  for (let i = 0; i < 100; i += 1) {
+    if ((await readG()).closeout?.archiveReview === "first-offline") break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const first = await readG();
+  t.eq(first.closeout?.archiveUnverified, true, "首次未复核归档留下 archiveUnverified");
+  t.eq(first.closeout?.archiveReview, "first-offline", "记录复核失败原因");
+  // ② 取消归档后再次归档（同样未复核，原因不同）：events 不变且旧 closeout 已结清（r00 去重路径），
+  // 新证据仍必须落盘；旧代码会在去重处直接返回，archiveReview 仍是 first-offline。
+  await ctx.emitRaw("domain/changed", archivedChange([]));
+  await new Promise((r) => setTimeout(r, 30));
+  await confirmArchive(id, async () => {
+    await ctx.emitRaw("domain/changed", archivedChange([id]));
+    return { archived: false, committed: true, verified: false, reason: "second-offline" };
+  });
+  for (let i = 0; i < 100; i += 1) {
+    const graph = readGraphReplayed(nodePath.join(graphDir, id), id);
+    if (graph.closeout?.archiveReview === "second-offline") break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const second = await readGraphReplayed(nodePath.join(graphDir, id), id);
+  t.eq(second.closeout?.archiveReview, "second-offline", "去重早退前仍须保存新的归档复核证据");
+  t.eq(second.closeout?.archiveUnverified, true, "新证据仍是未复核");
+  // ③ 超过跨来源去重窗口后收到 session/disposed（evidence=null）：不得把待核对标记当已验证清除。
+  const entry = engine.closedOutAt.get(id);
+  if (entry) engine.closedOutAt.set(id, { ...entry, at: Date.now() - 20_000 });
+  await ctx.emitRaw("session/disposed", session);
+  await new Promise((r) => setTimeout(r, 150));
+  const third = await readGraphReplayed(nodePath.join(graphDir, id), id);
+  t.eq(third.closeout?.archiveUnverified, true, "无新证据的收尾必须保留 archiveUnverified");
+  t.eq(third.closeout?.archiveReview, "second-offline", "archiveReview 也必须保留");
+};

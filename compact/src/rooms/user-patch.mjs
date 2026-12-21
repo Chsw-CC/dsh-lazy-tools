@@ -315,11 +315,13 @@ function directFieldSpans(lines, keyIndent) {
     if (entry?.invalidKey || entry === null || typeof entry.key !== "string") { invalid = true; continue; }
     fields.push({ key: entry.key, rest: entry.rest, start: i, end: src.length });
   }
+  // `|+`/`>+` 块标量的尾部空行属于字符串内容，不能在字段边界处当分隔空行裁掉。
+  const keepProtected = protectedKeepScalarLines(src);
   for (let i = 0; i < fields.length; i += 1) {
     let end = i + 1 < fields.length ? fields[i + 1].start : src.length;
     while (end > fields[i].start + 1) {
       const last = src[end - 1];
-      if (last.trim() === "") { end -= 1; continue; }
+      if (last.trim() === "") { if (!keepProtected[end - 1]) end -= 1; else break; continue; }
       if (last.trim().startsWith("#") && leadingLength(last) <= keyIndent) { end -= 1; continue; }
       break;
     }
@@ -332,7 +334,7 @@ function dedentBlockLines(lines, indent) {
   if (!(indent > 0)) return lines.map((line) => String(line ?? ""));
   return lines.map((line) => {
     const raw = String(line ?? "");
-    if (raw.trim() === "") return "";
+    // 块标量正文里比内容缩进更深的纯空白行是字符串的一部分：保留超过公共缩进的空格。
     return raw.slice(Math.min(leadingLength(raw), indent));
   });
 }
@@ -347,11 +349,12 @@ function mergePartialPresetUpdate(baseLines, baseKeyIndent, updateLines, updateK
     const adjusted = [];
     for (let k = field.start; k < field.end; k += 1) {
       const raw = updateLines[k];
-      if (raw.trim() === "") { adjusted.push(""); continue; }
       if (k === field.start) {
         adjusted.push(" ".repeat(baseKeyIndent) + raw.slice(Math.min(updateKeyIndent, raw.length)));
       } else {
         const lead = leadingLength(raw);
+        // 纯空白行也按同一规则重缩进（空白行 lead===raw.length ⇒ 保留超出公共缩进的空格）；
+        // 不能把它抹成 ""，否则块标量正文中的缩进空格会丢失。
         adjusted.push(" ".repeat(baseKeyIndent + Math.max(0, lead - updateKeyIndent)) + raw.slice(lead));
       }
     }
@@ -364,8 +367,9 @@ function mergePartialPresetUpdate(baseLines, baseKeyIndent, updateLines, updateK
       }
       lines.splice(target.start, target.end - target.start, ...adjusted);
     } else {
+      const keepProtected = protectedKeepScalarLines(lines);
       let insertAt = lines.length;
-      while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt -= 1;
+      while (insertAt > 0 && lines[insertAt - 1].trim() === "" && !keepProtected[insertAt - 1]) insertAt -= 1;
       lines.splice(insertAt, 0, ...adjusted);
     }
   }

@@ -945,6 +945,17 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       ? applyInfoParsed.sessionCounts
       : null;
     if (applyCounts !== null) {
+      // 先按 apply 记录（或 apply 的 scopeSessions）逐会话核对存在性：即使本次 only 范围更小、
+      // 某个已记录会话的目录/graph.json 消失或读不出，也必须报错，不能因“不在本次枚举里”而静默跳过。
+      const recordedSessions = new Set([...Object.keys(applyCounts), ...(Array.isArray(applyInfoParsed.scopeSessions) ? applyInfoParsed.scopeSessions : [])]);
+      for (const sid of recordedSessions) {
+        if (typeof sid !== "string" || (selected && !selected.has(sid))) continue;
+        if (!Object.hasOwn(currentCounts, sid)) {
+          // 缺失目录（pendingRecords）与读不出的坏图（badGraphs）已在上面逐条报告，不重复计数。
+          const already = pendingRecords.has(sid) || badGraphs.some((bad) => bad?.session === sid);
+          if (!already) problems.push(`${sid}: apply 记录包含该会话，但当前目录/graph.json 缺失或无法读取（无法核对计数）`);
+        }
+      }
       for (const [sid, current] of Object.entries(currentCounts)) {
         const recorded = applyCounts[sid];
         if (recorded === null || typeof recorded !== "object") continue;

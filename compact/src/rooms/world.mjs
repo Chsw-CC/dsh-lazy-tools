@@ -30,7 +30,9 @@ function looksLikeLegacyCharPollution(list) {
     if (typeof p !== "string" || p.length !== 1) return false;
     if (p === "/" || p === "\\" || p === ":" || p === ".") hasPathPunctuation = true;
   }
-  return hasPathPunctuation || list.length >= 3;
+  // 只认带路径标点的逐字符集合：合法重复的单字符文件名（["a","a","a"]）或三个不同单字符文件名
+  // 不能仅凭长度被判为污染（边上的 touchedPaths 是可信结构化来源）。
+  return hasPathPunctuation;
 }
 
 export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {}) {

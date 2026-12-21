@@ -316,6 +316,9 @@ export function sanitizeSummaryIds(text, graph, range) {
   const fileRe = /(?<![A-Za-z0-9_./\\-])[\w@+%~-]+(?:\.[\w@+%~-]+)+(?![A-Za-z0-9_])/g;
   for (const re of [pathRe, fileRe]) {
     for (const match of src.matchAll(re)) {
+      // `e107/e113`、`n1/e20` 这类纯图编号用斜杠连接时是摘要引用（offline-fold 允许的写法），
+      // 不是文件路径：不能整段保护，否则其中不存在的编号会被漏清洗。真实路径含目录名/扩展名，不匹配此形状。
+      if (re === pathRe && /^[en][0-9]{1,4}(?:\/[en][0-9]{1,4})+$/.test(match[0])) continue;
       if (match[0].length > 0) protectedRanges.push([match.index, match.index + match[0].length]);
     }
   }

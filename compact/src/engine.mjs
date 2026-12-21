@@ -529,6 +529,28 @@ import { backfillSubagentOutcome, backfillSubagentRoute, listSubagentBackends } 
 
 export { backfillSubagentOutcome, backfillSubagentRoute, listSubagentBackends };
 
+// 归档复核证据：与“是否需要再折叠”解耦，取消/重归档或后台 disposed/backfill 都不能抹掉。
+// evidence 仅在 archive 来源显式给出：{archiveUnverified:true, reason} 或 {archiveVerified:true}。
+function mergeArchiveEvidence(previous, incoming) {
+  if (incoming === null || typeof incoming !== "object") return previous ?? null;
+  if (incoming.archiveUnverified === true) {
+    return { archiveUnverified: true, reason: typeof incoming.reason === "string" ? incoming.reason : null };
+  }
+  if (incoming.archiveVerified === true) return { archiveVerified: true };
+  return previous ?? null;
+}
+function applyArchiveEvidence(target, evidence) {
+  if (evidence?.archiveUnverified === true) {
+    target.archiveUnverified = true;
+    if (typeof evidence.reason === "string" && evidence.reason !== "") target.archiveReview = evidence.reason.slice(0, 200);
+    else delete target.archiveReview;
+  } else if (evidence?.archiveVerified === true) {
+    delete target.archiveUnverified;
+    delete target.archiveReview;
+  }
+  return target;
+}
+
 export default class ChessCompactionEngine extends BasicCompactionEngine {
   // ★ 注入清单**照抄父类**，不硬写（C707）：0.3.0-rc.1 / rc.3 的 `BasicCompactionEngine` 构造期要
   //   `ctx.sessionProjections.register(...)`，它自己的 `static inject` 已经是
@@ -2759,7 +2781,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       } catch {
         /* 活跃性表坏掉不许影响收尾 */
       }
-      this.#closeout(session, "archive", archiveUnverifiedReason === null ? null : { archiveUnverified: true, reason: archiveUnverifiedReason });
+      this.#closeout(session, "archive", archiveUnverifiedReason === null ? { archiveVerified: true } : { archiveUnverified: true, reason: archiveUnverifiedReason });
   }
 
   /** 把「agent 或 session」统一成 compactIfNeeded 能吃的形状（测试桩接收 {session}）。 */
@@ -2777,9 +2799,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * @param {{source?: string}} options 归因标签，写进 closeout.source 与 foldMark.trigger
    * @returns {Promise<{ok:boolean, sessionId?:string, eventsSinceLastFold?:number, folded?:boolean, foldError?:string|null, error?:string}>}
    */
-  async closeoutNow(target, { source = "backfill" } = {}) {
+  async closeoutNow(target, { source = "backfill", evidence = null } = {}) {
     const ownerNow = ENGINE_BY_CTX.get(this?.ctx);
-    if (ownerNow !== undefined && ownerNow !== this) return ownerNow.closeoutNow(target, { source });
+    if (ownerNow !== undefined && ownerNow !== this) return ownerNow.closeoutNow(target, { source, evidence });
     const agent = this.#asAgent(target);
     const session = agent?.session;
     if (!session || typeof session.id !== "string") return { ok: false, error: "no session" };
@@ -2787,7 +2809,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   unpin 放在 finally：异常路径漏一个 pin，这张图就永远回收不掉了。
     if (this.manualCloseouts.has(session.id)) return { ok: false, error: "收尾仍在进行" };
     const unpin = this.#pinGraph(session.id, `closeout-now:${source}`);
-    const job = { archive: null, region: null };
+    const job = { archive: null, region: null, evidence: mergeArchiveEvidence(null, evidence) };
     this.manualCloseouts.set(session.id, job);
     let receipt;
     const release = (host) => {
@@ -2827,7 +2849,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         // Transfer ownership synchronously. A second timeout extends the same
         // private completion promise, without extending the public request.
         this.manualCloseouts.delete(session.id);
-        return this.closeoutNow(agent, { source: "archive" }).then(r => r.hostCompletion);
+        return this.closeoutNow(agent, { source: "archive", evidence: job.evidence ?? null }).then(r => r.hostCompletion);
       } catch (error) {
         this.ctx.logger?.warn?.(`chess-context: 延后归档收尾失败：${String(error)}`);
       } finally {
@@ -2842,7 +2864,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       receipt = await this.#closeoutNowBody(agent, session, source, (work, region) => {
         pendingHost = work;
         job.region = region;
-      });
+      }, evidence);
       job.snapshot = job.graph.closeout;
       if (pendingHost) {
         receipt.hostUnconfirmed = true;
@@ -2860,7 +2882,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
   }
 
   /** `closeoutNow` 的主体（引脚由调用方负责）—— 逐条注释见上面的公开方法。 */
-  async #closeoutNowBody(agent, session, source, onPendingHost) {
+  async #closeoutNowBody(agent, session, source, onPendingHost, evidence = null) {
     try {
       this.#flush(session, { full: true, closeout: true });
     } catch {
@@ -2941,6 +2963,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       ...(folded === false && foldError !== null ? { foldError } : {}),
     };
     if (chunkedEvidence && !foldWroteCloseout) g.closeout = applyCloseoutOutcome(g.closeout, chunkedEvidence);
+    // 归档复核证据独立于折叠成功与否：手动收尾/后台归档都要把 {archiveUnverified/archiveReview}
+    // 写进最终 closeout；没有新证据（null）时保留原值，只有明确的 archiveVerified 才清除。
+    applyArchiveEvidence(g.closeout, evidence);
     this.closedOutAt.set(session.id, { at: Date.now(), source });
     let finalFlush = null;
     try {
@@ -3040,6 +3065,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     const manual = this.manualCloseouts.get(closeoutId);
     if (manual) {
       if (source === "archive") manual.archive = session;
+      // 手动收尾在飞时归档证据不能丢：存到 job 上，release 接续时经 closeoutNow(evidence) 落账。
+      manual.evidence = mergeArchiveEvidence(manual.evidence, evidence);
       return;
     }
     // ★ C216：同一次归档可能引来两个信号（workspace 域的 durable 写入 + 宿主顺手销毁了该会话），
@@ -3076,6 +3103,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           Number(prevCloseout.eventsSinceLastFold) === eventsSinceLastFold &&
           closeoutSettles(prevCloseout)
         ) {
+          // r00：即使不需要再次折叠，本次归档的复核证据也必须落账（取消归档后再次归档时
+          // 旧 closeout 已结清；若因缺证据直接返回，会使新的未验证归档看起来仍已验证）。
+          if (evidence?.archiveUnverified === true || evidence?.archiveVerified === true) {
+            applyArchiveEvidence(g.closeout, evidence);
+            try { this.#flush(session, { full: true }); } catch { /* 证据落盘失败不阻塞归档 */ }
+          }
           return;
         }
         // ★ C575（第二轮复核 P0）：这里**原来也是整体替换**，而且是**主路径**（GUI 归档 /
@@ -3088,8 +3121,6 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //     （在飞期间不许看起来结清，最小必须把它从"结清"里摘出来）。
         const willFold = this.chess.closeoutFold !== false && eventsSinceLastFold >= (this.chess.closeoutMinEvents ?? 40);
         const prevCloseoutForSource = g.closeout ?? null;
-        // 归档已由宿主提交、但复制流程未能复核：收尾照做，并把「待核对」写进图里。
-        const archiveUnverified = evidence?.archiveUnverified === true;
         g.closeout = {
           ...(g.closeout ?? {}),
           at: Date.now(),
@@ -3102,14 +3133,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             : {}),
           source,
           ...(willFold ? { foldAttempted: true, folded: 0 } : {}),
-          ...(archiveUnverified ? { archiveUnverified: true } : {}),
         };
-        if (archiveUnverified) {
-          if (typeof evidence.reason === "string" && evidence.reason !== "") g.closeout.archiveReview = evidence.reason.slice(0, 200);
-        } else {
-          delete g.closeout.archiveUnverified;
-          delete g.closeout.archiveReview;
-        }
+        // r01：没有新证据的收尾（disposed/backfill/普通 archive）必须保留已有待核对标记；
+        // 只有本次归档明确给出 archiveUnverified 或 archiveVerified 才改写这两个字段。
+        applyArchiveEvidence(g.closeout, evidence);
         this.#flush(session, { full: true });
         if (willFold) {
           // ★ C298：分段收尾**不进 foldMarks**（走 compactRegion ⇒ 只记 ledger-budget.externalFolds），
@@ -3617,15 +3644,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     const ownerRegion = ENGINE_BY_CTX.get(this?.ctx);
     if (ownerRegion !== undefined && ownerRegion !== this) return ownerRegion.compactRegion(start, end, agent, signal);
     const rangeSessionId = typeof agent?.session?.id === "string" ? agent.session.id : null;
-    const prev = rangeSessionId !== null && this._activeRanges?.has(rangeSessionId)
-      ? (this._activeRanges.get(rangeSessionId) ?? null)
-      : (this._chessActiveRange ?? null);
+    // 只把本会话的 Map 项视为自己先前设置的区间；共享的 _chessActiveRange 可能属于另一个
+    // 正在并发 compactRegion 的会话，不能拿它判断本会话是内部还是外部调用（r02）。
+    const hadOwnRange = rangeSessionId !== null && this._activeRanges?.has(rangeSessionId) === true;
+    const prevOwn = hadOwnRange ? (this._activeRanges.get(rangeSessionId) ?? null) : null;
     const prevLegacy = this._chessActiveRange ?? null;
     // ★ C198：**宿主直接调用** `compactRegion`（不走我们的 compactIfNeeded / compactNow）时，
     //   以前完全不留账 —— live 上表现为「上下文明显在被压（checkpoint 一条条出现），但 foldMarks 一动不动」，
     //   doctor 的「fold 新鲜度」还会误报「+13,326 事件没 fold」。
     //   判定：进入时 `_chessActiveRange` 为 null ⇒ 不是我们自己的路径（我们自己的路径会先 set 它）。
-    const externalCall = prev === null && (this._manualCompactDepth ?? 0) === 0;
+    // 本会话在 Map 中没有自己的区间 ⇒ 不是我们自己的路径（自己的路径会先 set 它）。
+    const externalCall = !hadOwnRange && (this._manualCompactDepth ?? 0) === 0;
     this.#setActiveRange(rangeSessionId, { start, end });
     this._chessActiveRange = { start, end };
     // ★ C655：手动 foldMark 的区间只认 compactNow 本次 result.shadowedRange。
@@ -3641,7 +3670,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       this.#recordExternalFold(agent, start, end, { external: externalCall });
       return out;
     } finally {
-      if (rangeSessionId !== null) this.#setActiveRange(rangeSessionId, prev);
+      if (rangeSessionId !== null) {
+        // 进入前本会话没有自己的 Map 项 ⇒ 结束时删除该项，绝不能把别的会话的共享区间写进来。
+        if (hadOwnRange) this.#setActiveRange(rangeSessionId, prevOwn);
+        else this._activeRanges?.delete(rangeSessionId);
+      }
       this._chessActiveRange = prevLegacy;
     }
   }

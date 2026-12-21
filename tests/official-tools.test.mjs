@@ -39,12 +39,13 @@ test('broken or unknown archives cannot appear as successful empty audits', asyn
 })
 
 test('modules that register through a tools registry variable are not skipped', async () => {
+  // Deliberately NO defineTool/.tools.register spelling in this module: the old
+  // prefilter skipped such sources before the shared extractor could see them.
   const result = await scanArchive(archive([
-    'defineTool({ name: "bash" })',
     'const registry = ctx.get("tools")',
     'registry.register({ name: "fresh_tool", parameters: {}, execute() {} })',
   ].join('\n')))
-  assert.deepEqual(result.names, ['bash', 'fresh_tool'])
+  assert.deepEqual(result.names, ['fresh_tool'])
   assert.deepEqual(result.review, ['fresh_tool'])
-  assert.deepEqual(compareNames(result.names, ['bash']), { added: ['fresh_tool'], removed: [] })
+  assert.deepEqual(compareNames(result.names, []), { added: ['fresh_tool'], removed: [] })
 })

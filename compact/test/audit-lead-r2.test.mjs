@@ -1,0 +1,200 @@
+/**
+ * audit-lead-r2.test.mjs —— PR #35 增量复审（20 条行内意见）的回归：
+ * 缺口扣减、图编号清洗、回滚提交代次、锁所有权、合法单字符路径、YAML 扫描。
+ */
+import nodeFs from "node:fs";
+import nodeOs from "node:os";
+import nodePath from "node:path";
+import { applyCloseoutOutcome } from "../src/rooms/closeout-plan.mjs";
+import { sanitizeSummaryIds } from "../src/rooms/fold-quality.mjs";
+import { createWorldTracker } from "../src/rooms/world.mjs";
+import { findCompactionPluginMembers } from "../src/rooms/yaml-block-scalar.mjs";
+import { presetRowsNeedingHomeLayer } from "../src/rooms/user-patch.mjs";
+import { acquireGraphLock, graphLockPath, releaseGraphLock } from "../src/rooms/kifu-persist.mjs";
+import {
+  createGraph, addUserNode, addEdge, settleEdge, clearDirty,
+} from "./graph-fixtures.mjs";
+import { toJSON, peekDirty, restoreFromSnapshot } from "../src/rooms/kifu-model.mjs";
+
+export const tests = {};
+
+tests["r03 稀疏坐标分段全部成功时缺口必须清空"] = (t) => {
+  const closeout = { partial: true, offlineUncoveredHead: { from: 10, end: 60, events: 6 } };
+  const next = applyCloseoutOutcome(closeout, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 20, events: 2 },
+      { start: 30, end: 40, events: 2 },
+      { start: 50, end: 60, events: 2 },
+    ],
+    remaining: [],
+  });
+  t.eq(next.offlineUncoveredHead, undefined, "六个事件全部覆盖后缺口应删除");
+  t.eq(next.partial, undefined, "全部成功不得保留 partial");
+  t.eq(next.folded, 3, "折了三段");
+  // 只折前两段：仍剩一段，缺口必须保留未覆盖事件而不是被误当坐标长度。
+  const partial = applyCloseoutOutcome({ offlineUncoveredHead: { from: 10, end: 60, events: 6 } }, {
+    tier: "chunked", folded: 2, chunks: 3,
+    covered: [{ start: 10, end: 20, events: 2 }, { start: 30, end: 40, events: 2 }],
+    remaining: [{ from: 50, end: 60, events: 2 }],
+  });
+  t.eq(partial.partial, true, "未折完保持 partial");
+  t.eq(partial.offlineUncoveredHead?.events, 2, "剩余事件数 = 6 - 2 - 2 = 2");
+};
+
+tests["r04 斜杠连接的图编号引用不得被当成文件路径保护"] = (t) => {
+  const graph = { nodes: {}, edges: { e20: { id: "e20", evidence: { start: 1, end: 2 } } } };
+  const got = sanitizeSummaryIds("见 e20/e9999 成功；源码 src/e20/e9999.mjs 保留", graph, { start: 1, end: 2 });
+  t.includes(got.text, "e20/e?", "不存在的 e9999 必须清洗，存在的 e20 保留");
+  t.includes(got.text, "src/e20/e9999.mjs", "真实文件路径仍原样保护");
+  t.eq(got.removed.includes("e9999"), true, "removed 记录 e9999");
+  t.eq(got.removed.includes("e20"), false, "真实存在的 e20 不记录");
+};
+
+tests["r05 回滚只保留快照之后提交的版本；快照前的旧提交不得覆盖快照里的更晚结算"] = (t) => {
+  const g = createGraph({ sessionId: "audit-r05", cwd: "/tmp" });
+  const u = addUserNode(g, { seq: 1, text: "根" }).id;
+  const e1 = addEdge(g, { from: u, intent: "先落盘未测", action: "bash(ls)" });
+  clearDirty(g); // 第一次提交：e1 = untested
+  settleEdge(g, e1, { result: "failure", verify: { kind: "exit", summary: "exit 1" }, errorSnippet: "boom" });
+  const snapshot = toJSON(g); // 快照里是 failure（尚未落盘）
+  const snapshotDirty = peekDirty(g);
+  // 折叠失败前又产生未提交修改（比如换了 errorSnippet）
+  g.edges[e1].errorSnippet = "changed during fold";
+  restoreFromSnapshot(g, snapshot, snapshotDirty);
+  t.eq(g.edges[e1]?.result, "failure", "快照里更晚的 failure 不得被快照前的 untested 提交顶掉");
+  t.eq(g.edges[e1]?.errorSnippet, "boom", "回滚到快照时的未提交内容");
+  // 对照：快照之后成功落盘的更新必须保留（旧提交属于快照前，不在此列）。
+  const g2 = createGraph({ sessionId: "audit-r05b", cwd: "/tmp" });
+  const u2 = addUserNode(g2, { seq: 1, text: "根" }).id;
+  const e2 = addEdge(g2, { from: u2, intent: "快照后提交", action: "bash(ls)" });
+  const snap2 = toJSON(g2);
+  const dirty2 = peekDirty(g2);
+  settleEdge(g2, e2, { result: "failure", verify: { kind: "exit", summary: "exit 1" } });
+  clearDirty(g2); // 快照之后提交
+  settleEdge(g2, e2, { result: "success", verify: { kind: "exit", summary: "exit 0" } }); // 又 dirty
+  restoreFromSnapshot(g2, snap2, dirty2);
+  t.eq(g2.edges[e2]?.result, "failure", "快照之后成功提交的 failure 必须保留，不被未提交 success 覆盖");
+};
+
+tests["r06/r07 存活进程的锁即使超龄也不回收；失效锁原子回收且只移除旧锁"] = (t) => {
+  const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-lock-r2-"));
+  try {
+    const lockFile = graphLockPath(dir);
+    nodeFs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() - 10 * 60_000, token: "live-old" }), "utf8");
+    const blocked = acquireGraphLock(dir, { staleMs: 0 });
+    t.eq(blocked.ok, false, "持有者仍存活时，再旧的锁也不能回收");
+    t.eq(blocked.busy, true, "报告 busy");
+    t.includes(nodeFs.readFileSync(lockFile, "utf8"), "live-old", "原锁文件保持不动");
+    nodeFs.rmSync(lockFile);
+    nodeFs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, at: Date.now(), token: "dead-old" }), "utf8");
+    // 回收闸门被存活进程占用时：不得抢闸门、不得删除死锁。
+    nodeFs.writeFileSync(`${lockFile}.reclaim`, JSON.stringify({ pid: process.pid, at: Date.now(), token: "gate" }), "utf8");
+    const gated = acquireGraphLock(dir);
+    t.eq(gated.ok, false, "reclaim 闸门被存活进程持有 → busy");
+    t.includes(nodeFs.readFileSync(lockFile, "utf8"), "dead-old", "不得绕过闸门回收");
+    nodeFs.rmSync(`${lockFile}.reclaim`);
+    const got = acquireGraphLock(dir);
+    t.eq(got.ok, true, "闸门释放后死进程遗留锁可回收");
+    t.eq(releaseGraphLock(got), true, "释放自己的锁");
+    t.eq(nodeFs.existsSync(lockFile), false, "锁文件已移除");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+tests["r11 合法重复单字符路径恢复，带路径标点的历史污染仍被过滤"] = (t) => {
+  const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "gokifu-world-r2-"));
+  try {
+    const w = createWorldTracker({ cwd: dir });
+    w.restore(["a", "a", "a"]);
+    t.eq(w.size, 1, "三个重复单字符路径应恢复为一个绝对路径");
+    const w2 = createWorldTracker({ cwd: dir });
+    w2.restore(["a", "b", "c"]);
+    t.eq(w2.size, 3, "三个不同单字符文件名也是合法路径，不得仅凭长度丢弃");
+    const polluted = createWorldTracker({ cwd: dir });
+    polluted.restore(["D", ":", "/", "p", "r", "o", "j", "/", "a", "."]);
+    t.eq(polluted.size, 0, "带路径标点的逐字符污染仍过滤");
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+tests["r12/r13 YAML 结构扫描：普通标量逗号后的引号不跨行；引号内 suffix: | 不让块标量吞掉闭合引号"] = (t) => {
+  const plain = [
+    "- id: preset-r12",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    persona:",
+    "      note: Say, \"hello",
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ];
+  const foundPlain = findCompactionPluginMembers(plain);
+  t.eq(foundPlain.structured, true, "普通标量场景仍识别结构化 preset");
+  t.eq(foundPlain.members.length, 1, "真实 plugins 成员被找到");
+  t.eq(foundPlain.members[0]?.idIndex, 6, "成员行号指向真实 plugins 之后");
+  t.eq(Number.isInteger(foundPlain.members[0]?.nameIndex), true, "成员 name 也定位到真实行，普通标量逗号引号不得把后续结构全吞掉");
+
+  const quoted = [
+    "- id: preset-r13",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    persona:",
+    '      suffix: "hello',
+    "        suffix: |",
+    '          world"',
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ];
+  const foundQuoted = findCompactionPluginMembers(quoted);
+  t.eq(foundQuoted.structured, true, "跨行引号内出现 suffix: | 时仍识别结构化 preset");
+  t.eq(foundQuoted.members.length, 1, "闭合引号后的真实 plugins 成员被找到");
+  t.eq(foundQuoted.members[0]?.idIndex, 8, "成员行号指向真实 plugins 之后");
+  t.eq(Number.isInteger(foundQuoted.members[0]?.nameIndex), true, "闭合引号之后的结构必须重新可见");
+};
+
+tests["r09/r10 合并插入同 ID 更新时保留 |+ 尾部空行与块标量正文的空白缩进"] = (t) => {
+  const base = [
+    "- id: preset-r09",
+    "  name: '@deepseek-ai/dsh-agent-preset'",
+    "  config:",
+    "    persona:",
+    "      suffix: |+",
+    "        hello",
+    "",
+    "    plugins:",
+    "      - id: compaction-basic",
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    "- id: preset-r09",
+    "  disabled: true",
+    "",
+  ].join("\n");
+  const rows = presetRowsNeedingHomeLayer(base);
+  t.eq(rows.length, 1, "合并为一条最终 preset 行");
+  t.includes(rows[0].text, "suffix: |+\n        hello\n\n    plugins:", "|+ 正文后的尾部空行合并后仍保留");
+  t.includes(rows[0].text, "  disabled: true", "后置同 ID 的 disabled 字段仍并入");
+
+  const inserted = [
+    "- insert:",
+    "    - id: preset-r10",
+    "      name: '@deepseek-ai/dsh-agent-preset'",
+    "      config:",
+    "        persona:",
+    "          suffix: |+",
+    "            hello",
+    "              ",
+    "            world",
+    "        plugins:",
+    "          - id: compaction-basic",
+    "            name: '@deepseek-ai/dsh-compaction-basic'",
+    "",
+  ].join("\n");
+  const rows2 = presetRowsNeedingHomeLayer(inserted);
+  t.eq(rows2.length, 1, "顶层 insert 子项被识别并展开");
+  t.includes(rows2[0].text, "        hello\n          \n        world", "块标量正文纯空白行比内容缩进多出的两个空格保留");
+};

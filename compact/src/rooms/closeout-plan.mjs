@@ -281,22 +281,49 @@ export function advanceGap(next, key, covered, complete) {
   const originalEnd = end;
   let cursor = from;
   let events = Number(gap.events);
-  for (const chunk of covered) {
-    if (!Number.isFinite(chunk.start) || !Number.isFinite(chunk.end) || chunk.end < chunk.start) continue;
-    if (chunk.start > cursor && chunk.start <= end && chunk.end >= end) {
-      events -= Math.min(chunk.events ?? Infinity, end - chunk.start + 1);
-      end = chunk.start - 1;
+  const chunks = (Array.isArray(covered) ? covered : [])
+    .filter((chunk) => chunk !== null && typeof chunk === "object"
+      && Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && chunk.end >= chunk.start)
+    .slice()
+    .sort((a, b) => a.start - b.start);
+  let touched = false;
+  let prefixStarted = false;
+  for (const chunk of chunks) {
+    if (chunk.end < cursor) continue;
+    if (chunk.start > end) break;
+    // 覆盖从缺口起点开始的前缀：新稀疏坐标分段按真实事件数（chunk.events）扣减，
+    // 相邻分段的 seq 坐标可以不连续——covered 是计划前缀，中间没有未覆盖事件。
+    if (prefixStarted || chunk.start <= cursor) {
+      const coordCount = chunk.end - Math.max(chunk.start, cursor) + 1;
+      const count = Number.isFinite(chunk.events) && chunk.events > 0
+        ? Math.min(chunk.events, events)
+        : Math.min(coordCount, events);
+      events -= Math.max(0, count);
+      cursor = chunk.end + 1;
+      prefixStarted = true;
+      touched = true;
+      if (cursor > end || events <= 0) {
+        delete next[key];
+        return;
+      }
       continue;
     }
-    if (chunk.start > cursor || chunk.end < cursor) continue;
-    if (chunk.end >= end) {
-      delete next[key];
-      return;
+    // 只在成功段正好对齐缺口尾部时从后端扣减（保留中间未覆盖的事件）。
+    if (chunk.start > from && chunk.end >= end) {
+      const backEvents = Number.isFinite(chunk.events) && chunk.events > 0 ? Math.min(chunk.events, events) : Math.min(end - chunk.start + 1, events);
+      events -= Math.max(0, backEvents);
+      end = chunk.start - 1;
+      touched = true;
+      if (events <= 0 || end < cursor) {
+        delete next[key];
+        return;
+      }
     }
-    events -= Math.min(chunk.events ?? Infinity, chunk.end - cursor + 1);
-    cursor = chunk.end + 1;
   }
-  if (cursor > from || end < originalEnd) next[key] = { from: cursor, end, events: Math.max(1, events) };
+  if (touched || cursor > from || end < originalEnd) {
+    if (events <= 0 || cursor > end) delete next[key];
+    else next[key] = { from: cursor, end, events: Math.max(1, events) };
+  }
 }
 
 /**

@@ -103,8 +103,14 @@ export function graphLockPath(dir) {
 }
 
 /**
- * 获取会话级写入锁（O_EXCL 创建锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥；
- * 持有进程已死或锁过期时可回收遗留锁，避免崩溃后永久阻塞。冲突时返回 ok:false，由调用方保留现有数据。
+ * 获取会话级写入锁（O_EXCL 创建锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥。
+ *
+ * 所有权规则：
+ *   · 持有进程仍存活（含当前进程）时绝不因超时回收——暂停/慢写入的持有者恢复后仍是唯一写方；
+ *   · 只有持有进程已死，或锁文件损坏/无 pid 且超过 staleMs，才允许回收；
+ *   · 回收通过独立的 `.reclaim` 闸门串行化：闸门内重新读取并确认旧锁仍失效后只 unlink 旧锁，
+ *     释放闸门后才用 O_EXCL 竞争新锁。不会 rename 别人的新锁，两个回收者也不可能同时进入临界区。
+ * 冲突时返回 ok:false，由调用方保留现有数据。
  */
 export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
   const lockFile = graphLockPath(dir);
@@ -115,7 +121,68 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
   }
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
   const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  const busyError = `棋谱会话正被其他写入方锁定（${lockFile}），已保留现有数据并拒绝提交`;
+  const readLock = () => {
+    let raw = null;
+    let stat = null;
+    try {
+      raw = nodeFs.readFileSync(lockFile, "utf8");
+      stat = nodeFs.statSync(lockFile);
+    } catch (error) {
+      if (error?.code === "ENOENT") return { missing: true };
+      return { error };
+    }
+    let info = null;
+    try { info = JSON.parse(raw); } catch { info = null; }
+    const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
+    const at = info && Number.isFinite(Number(info.at)) ? Number(info.at) : (stat?.mtimeMs ?? Date.now());
+    let alive = false;
+    if (pid !== null) {
+      if (pid === process.pid) alive = true;
+      else {
+        try { process.kill(pid, 0); alive = true; } catch (error) { alive = error?.code === "EPERM"; }
+      }
+    }
+    return { raw, info, pid, age: Date.now() - at, alive };
+  };
+  const reclaimable = (lock) => {
+    if (lock.missing || lock.error) return false;
+    if (lock.pid !== null) return lock.pid !== process.pid && !lock.alive; // 存活 PID 永不因超时被抢
+    // 无 pid 的损坏/半写锁：等短暂窗口后再按 staleMs 回收（写入者可能刚创建尚未写完，但 wx 创建是原子的）。
+    return lock.info === null ? lock.age > Math.min(staleMs, 5_000) : lock.age > staleMs;
+  };
+  const gateFile = `${lockFile}.reclaim`;
+  const acquireReclaimGate = () => {
+    const gateToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    const gatePayload = JSON.stringify({ pid: process.pid, at: Date.now(), token: gateToken });
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        nodeFs.writeFileSync(gateFile, gatePayload, { encoding: "utf8", flag: "wx" });
+        return { ok: true, gateToken };
+      } catch (error) {
+        if (error?.code !== "EEXIST") return { ok: false };
+      }
+      // 闸门只在同步临界区持有（毫秒级）；若持有者已死可安全 unlink 后重新原子竞争闸门。
+      try {
+        const raw = nodeFs.readFileSync(gateFile, "utf8");
+        let info = null;
+        try { info = JSON.parse(raw); } catch { info = null; }
+        const pid = info && Number.isSafeInteger(Number(info.pid)) ? Number(info.pid) : null;
+        let alive = false;
+        if (pid !== null) {
+          if (pid === process.pid) alive = true;
+          else { try { process.kill(pid, 0); alive = true; } catch (e) { alive = e?.code === "EPERM"; } }
+        }
+        if (alive) return { ok: false };
+        nodeFs.rmSync(gateFile, { force: true });
+      } catch (error) {
+        if (error?.code === "ENOENT") continue;
+        return { ok: false };
+      }
+    }
+    return { ok: false };
+  };
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
       nodeFs.writeFileSync(lockFile, payload, { encoding: "utf8", flag: "wx" });
       return { ok: true, lockFile, token };
@@ -124,42 +191,30 @@ export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
         return { ok: false, error: `无法获取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
       }
     }
-    let raw = null;
-    let stat = null;
+    const observed = readLock();
+    if (observed.missing) continue;
+    if (observed.error) return { ok: false, error: `无法读取棋谱写入锁（${lockFile}）：${String(observed.error?.message ?? observed.error)}` };
+    if (!reclaimable(observed)) return { ok: false, busy: true, error: busyError };
+    // 失效锁的回收：用独立闸门串行化；闸门内重读确认仍是失效锁，只移除旧锁（绝不 rename/移除新锁）。
+    const gate = acquireReclaimGate();
+    if (!gate.ok) return { ok: false, busy: true, error: busyError };
     try {
-      raw = nodeFs.readFileSync(lockFile, "utf8");
-      stat = nodeFs.statSync(lockFile);
-    } catch (error) {
-      if (error?.code === "ENOENT") continue;
-      return { ok: false, error: `无法读取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
-    }
-    let info = null;
-    try { info = JSON.parse(raw); } catch { info = null; }
-    const lockPid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
-    const lockAt = info && Number.isFinite(Number(info.at)) ? Number(info.at) : (stat?.mtimeMs ?? Date.now());
-    const age = Date.now() - lockAt;
-    let alive = false;
-    if (lockPid !== null) {
-      if (lockPid === process.pid) alive = true;
-      else {
-        try { process.kill(lockPid, 0); alive = true; } catch (error) { alive = error?.code === "EPERM"; }
+      const again = readLock();
+      if (!again.missing && !again.error && reclaimable(again)) {
+        // 确认身份未被其他写方替换：与闸门外观察到的仍是同一份锁（内容相同）才 unlink。
+        if (again.raw === observed.raw) {
+          try { nodeFs.rmSync(lockFile, { force: true }); } catch { /* 下一轮 wx 会报告真实错误 */ }
+        }
       }
+    } finally {
+      try {
+        const raw = nodeFs.readFileSync(gateFile, "utf8");
+        let info = null;
+        try { info = JSON.parse(raw); } catch { info = null; }
+        if (info?.token === gate.gateToken) nodeFs.rmSync(gateFile, { force: true });
+      } catch { /* 闸门已不存在 */ }
     }
-    const malformedStale = info === null && age > 5_000;
-    const deadHolder = lockPid !== null && lockPid !== process.pid && !alive;
-    const expired = age > staleMs;
-    if (!malformedStale && !deadHolder && !expired) {
-      return { ok: false, busy: true, error: `棋谱会话正被其他写入方锁定（${lockFile}），已保留现有数据并拒绝提交` };
-    }
-    // 只有一个回收者能 rename 成功；用唯一临时名原子挪走遗留锁，再删除。
-    const stalePath = `${lockFile}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    try {
-      nodeFs.renameSync(lockFile, stalePath);
-      nodeFs.rmSync(stalePath, { force: true });
-    } catch (error) {
-      if (error?.code === "ENOENT") continue;
-      return { ok: false, busy: true, error: `棋谱写入锁无法回收（${lockFile}）：${String(error?.message ?? error)}` };
-    }
+    // 释放闸门后再参与 O_EXCL 竞争：只可能有一个写入方成功创建并持有新锁。
   }
   return { ok: false, busy: true, error: `棋谱写入锁竞争失败（${lockFile}），已保留现有数据并拒绝提交` };
 }
