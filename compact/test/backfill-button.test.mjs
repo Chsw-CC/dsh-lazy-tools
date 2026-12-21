@@ -865,3 +865,51 @@ tests["㉑ 安全：offline-guard 只保留 structured_output；宿主无 restri
   }
   t.eq(threw, true, "宿主无 tools.restrict 时守卫必须 fail-closed 抛错");
 };
+
+tests["#28 补折子代理达到输出上限：保留已有正文并自动续写一次"] = async (t) => {
+  for (const [label, firstOutput, expectNeedle] of [
+    [
+      "有正文",
+      [{ type: "reasoning", text: "内部推理" }, { type: "text", text: "## 目标\n- 前半段摘要" }],
+      "前半段摘要",
+    ],
+    [
+      "只有推理",
+      [{ type: "reasoning", text: "内部推理耗尽预算" }],
+      "还没有产出摘要正文",
+    ],
+  ]) {
+    await withFixture(`gokifu-backfill-max-tokens-${label === "有正文" ? "text" : "reason"}-`, async ({ home, engine }) => {
+      const calls = [];
+      const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+      const runtime = {
+        providers,
+        getProvider(name) { return providers.get(name); },
+        async startActivation(spec) {
+          if (spec.parent === null || typeof spec.parent !== "object") throw new Error("startActivation: spec.parent 缺失");
+          if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new Error("startActivation: spec.prompt 缺失");
+          calls.push(spec);
+          if (calls.length === 1) {
+            return {
+              childId: "child-cut",
+              result: Promise.resolve({ stopReason: "max-tokens", output: firstOutput }),
+              dispose: async () => {},
+            };
+          }
+          return {
+            childId: "child-cont",
+            result: Promise.resolve(summaryResult()),
+            dispose: async () => {},
+          };
+        },
+      };
+      const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+      t.eq(report.ok, true, `${label}: 自动续写后补折成功（${report.error ?? ""}）`);
+      t.eq(calls.length, 2, `${label}: 一次截断只自动续写一个子代理`);
+      const secondPrompt = calls[1].prompt[0].text;
+      t.includes(secondPrompt, expectNeedle, `${label}: 续写任务保留第一轮已产出的正文或明确无正文状态`);
+      t.includes(secondPrompt, "续写要求", `${label}: 续写任务带明确的继续指令`);
+      t.eq(diskMarks(home, "debt").length, 1, `${label}: 续写完成后补折痕真实落盘`);
+    });
+  }
+};
