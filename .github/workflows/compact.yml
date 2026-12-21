@@ -28,12 +28,12 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Fetch standalone GOkifu history for age-audit cut points
         run: git fetch --filter=blob:none --no-tags https://github.com/MYCF711/dsh-GOkifu-compact.git main:refs/remotes/upstream-gokifu/main
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Boundary audit
