@@ -838,17 +838,29 @@ function isLegacyBlockName(lines, headerIndex, header, keyIndent, blockEnd) {
 }
 
 /** 定位并只替换引擎块中 `name:` 的值；节点属性（锚点/tag）与键前缀原样保留。 */
-function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = () => false) {
-  let fieldIndent = null;
-  for (let i = start + 1; i < blockEnd; i += 1) {
-    if (skipLine(i)) continue;
+function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = () => false, fieldIndentHint = null) {
+  let fieldIndent = Number.isInteger(fieldIndentHint) && fieldIndentHint > idIndent ? fieldIndentHint : null;
+  for (let i = start; i < blockEnd; i += 1) {
+    if (i > start && skipLine(i)) continue;
     const line = lines[i];
-    if (line.trim() === "" || /^\s*#/.test(line)) continue;
-    const lead = (/^\s*/.exec(line) ?? [""])[0].length;
-    if (lead <= idIndent) break;
-    if (fieldIndent === null) fieldIndent = lead;
-    if (lead !== fieldIndent) continue;
-    const content = line.slice(lead);
+    let lead;
+    let content;
+    if (i === start) {
+      // 成员首行可能是 `- name: …`（name 在 id 前）或独占一行的短横；行内字段要连同短横前缀一起处理。
+      const dash = /^[ \t]*-[ \t]*/.exec(line);
+      if (dash === null) continue;
+      lead = fieldIndent ?? dash[0].length;
+      if (lead <= idIndent || lead > line.length) continue;
+      content = line.slice(lead);
+      if (content.trim() === "" || content.trimStart().startsWith("#")) continue;
+    } else {
+      if (line.trim() === "" || /^\s*#/.test(line)) continue;
+      lead = (/^\s*/.exec(line) ?? [""])[0].length;
+      if (lead <= idIndent) break;
+      if (fieldIndent === null) fieldIndent = lead;
+      if (lead !== fieldIndent) continue;
+      content = line.slice(lead);
+    }
     const entry = parseMappingKeyContent(content);
     if (entry?.invalidKey === true) return { status: "error" };
     if (entry === null || entry.key !== "name") continue;
@@ -864,7 +876,7 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
     const valuePropMatch = /^(?:(?:[!&]\S+)(?:[ \t]+|$))*/.exec(afterGap);
     const valueProps = valuePropMatch === null ? "" : valuePropMatch[0];
     const valueTail = afterGap.slice(valueProps.length);
-    const prefix = `${" ".repeat(lead)}${propPrefix}${keyMatch[0]}${gap}${valueProps}`;
+    const prefix = `${line.slice(0, lead)}${propPrefix}${keyMatch[0]}${gap}${valueProps}`;
     const currentNew = `'${PKG_NAME}/engine'`;
     const stripOuterComment = (text) => {
       let quote = null;
@@ -955,37 +967,97 @@ function rewriteNameValueInBlock(lines, start, idIndent, blockEnd, skipLine = ()
  */
 export function rewriteEngineNamesDetailed(raw) {
   const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
-  const idRe = /^([ \t]*)(-[ \t]+)(?:id|'id'|"id")[ \t]*:[ \t]*(?:'gokifu-compact'|"gokifu-compact"|gokifu-compact)\s*(?:#.*)?$/;
   const scalarTracker = createBlockScalarTracker();
   const blockKinds = lines.map((line) => scalarTracker.skipLineKind(line));
   const inBlockScalar = blockKinds.map((kind) => kind.blockScalar === true);
   const found = findCompactionPluginMembers(lines);
   if (found.uncertain === true) return { ok: false, text: String(raw ?? ""), changed: false, error: "结构化 preset 成员定位不确定，拒绝重写" };
-  const allowedStructuredIds = found.structured ? new Set(found.members.map((member) => member.idIndex)) : null;
   const blocks = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    if (inBlockScalar[i]) continue;
-    const m = idRe.exec(lines[i]);
-    if (m === null) continue;
-    if (allowedStructuredIds !== null && !allowedStructuredIds.has(i)) continue;
-    const idIndent = m[1].length;
+  const seenStarts = new Set();
+  const pushBlock = (start, idIndent, fieldIndent) => {
+    if (seenStarts.has(start)) return;
+    seenStarts.add(start);
     let end = lines.length;
-    for (let j = i + 1; j < lines.length; j += 1) {
+    for (let j = start + 1; j < lines.length; j += 1) {
       if (inBlockScalar[j]) continue;
       const line = lines[j];
       if (line.trim() === "" || /^\s*#/.test(line)) continue;
       const lead = (/^\s*/.exec(line) ?? [""])[0].length;
       if (lead <= idIndent) { end = j; break; }
     }
-    blocks.push({ start: i, end, idIndent });
-    i = end - 1;
+    blocks.push({ start, end, idIndent, fieldIndent });
+  };
+  if (found.structured) {
+    // 结构化定位：不要求 id 与短横同行；name 在前、短横独占一行都按成员首行定位。
+    for (const member of found.members) {
+      if (member.id !== ENTRY_ID) continue;
+      const idIndent = (/^[ \t]*/.exec(lines[member.startIndex]) ?? [""])[0].length;
+      pushBlock(member.startIndex, idIndent, member.fieldIndent);
+    }
+  } else {
+    // 片段模式（非结构化 preset 文本）：同样接受 name 在前与独占短横，只认直接 id 字段。
+    const isSkipped = (index) => inBlockScalar[index] === true && blockKinds[index]?.propertyLine !== true;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (isSkipped(i)) continue;
+      const line = lines[i];
+      if (line.trim() === "" || /^\s*#/.test(line)) continue;
+      const dash = /^([ \t]*)-([ \t]*)(.*)$/.exec(line);
+      if (dash === null) continue;
+      const idIndent = dash[1].length;
+      const afterDash = dash[3];
+      const inline = afterDash.trim() !== "" && !afterDash.trimStart().startsWith("#");
+      let fieldIndent;
+      if (inline) {
+        fieldIndent = idIndent + 1 + dash[2].length;
+      } else {
+        fieldIndent = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          if (isSkipped(j)) continue;
+          const next = lines[j];
+          if (next.trim() === "" || /^\s*#/.test(next)) continue;
+          const lead = (/^[ \t]*/.exec(next) ?? [""])[0].length;
+          if (lead > idIndent) fieldIndent = lead;
+          break;
+        }
+      }
+      if (fieldIndent <= idIndent) continue;
+      let end = lines.length;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (isSkipped(j)) continue;
+        const next = lines[j];
+        if (next.trim() === "" || /^\s*#/.test(next)) continue;
+        const lead = (/^[ \t]*/.exec(next) ?? [""])[0].length;
+        if (lead <= idIndent) { end = j; break; }
+      }
+      const isTargetId = (content) => {
+        const entry = parseMappingKeyContent(content);
+        return entry !== null && entry?.invalidKey !== true && entry.key === "id" && parseScalar(entry.rest) === ENTRY_ID;
+      };
+      let matches = inline && isTargetId(line.slice(fieldIndent));
+      for (let j = i + 1; j < end && !matches; j += 1) {
+        if (isSkipped(j)) continue;
+        const next = lines[j];
+        if (next.trim() === "" || /^\s*#/.test(next)) continue;
+        const lead = (/^[ \t]*/.exec(next) ?? [""])[0].length;
+        if (lead !== fieldIndent) continue;
+        if (isTargetId(next.slice(lead))) matches = true;
+      }
+      if (matches) pushBlock(i, idIndent, fieldIndent);
+    }
   }
   if (blocks.length === 0) return { ok: true, text: null, changed: false };
   let changed = false;
   // 从后往前改，避免前面的增删行改变尚未处理块的行号。
   for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
     const block = blocks[bi];
-    const result = rewriteNameValueInBlock(lines, block.start, block.idIndent, block.end, (index) => inBlockScalar[index] === true && blockKinds[index]?.propertyLine !== true);
+    const result = rewriteNameValueInBlock(
+      lines,
+      block.start,
+      block.idIndent,
+      block.end,
+      (index) => inBlockScalar[index] === true && blockKinds[index]?.propertyLine !== true,
+      block.fieldIndent,
+    );
     if (result.status === "error") return { ok: false, text: null, changed: false };
     if (result.status === "changed") changed = true;
   }

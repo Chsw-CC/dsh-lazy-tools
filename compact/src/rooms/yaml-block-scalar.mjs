@@ -246,8 +246,50 @@ export function findCompactionPluginMembers(inputLines) {
   const tracker = createBlockScalarTracker();
   const kinds = lines.map((line) => tracker.skipLineKind(line));
   const skip = kinds.map((kind) => kind.blockScalar === true);
+  // 跨行单/双引号标量：引号内续行里的 `plugins:` / `- id:` 都是字符串正文，不是结构键。
+  // 块标量正文不参与引号状态（其中的孤立引号是正文）；注释行在引号外直接忽略。
+  const quotedContinuation = lines.map(() => false);
+  {
+    let quote = null;
+    const scan = (line) => {
+      let nodeStart = quote === null;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (quote === '"') {
+          if (ch === "\\") i += 1;
+          else if (ch === '"') { quote = null; nodeStart = false; }
+          continue;
+        }
+        if (quote === "'") {
+          if (ch === "'" && line[i + 1] === "'") i += 1;
+          else if (ch === "'") { quote = null; nodeStart = false; }
+          continue;
+        }
+        if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+        if (ch === " " || ch === "\t" || ch === "\r") continue;
+        if (ch === "[" || ch === "{") { nodeStart = true; continue; }
+        if (ch === "]" || ch === "}") { nodeStart = false; continue; }
+        if (ch === ",") { nodeStart = true; continue; }
+        if (ch === ":" && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
+        if ((ch === "-" || ch === "?") && nodeStart && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
+        if ((ch === '"' || ch === "'") && nodeStart) { quote = ch; nodeStart = false; continue; }
+        nodeStart = false;
+      }
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const kind = kinds[i];
+      if (kind.blockScalar && kind.propertyLine !== true) continue;
+      if (quote !== null) {
+        quotedContinuation[i] = true;
+        scan(lines[i]);
+        continue;
+      }
+      if (lines[i].trim() === "" || lines[i].trim().startsWith("#")) continue;
+      scan(lines[i]);
+    }
+  }
   // `config: &a` / `plugins: !!seq` 这类带节点属性的结构行仍是映射键，不能当块标量头部跳过；正文才跳过。
-  const isBlockedLine = (index) => skip[index] === true && kinds[index]?.propertyLine !== true;
+  const isBlockedLine = (index) => quotedContinuation[index] === true || (skip[index] === true && kinds[index]?.propertyLine !== true);
   const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
   const contentOf = (line) => line.replace(/^\s+/, "");
   let keyUncertain = false;
@@ -267,6 +309,7 @@ export function findCompactionPluginMembers(inputLines) {
   };
   const nextNonBlank = (from, upper = lines.length) => {
     for (let i = from; i < upper; i += 1) {
+      if (isBlockedLine(i)) continue;
       const t = lines[i].trim();
       if (t === "" || t.startsWith("#")) continue;
       return i;
@@ -274,13 +317,33 @@ export function findCompactionPluginMembers(inputLines) {
     return -1;
   };
   const scalarValue = (rest) => String(rest ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
-  const firstIndex = nextVisible(0);
-  if (firstIndex < 0) return { structured: false, members: [] };
+  // 跳过 YAML 文档头（`%YAML` 指令与 `---` 标记）后再判断根节点是否为序列。
+  let firstIndex = nextVisible(0);
+  let documentHeader = false;
+  while (firstIndex >= 0) {
+    const headLine = lines[firstIndex];
+    if (leadOf(headLine) !== 0) break;
+    const trimmedHead = headLine.trim();
+    if (trimmedHead.startsWith("%")) {
+      firstIndex = nextVisible(firstIndex + 1);
+      continue;
+    }
+    const docStart = /^---(?:[ \t]+(.*))?$/.exec(trimmedHead);
+    if (docStart === null) break;
+    documentHeader = true;
+    const tail = String(docStart[1] ?? "").trim();
+    if (tail !== "" && !tail.startsWith("#")) return { structured: true, members: [], uncertain: true };
+    firstIndex = nextVisible(firstIndex + 1);
+  }
+  if (firstIndex < 0) return documentHeader ? { structured: true, members: [] } : { structured: false, members: [] };
   const firstLine = lines[firstIndex];
   const rootIndent = leadOf(firstLine);
   const firstContent = contentOf(firstLine);
   const rootIsSeq = /^-[ \t]*(?:#.*)?$/.test(firstContent) || /^-[ \t]+/.test(firstContent);
-  if (!rootIsSeq) return { structured: false, members: [] };
+  if (!rootIsSeq) {
+    // 带文档头的完整 YAML 文档若无法确认根结构，必须报不确定，不能退回允许全文匹配的成员片段模式。
+    return documentHeader ? { structured: true, members: [], uncertain: true } : { structured: false, members: [] };
+  }
   // 找到同一顶层缩进下的所有序列项范围；只解析 preset-* 条目。
   const roots = [];
   for (let cursor = firstIndex; cursor >= 0 && cursor < lines.length; ) {

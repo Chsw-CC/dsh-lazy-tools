@@ -1,0 +1,19 @@
+# GitHub only discovers Dependabot configuration at `.github/dependabot.yml`
+# in the repository root; the copy that lived under `compact/.github/` was
+# never read, so it is consolidated here.
+#
+# Only the github-actions ecosystem is enabled. Workflow action versions drift
+# silently: a major-version deprecation can turn CI red without any code
+# change. npm updates stay off because the package's dependencies track the
+# DSH host versions rather than floating independently.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ['*']

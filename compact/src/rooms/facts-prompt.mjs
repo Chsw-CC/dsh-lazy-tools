@@ -411,7 +411,12 @@ export function buildChessInstruction({
       "Never cut a dead end or a constraint to meet a length target — cut narrative instead.",
   );
   lines.push("- One line per dead end; ordinary narrative must be ≤120 characters, but a line may be longer when needed to preserve a verbatim artifact (repository path:line, URL, or error string).");
-  lines.push("- No prose paragraphs. No restating the conversation. No section longer than 12 lines.");
+  lines.push(
+    guarded
+      ? "- No prose paragraphs. No restating the conversation. Ordinary narrative sections must be ≤12 lines; " +
+          "the dead-end list and verbatim constraints are exempt from that line cap — list every dead end and every constraint even when they exceed 12 lines."
+      : "- No prose paragraphs. No restating the conversation. No section longer than 12 lines.",
+  );
   lines.push("");
   lines.push("Style:");
   lines.push("- Concise engineering prose. Narrative in Chinese; keep file paths, commands, error strings, identifiers, numbers and code fragments exactly as they appear.");
@@ -425,4 +430,3 @@ export function buildChessInstruction({
   }
   return lines.join("\n");
 }
-

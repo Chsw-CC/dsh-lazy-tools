@@ -450,7 +450,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 `dsh plugin` 只是把参数转给 profile 目录里的 pnpm。装好后重启 DSH 生效。
 仓库自带 `dsh.bundle` 声明与 `cordis.patch.yml`，所以不需要手工改 profile 的 patch 列表；
-卸载用 `dsh plugin --profile desktop remove dsh-lazy-tools`。
+卸载用 `dsh plugin --profile desktop remove @chsw/dsh-lazy-tools`（`remove` 按包清单名删除，`dsh-lazy-tools` 插件 id 不会被解析）。
 
 已收录在 [awesome-dsh-plugin](https://awesome-dsh-plugin.com/p/Chsw-CC/dsh-lazy-tools/) 插件目录，
 装了市场类插件（如 dshmarket）时可以直接在「发现」页搜「工具放行」安装；
@@ -520,7 +520,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     purgeCompat: true             # 破甲完整模式补回 DSH 官方工具/插件与本插件 toolbox 约定
 ```
 
-`eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
+显式 `eager` 列表会**替换**默认核心工具列表，而不是在默认列表上追加；若要保留默认核心工具（如 `read`、`bash`），必须在显式列表中一并列出。`eager` 里注册表没有的名字会自动跳过，所以同一份配置可以跨部署使用。
 
 ### 按插件放行
 
@@ -583,8 +583,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 **核心集从一开始就常驻，不是"可以配置成常驻"。** 上面几个都支持 eager 工具，但默认形态仍是
 "藏全部 + 按需发现"，因为它们省 token 的动机更纯粹。本插件认为那个默认会把模型推向绕路，
-所以默认反过来：`read`/`write`/`edit`/`bash` 这些第一个动作就在提示里，`eager` 只用来**加**不该藏的，
-`eager: []` 才是那种形态。
+所以默认反过来：`read`/`write`/`edit`/`bash` 这些第一个动作就在提示里。显式设置 `eager` 会**替换**默认核心工具列表而不是追加——若要保留这些核心工具，必须在列表中一并列出它们；`eager: []` 才是那种形态。
 
 不做语义检索（BM25 / 向量）也是同一个理由：它需要常驻索引或额外依赖，而签名加摘要已经够定位。
 少一个索引就是少一处"模型发现不了某个工具"的失败面。

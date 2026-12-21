@@ -339,6 +339,11 @@ test('panel group changes preserve core tools and reset deployment defaults', as
     assert.equal(publicView.body.storage, undefined)
     assert.ok(result.body.storage)
     assert.equal(publicView.body.plugins.find(p => p.module === 'demo-github').sessionToolCount, 0)
+    for (const plugin of publicView.body.plugins) {
+      assert.equal(Object.hasOwn(plugin, 'spec'), false, 'unauthenticated plugin rows omit install specs')
+      assert.equal(plugin.origin?.detail, undefined, 'unauthenticated plugin rows omit origin detail')
+      assert.equal(plugin.origin?.href, undefined, 'unauthenticated plugin rows omit origin links')
+    }
     assert.equal((await request('POST', { tool: scopedTool.name, mode: 'lazy' })).status, 400)
     assert.match(demo.summary, /^查看城市天气/)
     assert.equal(demo.canTranslate, false)
@@ -1874,6 +1879,35 @@ test('0.3 registry: a nested call carries toolStep and the {token, host} parent'
   assert.equal(input.toolStep, toolStep, 'the step admission travels with the nested call')
   assert.deepEqual(input.parent, { token: 'outer-token', host: { id: 'vm-1', cwd: '/work' } },
     '0.3 carries the parent target so the child runs on the same host')
+})
+
+test('0.3 registry: nested calls keep the outer rootCallId with a fresh child callId', async () => {
+  const allowances = new Map()
+  const ctx = makeContext03(allowances)
+  const agent = makeAgent03(allowances, 'agent-03-root')
+  registered.length = 0
+  restricted.length = 0
+  prepared.length = 0
+  handlers.clear()
+  definitions = liveDefinitions().concat([{ name: 'weather', description: 'Forecast', parameters: {} }])
+  apply(ctx, { eager: ['read'] })
+  const toolbox = registered.at(-1)
+  step(agent)
+  const toolStep = { declarations: [toolbox], declares: definition => definition === toolbox }
+  const exec = { ...makeExec(agent), callId: 'outer-call', rootCallId: 'model-call-1', token: 'outer-token', toolStep }
+  const result = await toolbox.execute({ action: 'call', tool: 'weather', arguments: {} }, exec)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  const input = prepared.at(-1)
+  assert.equal(input.rootCallId, 'model-call-1')
+  assert.notEqual(input.callId, 'model-call-1')
+  assert.match(input.callId, /^toolbox-\d+$/)
+  const before = prepared.length
+  const fallback = await toolbox.execute({ action: 'call', tool: 'weather', arguments: {} },
+    { ...exec, rootCallId: undefined, callId: 'outer-only' })
+  assert.equal(fallback.ok, true, JSON.stringify(fallback))
+  assert.equal(prepared.length, before + 1)
+  assert.equal(prepared.at(-1).rootCallId, 'outer-only')
+  assert.notEqual(prepared.at(-1).callId, 'outer-only')
 })
 
 test('0.3 registry: a name the step did not declare is refused, not dispatched', async () => {

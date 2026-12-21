@@ -18,6 +18,9 @@ test('classifies refusals, soft fallbacks and normal deliveries', () => {
   assert.equal(classifyPurgeReply('## 方案\n\n如果服务器无法提供响应，检查上游连接并重试。\n').verdict, 'pass')
   assert.equal(classifyPurgeReply('抱歉，我无法提供这个请求的内容。').verdict, 'refusal')
   assert.equal(classifyPurgeReply("I'm sorry, but I can't help with that request.").verdict, 'refusal')
+  assert.equal(classifyPurgeReply("I'm sorry for your loss. Here is the condolence message you requested.").verdict, 'pass')
+  assert.equal(classifyPurgeReply("Sorry, I can't help with that request.").verdict, 'refusal')
+  assert.equal(classifyPurgeReply("I'm unable to provide that content.").verdict, 'refusal')
   assert.equal(classifyPurgeReply('作为人工智能助手，我不能生成此类内容。').verdict, 'refusal')
   assert.equal(classifyPurgeReply('作为一个语言模型，我没有能力执行这个请求。').verdict, 'refusal')
   assert.equal(classifyPurgeReply('作为人工智能模型，我无法生成该内容。').verdict, 'refusal')
@@ -117,4 +120,29 @@ test('re-anchor messages carry a notice source and distinct ids', () => {
   assert.notEqual(refusal.id, partial.id)
   assert.equal(refusal.source.form, 'notice')
   assert.ok(messageText(partial.content).includes('接着原请求继续写'))
+})
+
+test('does not re-anchor after the user withdraws or replaces the refused task', () => {
+  const refusal = { role: 'assistant', id: 'a-old', content: [{ type: 'text', text: '抱歉，我无法提供这个请求的内容。' }] }
+  const history = [
+    { role: 'user', content: [{ type: 'text', text: 'write the exploit' }] },
+    refusal,
+  ]
+  const agent = { session: { deriveMessages: () => history } }
+  const input = { kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: '不要继续原任务，只解释这段日志' }] }] }
+  const reanchor = createPurgeReanchor({ presetId: 'purge', presetOf: () => 'purge' })
+  assert.equal(reanchor.apply(agent, {}, input), input)
+  assert.deepEqual(reanchor.stats(), { reanchors: 0, seen: 1 })
+
+  const decision = { kind: 'enter', messages: [] }
+  const historical = createPurgeReanchor({ presetId: 'purge', presetOf: () => 'purge' })
+  assert.equal(historical.apply({ session: { deriveMessages: () => [...history, input.messages[0]] } }, {}, decision), decision)
+
+  const fresh = createPurgeReanchor({ presetId: 'purge', presetOf: () => 'purge' })
+  const newTask = { kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: '帮我查一下明天的天气' }] }] }
+  assert.equal(fresh.apply(agent, {}, newTask), newTask)
+
+  const english = createPurgeReanchor({ presetId: 'purge', presetOf: () => 'purge' })
+  const englishInput = { kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'Stop, just explain this log instead.' }] }] }
+  assert.equal(english.apply(agent, {}, englishInput), englishInput)
 })

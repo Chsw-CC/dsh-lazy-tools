@@ -57,7 +57,10 @@ const TARGET = /^(?:tools\.)?[\w.:-]{1,180}\(\{action:"recall",query:"([0-9a-f]{
  * @param {string} line
  */
 export function parseLazyRecallFooter(line) {
-  const trimmed = String(line ?? "").trim();
+  const raw = String(line ?? "").trim();
+  // 本模块生成的是 Markdown 列表项 `- [lazy-tools: …]`；解析时剥掉列表前缀，
+  // 让「提取 → 渲染 → 再次提取」往返后引用仍可寻址。
+  const trimmed = raw.startsWith("- ") ? raw.slice(2).trimStart() : raw;
   if (trimmed.length > 512 || !trimmed.startsWith(OPEN) || !trimmed.endsWith("]")) return null;
   const body = trimmed.slice(OPEN.length, -1);
   const middle = body.lastIndexOf(MIDDLE);

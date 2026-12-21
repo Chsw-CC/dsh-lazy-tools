@@ -152,7 +152,24 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
   const maxParts = Math.floor(maxChunks);
   const chunks = [];
   const remaining = [];
+  // 图上有真实事件坐标（节点 seq）时优先按这些坐标切分：稀疏缺口里按 seq 跨度均分
+  // 会造出不存在的起点/终点，并让每段实际事件数超过预算。
+  const nodeSeqs = [...new Set(Object.values(graph?.nodes ?? {})
+    .map((node) => Number(node?.seq))
+    .filter((seq) => Number.isFinite(seq) && seq > 0))]
+    .sort((a, b) => a - b);
   for (const { from, end, events } of targets) {
+    const coords = nodeSeqs.filter((seq) => seq >= from && seq <= end);
+    if (coords.length === events && chunkEvents > 0) {
+      let index = 0;
+      while (index < coords.length && chunks.length < maxParts) {
+        const count = Math.min(chunkEvents, coords.length - index);
+        chunks.push({ start: coords[index], end: coords[index + count - 1], events: count, estTokens: Math.round(count * per) });
+        index += count;
+      }
+      if (index < coords.length) remaining.push({ from: coords[index], end, events: coords.length - index });
+      continue;
+    }
     // 稀疏缺口：按事件预算切分，再按比例映射到真实 seq 跨度。段数上限只截断，不扩大单段。
     const span = end - from + 1;
     let start = from;
@@ -374,5 +391,8 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     return next;
   }
   next.folded = 1;
+  // 普通折叠已成功：上一次失败/无内容的旧状态不能继续随成功结果落盘。
+  delete next.foldError;
+  delete next.foldNote;
   return next;
 }

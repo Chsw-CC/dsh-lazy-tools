@@ -17,6 +17,22 @@ import { sha, hashSet } from "./kifu-model.mjs";
 
 const MAX_STAT_FILES = 200;
 
+const isNonEmptyPath = (p) => typeof p === "string" && p.trim() !== "";
+
+/**
+ * 1.9.0 及以前把单个路径字符串逐字符遍历，历史脏数据是一组单字符（含 `/`、`\`、`:`、`.`）。
+ * 只在恢复侧识别这种形状；实时触碰与合法单字符文件名（如 "a"）不受影响。
+ */
+function looksLikeLegacyCharPollution(list) {
+  if (!Array.isArray(list) || list.length < 2) return false;
+  let hasPathPunctuation = false;
+  for (const p of list) {
+    if (typeof p !== "string" || p.length !== 1) return false;
+    if (p === "/" || p === "\\" || p === ":" || p === ".") hasPathPunctuation = true;
+  }
+  return hasPathPunctuation || list.length >= 3;
+}
+
 export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {}) {
   const touched = new Set();
   const normalizePath = (p) => nodePath.isAbsolute(p) ? p : nodePath.resolve(cwd || process.cwd(), p);
@@ -35,10 +51,10 @@ export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {})
       //   后果链：触碰集合变成 {'.','D',':','/','m','a'…}（set 去重后只剩十来个字符）
       //   ⇒ `hash()` 对所有会话、所有步骤返回**同一个哈希** ⇒ `stateIndex` 命中同一节点
       //   ⇒ `step/end` 的边 to 指回本步起点 ⇒ 自环。
-      //   兼容 string 与 array 两种入参；单字符丢弃（旧数据里混进来的就是这类）。
+      //   兼容 string 与 array 两种入参；单字符文件名（如 "a"）是合法路径，必须保留。
       const list = typeof paths === "string" ? [paths] : Array.isArray(paths) ? paths : [];
       for (const p of list) {
-        if (typeof p !== "string" || p.length < 2) continue;
+        if (!isNonEmptyPath(p)) continue;
         const abs = normalizePath(p);
         if (touched.size < 2000) touched.add(abs);
       }
@@ -69,8 +85,10 @@ export function createWorldTracker({ cwd = "", maxFiles = MAX_STAT_FILES } = {})
     },
     /** 从磁盘状态恢复（重启后继续用同一份触碰集合）。 */
     restore(paths) {
-      for (const p of paths ?? []) {
-        if (typeof p !== "string" || p.length < 2) continue;
+      const list = typeof paths === "string" ? [paths] : Array.isArray(paths) ? paths : [];
+      if (looksLikeLegacyCharPollution(list)) return;
+      for (const p of list) {
+        if (!isNonEmptyPath(p)) continue;
         touched.add(normalizePath(p));
       }
     },

@@ -93,8 +93,31 @@ jobs:
             gh release upload "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY"
           fi
 
+      - name: Confirm the market asset is downloadable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          expected=$(sha256sum "$RUNNER_TEMP/dsh-lazy-tools.tgz" | cut -d' ' -f1)
+          verify_dir="$RUNNER_TEMP/verify-market"
+          mkdir -p "$verify_dir"
+          for attempt in 1 2 3 4 5 6; do
+            rm -f "$verify_dir/dsh-lazy-tools.tgz"
+            if gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+                --pattern dsh-lazy-tools.tgz --dir "$verify_dir" --clobber; then
+              actual=$(sha256sum "$verify_dir/dsh-lazy-tools.tgz" | cut -d' ' -f1)
+              if [[ "$actual" = "$expected" ]]; then
+                echo "dsh-lazy-tools.tgz is attached to $RELEASE_TAG and matches the packed artifact"
+                exit 0
+              fi
+              echo "Downloaded market asset digest does not match yet; retrying" >&2
+            fi
+            sleep $((attempt * 2))
+          done
+          echo "dsh-lazy-tools.tgz is not downloadable from $RELEASE_TAG" >&2
+          exit 1
+
   publish:
-    needs: [verify, test]
+    needs: [verify, test, market-asset]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

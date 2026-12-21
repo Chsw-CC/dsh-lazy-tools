@@ -199,10 +199,12 @@ export function afterTailBucket(n) {
 }
 
 /**
- * ★ C460：surface 上这条消息**后面**还有几条消息（surface 位置 seq 更大的）。
+ * ★ C460：surface 上这条消息**后面**还有几条消息。
  *
  * 用来回答医生那句话的前提：「replace 改写的是中间那条 ⇒ 从那里起前缀失配」——
  * 若它后面 0 条，那这次替换只作废它自己（与 append 的差别很小）；后面越多越贵。
+ * 就地 replace 会保留旧槽位、却给新消息更大的事件序号（如 `[10,2,3,4]`），
+ * 所以必须按 surface 中的位置计数，不能比较事件序号。
  * @param {{surface?:{nodes?:number[]}}} session
  * @param {number} seq
  * @returns {number}
@@ -210,6 +212,8 @@ export function afterTailBucket(n) {
 export function countAfterSeq(session, seq) {
   const nodes = session?.surface?.nodes;
   if (!Array.isArray(nodes) || !Number.isFinite(seq)) return 0;
+  const index = nodes.findIndex((node) => Number(node) === seq);
+  if (index >= 0) return nodes.length - index - 1;
   let n = 0;
   for (const node of nodes) if (Number(node) > seq) n += 1;
   return n;
@@ -438,6 +442,10 @@ export function decideInjection({
     const digestEarly = ledgerDigest(graph, { foldFailures: state.foldFailures ?? 0, failures: failureList });
     const lostToFoldEarly =
       existingEarly === null && state.lastLedgerDigest === digestEarly && state.lastLedgerFailureCount !== undefined;
+    // 压缩恢复（告警从有到无）：上次送达的 digest 带 `|fold-fail-N` 后缀，现在 warning 已为空。
+    // 这是必须立刻送达的状态变化，不能被失败边增量/事件限流挡住。
+    const warningRecovered =
+      warning === "" && typeof state.lastLedgerDigest === "string" && /\|fold-fail-\d+$/.test(state.lastLedgerDigest);
     // 清单还在、且 digest 与上次注入相同 ⇒ 内容没变（digest 只由根目标/约束/失败数决定）。
     // 这条必须在限流之前判，否则"内容没变"会被报成 "throttled-events"（语义没变，但原因变了）。
     // ★ Q1：召回段也必须没变 —— 否则 query 换了一个文件也判 identical，召回永远送不出去。
@@ -451,7 +459,7 @@ export function decideInjection({
       return { decision, action: "skip", reason: "identical" };
     }
     // ★ M-2：**只有 query 变了**才绕过限流（召回文本单独变化不算「新问题」，仍按原限流走）。
-    if (!lostToFoldEarly && warning === "" && factsUnchanged && !queryChanged) {
+    if (!lostToFoldEarly && warning === "" && factsUnchanged && !queryChanged && !warningRecovered) {
       const minEventsEarly = (() => {
         const raw = Number(config?.hotLedgerMinEvents);
         return Number.isFinite(raw) && raw >= 1 ? Math.min(500, Math.trunc(raw)) : INJECT_MIN_EVENTS;
@@ -513,7 +521,7 @@ export function decideInjection({
     // 告警不走限流：它出现的那一刻就是必须被看见的那一刻。
     // ★ AX-08：值事实变了同样不走限流 —— 成功工具结果不产生失败边，按失败边口径永远等不到。
     // ★ M-2：同理 —— **query 变了**才不走限流；召回文本单独变化仍按原限流。
-    if (!lostToFold && warning === "" && factsUnchanged && !queryChanged) {
+    if (!lostToFold && warning === "" && factsUnchanged && !queryChanged && !warningRecovered) {
       // ★ C248：间隔可配（默认 40 = 旧行为）。见 config-schema 里 `hotLedgerMinEvents` 的说明。
       const minEvents = (() => {
         const raw = Number(config?.hotLedgerMinEvents);
@@ -532,7 +540,7 @@ export function decideInjection({
       if (typeof state.lastLedgerFailureCount === "number" && ledger.failureCount < state.lastLedgerFailureCount + minFailureDelta) {
         return { decision, action: "skip", reason: "throttled-failures" };
       }
-      if (state.lastLedgerDigest === digest && existing) return { decision, action: "skip", reason: "same-digest" };
+      if (state.lastLedgerDigest === digest && existing && recallUnchanged) return { decision, action: "skip", reason: "same-digest" };
     }
 
     const message = createUserMessage({

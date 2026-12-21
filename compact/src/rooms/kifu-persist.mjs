@@ -45,6 +45,8 @@ import {
   markNodeDeleted,
   markOrderAppend,
   invalidateGraphCaches,
+  hasScalarChanges,
+  dirtyNodeDocIds,
   GRAPH_COMPAT_VERSION,
 } from "./kifu-model.mjs";
 
@@ -90,6 +92,89 @@ export function sessionPaths(root, sessionId) {
     nodesDir: nodePath.join(dir, "nodes"),
     budgetFile: nodePath.join(root, LEDGER_BUDGET_FILE),
   };
+}
+
+/** 每会话排他写入锁：引擎 flush / 恢复与 migrate 回灌共用同一把磁盘锁。 */
+export const GRAPH_LOCK_NAME = "graph.json.lock";
+export const GRAPH_LOCK_STALE_MS = 120_000;
+
+export function graphLockPath(dir) {
+  return nodePath.join(dir, GRAPH_LOCK_NAME);
+}
+
+/**
+ * 获取会话级写入锁（O_EXCL 创建锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥；
+ * 持有进程已死或锁过期时可回收遗留锁，避免崩溃后永久阻塞。冲突时返回 ok:false，由调用方保留现有数据。
+ */
+export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
+  const lockFile = graphLockPath(dir);
+  try {
+    nodeFs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    return { ok: false, error: `棋谱写入锁目录不可用（${lockFile}）：${String(error?.message ?? error)}` };
+  }
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      nodeFs.writeFileSync(lockFile, payload, { encoding: "utf8", flag: "wx" });
+      return { ok: true, lockFile, token };
+    } catch (error) {
+      if (error?.code !== "EEXIST") {
+        return { ok: false, error: `无法获取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
+      }
+    }
+    let raw = null;
+    let stat = null;
+    try {
+      raw = nodeFs.readFileSync(lockFile, "utf8");
+      stat = nodeFs.statSync(lockFile);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return { ok: false, error: `无法读取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
+    }
+    let info = null;
+    try { info = JSON.parse(raw); } catch { info = null; }
+    const lockPid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
+    const lockAt = info && Number.isFinite(Number(info.at)) ? Number(info.at) : (stat?.mtimeMs ?? Date.now());
+    const age = Date.now() - lockAt;
+    let alive = false;
+    if (lockPid !== null) {
+      if (lockPid === process.pid) alive = true;
+      else {
+        try { process.kill(lockPid, 0); alive = true; } catch (error) { alive = error?.code === "EPERM"; }
+      }
+    }
+    const malformedStale = info === null && age > 5_000;
+    const deadHolder = lockPid !== null && lockPid !== process.pid && !alive;
+    const expired = age > staleMs;
+    if (!malformedStale && !deadHolder && !expired) {
+      return { ok: false, busy: true, error: `棋谱会话正被其他写入方锁定（${lockFile}），已保留现有数据并拒绝提交` };
+    }
+    // 只有一个回收者能 rename 成功；用唯一临时名原子挪走遗留锁，再删除。
+    const stalePath = `${lockFile}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      nodeFs.renameSync(lockFile, stalePath);
+      nodeFs.rmSync(stalePath, { force: true });
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return { ok: false, busy: true, error: `棋谱写入锁无法回收（${lockFile}）：${String(error?.message ?? error)}` };
+    }
+  }
+  return { ok: false, busy: true, error: `棋谱写入锁竞争失败（${lockFile}），已保留现有数据并拒绝提交` };
+}
+
+/** 只释放自己持有的锁（核对 token，避免误删其他写入方新建的锁）。 */
+export function releaseGraphLock(lock) {
+  if (lock === null || lock === undefined || lock.ok !== true) return false;
+  try {
+    const info = JSON.parse(nodeFs.readFileSync(lock.lockFile, "utf8"));
+    if (info?.token !== lock.token) return false;
+    nodeFs.rmSync(lock.lockFile, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 默认 fs port（可注入 —— 测试用假 port 断言写序，不碰真实磁盘）。 */
@@ -935,7 +1020,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       Object.assign(graph, normalized);
       invalidateGraphCaches(graph);
       gst.loadedScalarJson = scalarSnapshot(graph);
-      clearDirty(graph);
+      clearDirty(graph, { commit: false });
       // 恢复后强制全量提交，dirty 只用于失败时仍保留本地变更的语义。
       for (const id of mappedDirtyNodes) if (graph.nodes?.[id]) markNodeDirty(graph, id);
       for (const id of mappedDirtyEdges) if (graph.edges?.[id]) markEdgeDirty(graph, id);
@@ -992,7 +1077,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 对常驻图尝试重新读取 delta 并合并（不替换图对象）；失败时保持原图与不可读标记。
    * 供引擎在 delta 之前读失败、后续再次访问图/欠账扫描时恢复。
    */
-  function retryDeltaRecovery({ id } = {}, graph) {
+  function retryDeltaRecoveryUnlocked({ id } = {}, graph) {
     const key = String(id ?? "session");
     const st = graphRecovery.get(graph);
     if (st?.deltaUnreadable !== true) return { ok: true, recovered: false };
@@ -1011,11 +1096,34 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     return { ...recovery, ok: true, recovered: true };
   }
 
+  function retryDeltaRecovery(params = {}, graph) {
+    if (graphRecovery.get(graph)?.deltaUnreadable !== true) return { ok: true, recovered: false };
+    const key = String(params?.id ?? "session");
+    const lock = acquireGraphLock(sessionPaths(root, key).dir);
+    if (!lock.ok) return { ok: false, error: lock.error, dirtyKept: true };
+    try {
+      return retryDeltaRecoveryUnlocked(params, graph);
+    } finally {
+      releaseGraphLock(lock);
+    }
+  }
+
   /**
    * 落盘（三层树 + 增量帧）。写序见 `_ORDER`。
    * @returns {{ok:true, baseHash, wroteBaseline:boolean, wroteDelta:boolean} | {ok:false, error:string, dirtyKept:true}}
    */
-  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false, toolHint = "" } = {}) {
+  function flush(params = {}, graph, options = {}) {
+    const key = String(params?.id ?? "session");
+    const lock = acquireGraphLock(sessionPaths(root, key).dir);
+    if (!lock.ok) return { ok: false, error: lock.error, dirtyKept: true };
+    try {
+      return flushUnlocked(params, graph, options);
+    } finally {
+      releaseGraphLock(lock);
+    }
+  }
+
+  function flushUnlocked({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false, toolHint = "" } = {}) {
     const key = String(id ?? "session");
     const p = sessionPaths(root, key);
     let wroteBaseline = false;
@@ -1133,6 +1241,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
 
       const dirty = peekDirty(graph);
+      const scalarChanged = hasScalarChanges(graph);
+      const edgeDocNodes = dirtyNodeDocIds(graph);
       const firstWrite = !treeWritten.has(key);
 
       // ── index.md ──────────────────────────────────────────────
@@ -1168,7 +1278,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       } else if (tree || closeout || pending.size > 0) {
         // closeout 后会话静止：pending 与本轮 dirty 都必须当次写出；普通 full 仍走原来的节流。
         port.mkdirSync(p.nodesDir, { recursive: true });
-        const writeSet = new Set([...pending, ...dirty.nodes]);
+        const writeSet = new Set([...pending, ...dirty.nodes, ...edgeDocNodes]);
         for (const nodeId of writeSet) {
           if (!graph.nodes[nodeId]) continue;
           port.writeFileSync(nodePath.join(p.nodesDir, `${nodeId}.md`), renderNodeMd(graph, nodeId), "utf8");
@@ -1186,6 +1296,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         step("nodes");
       } else {
         for (const nodeId of dirty.nodes) pending.add(nodeId);
+        for (const nodeId of edgeDocNodes) if (graph.nodes?.[nodeId]) pending.add(nodeId);
       }
 
       // ── graph.json + delta（提交点 = rename）──────────────────
@@ -1203,7 +1314,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const compactLimit = Math.max(DELTA_COMPACT_MIN, Math.floor(baseBytes * DELTA_COMPACT_RATIO));
         if (mustFull || deltaBytes > compactLimit) {
           replaceBaseline();
-        } else if (!dirty.empty) {
+        } else if (!dirty.empty || scalarChanged) {
           try {
             port.appendFileSync(p.deltaFile, encodeDeltaFrame(base, deltaFromDirty(graph, dirty)), "utf8");
           } catch (appendError) {

@@ -24,7 +24,7 @@ import nodeFs from "node:fs";
 import nodePath from "node:path";
 import crypto from "node:crypto";
 import { fromJSON, toJSON, renderIndexMd, decodeDeltaFrames, applyDelta, normalizeHistoryHandoffs } from "./kifu-model.mjs";
-import { graphRoot } from "./kifu-persist.mjs";
+import { graphRoot, acquireGraphLock, releaseGraphLock } from "./kifu-persist.mjs";
 import { classifyDangling, DANGLING_STALE_MS } from "./ledger.mjs";
 
 export const SIDECAR_NAME = "graph.dangling.json";
@@ -88,7 +88,7 @@ function loadGraphWithDelta(dir) {
   const text = nodeFs.readFileSync(graphFile, "utf8");
   const g = fromJSON(text);
   const deltaFile = nodePath.join(dir, DELTA_NAME);
-  if (!nodeFs.existsSync(deltaFile)) return { g, text, deltaFile };
+  if (!nodeFs.existsSync(deltaFile)) return { g, text, graphFile, deltaFile, deltaText: null };
   const dtext = nodeFs.readFileSync(deltaFile, "utf8");
   const decoded = decodeDeltaFrames(dtext, sha256(text).slice(0, 16));
   if (decoded.badTail) throw new Error("delta 存在坏尾，无法安全重放");
@@ -102,7 +102,23 @@ function loadGraphWithDelta(dir) {
     retainedDelta = lines.slice(0, decoded.frames.length).map((line) => `${line}\n`).join("");
   }
   for (const frame of decoded.frames) applyDelta(g, frame);
-  return { g, text, deltaFile, retainedDelta };
+  return { g, text, graphFile, deltaFile, deltaText: dtext, retainedDelta };
+}
+
+/** 回灌提交前复核：读取的基线与 delta 必须仍与快照逐字节一致（锁外的写入方也必须被检出）。 */
+function mergeInputsUnchanged(loaded) {
+  try {
+    if (nodeFs.readFileSync(loaded.graphFile, "utf8") !== loaded.text) return false;
+    let deltaNow = null;
+    try {
+      deltaNow = nodeFs.readFileSync(loaded.deltaFile, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT") return false;
+    }
+    return (loaded.deltaText ?? null) === deltaNow;
+  } catch {
+    return false;
+  }
 }
 
 /** 重试未重写基线时，仅清理已备份的旧帧，不能丢掉仍需重放的前缀。 */
@@ -417,6 +433,8 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
         " 运行中的插件会用内存图 flush 覆盖磁盘清理（实测 netCleaned=0）；先停插件窗口再重试。",
     );
   }
+  const targetSessions = selectedSessions(root, only);
+  const scopeSessions = targetSessions.map((dir) => nodePath.basename(dir));
   const dry = dryRun(root, { now, only });
   const backup = backupTree(root, { backupRoot, stamp });
   let archived = 0;
@@ -424,9 +442,10 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
   let bytesBefore = 0;
   let bytesAfter = 0;
   const perSession = [];
+  const sessionCounts = {};
   const indexesRepaired = [];
   const badGraphs = [...dry.badGraphs];
-  for (const dir of selectedSessions(root, only)) {
+  for (const dir of targetSessions) {
     const graphFile = nodePath.join(dir, "graph.json");
     let loaded;
     try {
@@ -447,6 +466,7 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     // 即使主图已没有可归档边，也必须核对派生索引：上次可能在替换 graph.json 后、写 index.md 前中断，
     // 重试若只看 residue 会直接跳过，留下与主图不一致的旧索引。
     const plan = planSession(g, { now });
+    sessionCounts[nodePath.basename(dir)] = { candidates: plan.candidates.length, fromBroken: plan.fromBroken.length };
     if (plan.residue.length === 0) {
       const index = maintenanceIndex(existingIndex, g);
       cleanStaleDelta(loaded);
@@ -504,6 +524,8 @@ export function apply(root, { now = Date.now(), freshNow = now, backupRoot = bac
     deltaBytes: bytesAfter - bytesBefore,
     badGraphs,
     perSession,
+    scopeSessions,
+    sessionCounts,
     ...(indexesRepaired.length > 0 ? { indexesRepaired } : {}),
   };
   writeFileAtomic(nodePath.join(backup.dir, "APPLY.json"), JSON.stringify(summary, null, 1));
@@ -631,6 +653,16 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   }
   result.total = read.edges.length;
 
+  let mergeLock = null;
+  if (apply) {
+    mergeLock = acquireGraphLock(dir);
+    if (!mergeLock.ok) {
+      result.errors.push(mergeLock.error);
+      return result;
+    }
+  }
+  const conflictError = "graph.json 或 delta 在回灌期间已被其他写入方更新，已保留现有数据并拒绝提交";
+  try {
   let loaded;
   try {
     loaded = loadGraphWithDelta(dir);
@@ -685,7 +717,15 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     // 幂等：没有新边、旧帧且索引一致 ⇒ 一个字节都不写（不建备份、不碰 index.md）。
     // 但若上次在写主图后、重建 index.md 前中断，重试仍必须修复派生索引。
     if (loaded.retainedDelta !== undefined || index.stale) {
+      if (!mergeInputsUnchanged(loaded)) {
+        result.errors.push(conflictError);
+        return result;
+      }
       result.backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
+      if (!mergeInputsUnchanged(loaded)) {
+        result.errors.push(conflictError);
+        return result;
+      }
       cleanStaleDelta(loaded);
       if (index.stale) {
         writeFileAtomic(indexFile, index.text);
@@ -696,9 +736,18 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
     return result;
   }
 
+  if (!mergeInputsUnchanged(loaded)) {
+    result.errors.push(conflictError);
+    return result;
+  }
   // 基线和原始增量都备份成功后再提交新基线。
   const backupDir = backupMergeInputs(dir, { backupRoot, stamp, session });
   result.backupDir = backupDir;
+  // 备份期间仍可能被不遵守写入锁的旧版写入方更新：替换基线前再次逐字节核对。
+  if (!mergeInputsUnchanged(loaded)) {
+    result.errors.push(conflictError);
+    return result;
+  }
   writeFileAtomic(graphFile, next);
   if (nodeFs.existsSync(deltaFile)) nodeFs.rmSync(deltaFile, { force: true });
   writeFileAtomic(indexFile, index.text);
@@ -709,6 +758,9 @@ export function mergeSidecar(dir, { sidecarFile = "", apply = false, backupRoot 
   );
   result.ok = true;
   return result;
+  } finally {
+    if (mergeLock !== null) releaseGraphLock(mergeLock);
+  }
 }
 
 /**
@@ -791,6 +843,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   const samples = [];
   const badGraphs = [];
   const comparisons = [];
+  const currentCounts = {};
   let applyInfoParsed = null;
   const selected = only?.length ? new Set(only) : null;
   const pendingRecords = new Map();
@@ -819,6 +872,7 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
       continue;
     }
     const plan = planSession(g, { now });
+    currentCounts[sid] = { candidates: plan.candidates.length, fromBroken: plan.fromBroken.length };
     residue += plan.residue.length;
     candidates += plan.candidates.length;
     fromBroken += plan.fromBroken.length;
@@ -887,9 +941,31 @@ export function verify(root, { now = Date.now(), backupDir = "", seed = 20261030
   }
   for (const sid of pendingRecords.keys()) problems.push(`${sid}: APPLY.json 中的归档会话未找到，缺少目录或 graph.json`);
   if (applyInfoParsed) {
-    if (applyInfoParsed.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfoParsed.fromBroken}，现在 ${fromBroken}`);
-    if (typeof applyInfoParsed.candidates === "number" && applyInfoParsed.candidates !== candidates) {
-      problems.push(`candidates 变了：apply 时 ${applyInfoParsed.candidates}，现在 ${candidates}（P6C-2 要求候选一条不动）`);
+    const applyCounts = applyInfoParsed.sessionCounts && typeof applyInfoParsed.sessionCounts === "object" && !Array.isArray(applyInfoParsed.sessionCounts)
+      ? applyInfoParsed.sessionCounts
+      : null;
+    if (applyCounts !== null) {
+      for (const [sid, current] of Object.entries(currentCounts)) {
+        const recorded = applyCounts[sid];
+        if (recorded === null || typeof recorded !== "object") continue;
+        if (typeof recorded.fromBroken === "number" && recorded.fromBroken !== current.fromBroken) {
+          problems.push(`${sid}: fromBroken 变了：apply 时 ${recorded.fromBroken}，现在 ${current.fromBroken}`);
+        }
+        if (typeof recorded.candidates === "number" && recorded.candidates !== current.candidates) {
+          problems.push(`${sid}: candidates 变了：apply 时 ${recorded.candidates}，现在 ${current.candidates}（P6C-2 要求候选一条不动）`);
+        }
+      }
+    }
+    let sameScope = selected === null;
+    if (Array.isArray(applyInfoParsed.scopeSessions)) {
+      const appliedScope = new Set(applyInfoParsed.scopeSessions);
+      sameScope = appliedScope.size === sessions.length && sessions.every((dir) => appliedScope.has(nodePath.basename(dir)));
+    }
+    if (sameScope) {
+      if (applyInfoParsed.fromBroken !== fromBroken) problems.push(`fromBroken 变了：apply 时 ${applyInfoParsed.fromBroken}，现在 ${fromBroken}`);
+      if (typeof applyInfoParsed.candidates === "number" && applyInfoParsed.candidates !== candidates) {
+        problems.push(`candidates 变了：apply 时 ${applyInfoParsed.candidates}，现在 ${candidates}（P6C-2 要求候选一条不动）`);
+      }
     }
   }
   let state = seed >>> 0;

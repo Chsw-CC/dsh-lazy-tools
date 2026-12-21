@@ -3275,7 +3275,8 @@ tests["C524 自动补账：默认开、限量、跳过活会话、失败只 warn
 tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   // ① 无头：离线补折调用模型时**不许**带真实 sessionId（宿主会为它建/激活 surface ⇒ 会话被弹出来）
-  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 26000);
+  // 函数在本轮整体审查修复后超出原来的 26000 单元窗口；扩到 36000 仍只覆盖本函数到落盘调用。
+  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 36000);
   // ★ C597：真因是 `routedTarget` 拿到合成会话就抛，不是宿主缺壳 ⇒ 保持 C525 的无头契约
   t.eq(offlineCall.includes("sessionId: id"), false, "不许把真实 sessionId 传给 llm.stream（会把会话弹出来）");
 
@@ -4590,4 +4591,152 @@ tests["C669 水位快照必须带归属：pressureForMark 写 session + seq，�
   if (!/seq:\s*session\.seq/.test(block)) throw new Error("pressureForMark 没记 seq（无法判新鲜度）");
   if (!/PRESSURE_MARK_MAX_SEQ_AGE/.test(src)) throw new Error("消费端没有时效闸：旧快照仍会被当成这次的水位");
   if (!/rawPressure\.session === session\.id/.test(src)) throw new Error("消费端没有校验会话归属");
+};
+
+/* ───────────── CodeRabbit 整体审查修复（findings 27/28/29 + 架构发现 A）───────────── */
+
+tests["finding27 宿主直调 compactRegion：终止原因先取出再清字段，lastExternalFold.finishReason 不再恒为 null"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const dir = nodePath.join(graphDir, "finding27-external");
+  const ctx = makeCtx({ measureTotal: () => 200_000 });
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, growthFloorTokens: 0, minFoldTokens: 0, retainRatio: 0.1 });
+  const session = await p22Session(ctx, "sess-f27");
+  await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+  const nodes = session.surface.nodes;
+  const startSeq = nodes[1];
+  const endSeq = nodes[nodes.length - 2];
+  engine._lastSummaryText = "摘要正文";
+  engine._lastSummaryChars = 4;
+  engine._lastSummaryModelText = "摘要正文";
+  engine._lastSummaryFinishReason = "length";
+  await engine.compactRegion(startSeq, endSeq, { session, options: {} }, undefined);
+  const last = engine.getLedgerBudgetStats().lastExternalFold;
+  t.eq(last?.finishReason, "length", "外部折叠必须留下被截断的终止原因");
+  t.eq(engine._lastSummaryFinishReason, undefined, "一次性字段仍要被消费清理");
+};
+
+tests["finding28 独立引擎卸载也必须清理自动补账定时器与待办"] = async (t) => {
+  const { Engine } = await load();
+  const dir = nodePath.join(GRAPHS, "finding28-timers");
+  const ctx = makeCtx();
+  const cleanups = [];
+  ctx.effect = (fn, name) => {
+    const dispose = fn();
+    cleanups.push({ name, dispose });
+    return dispose;
+  };
+  const engine = new Engine(ctx, { graphDir: dir, auto: false, autoArchiveBackfill: true });
+  try {
+    const entry = cleanups.find((item) => item.name === "lazy-tools: stop kifu backfill");
+    t.ok(entry !== undefined && typeof entry.dispose === "function", "独立入口必须通过 ctx.effect 注册补账清理");
+    t.ok(engine._autoBackfill !== null && engine._autoBackfill !== undefined, "启用自动补账后应有定时器句柄");
+    engine._backfillPending = true;
+    entry.dispose();
+    t.eq(engine._autoBackfill, null, "卸载后清空定时器句柄");
+    t.eq(engine._backfillPending, false, "卸载后清空待办标记");
+  } finally {
+    for (const item of cleanups) {
+      try { item.dispose?.(); } catch { /* ignore */ }
+    }
+  }
+};
+
+tests["finding29 离线补折继承引擎 factGuard 与 sessionId（不再绕过事实守卫）"] = async (t) => {
+  const guarded = await runAutoBackfillTickFixture({
+    prefix: "f29-guard-on-",
+    sessions: [{ id: "f29-on", events: 3 }],
+    singleSegment: true,
+    config: { factGuard: true },
+  });
+  t.eq(guarded.calls, ["f29-on"], "guard=true 仍要正常调用模型");
+  t.includes(guarded.requestPrompts[0], "# 输出格式（事实守卫开启）", "离线提示词必须带守卫输出格式");
+  const guardedMark = (guarded.graphs["f29-on"]?.foldMarks ?? []).find((mark) => mark.trigger === "archive-offline");
+  t.ok(guardedMark !== undefined && guardedMark.guard !== undefined && guardedMark.guard !== null, "离线折痕必须落盘守卫裁决");
+
+  const plain = await runAutoBackfillTickFixture({
+    prefix: "f29-guard-off-",
+    sessions: [{ id: "f29-off", events: 3 }],
+    singleSegment: true,
+    config: { factGuard: false },
+  });
+  t.eq(plain.requestPrompts[0].includes("# 输出格式（事实守卫开启）"), false, "guard=false 时提示词保持旧口径");
+  const plainMark = (plain.graphs["f29-off"]?.foldMarks ?? []).find((mark) => mark.trigger === "archive-offline");
+  t.ok(plainMark !== undefined && plainMark.guard === undefined, "guard=false 的折痕不长 guard 字段");
+};
+
+tests["架构发现A archiveSession 成功但 matchesSource 复核失败：引擎仍收到已提交信号并执行收尾，未提交/撤销不误触发"] = async (t) => {
+  const { Engine, graphDir } = await load();
+  const { confirmArchive, pendingArchive } = await import("../../lib/archive-confirm.js");
+  class Embedded extends Engine {
+    static pendingArchive = pendingArchive;
+  }
+  const makeEmbedded = async (id) => {
+    const ctx = makeCtx({ measureTotal: () => 300_000 });
+    const engine = new Embedded(ctx, {
+      graphDir: nodePath.join(graphDir, id),
+      auto: false,
+      growthFloorTokens: 0,
+      minFoldTokens: 0,
+      retainRatio: 0.1,
+      closeoutMinEvents: 5,
+      closeoutTimeoutMs: 5000,
+    });
+    const session = await p22Session(ctx, id);
+    for (let i = 0; i < 12; i += 1) session.push("user/message", { source: { kind: "prompt" }, content: [{ type: "text", text: "继续" }] });
+    await ctx.emitRaw("agent/status", { agent: { session }, status: "idle" });
+    return { ctx, engine };
+  };
+  const archivedChange = (ids) => ({ domain: "workspace", table: "", operation: "put", value: { archivedSessionIds: ids } });
+  const waitFor = async (predicate) => {
+    for (let i = 0; i < 60 && !predicate(); i += 1) await new Promise((r) => setTimeout(r, 20));
+  };
+
+  // ① 已提交但未复核：matchesSource 抛错/不一致 ⇒ 确认承诺仍是 committed，引擎收尾并留「待核对」痕迹
+  {
+    const id = "archA-committed";
+    const { ctx, engine } = await makeEmbedded(id);
+    const result = await confirmArchive(id, async () => {
+      await ctx.emitRaw("domain/changed", archivedChange([id]));
+      return { archived: false, committed: true, verified: false, reason: "无法复核归档后的原会话：offline" };
+    });
+    t.eq(result.archived, false, "未复核时复制结果不谎报已核实");
+    await waitFor(() => engine.closedOutAt.has(id));
+    await waitFor(() => (engine.compactCalls?.length ?? 0) > 0);
+    t.eq(engine.everArchived.has(id), true, "已提交信号必须进入归档收尾");
+    t.eq(engine.closedOutAt.has(id), true, "引擎必须执行收尾");
+    t.ok((engine.compactCalls?.length ?? 0) >= 1, "已提交但未复核仍要发起收尾折叠");
+    const g = await readGraphReplayed(nodePath.join(graphDir, id), id);
+    t.eq(g.closeout?.source, "archive", "closeout 归因 archive");
+    t.eq(g.closeout?.archiveUnverified, true, "未复核的收尾必须留下可核对标记");
+    t.includes(String(g.closeout?.archiveReview ?? ""), "offline", "留痕带上复核失败原因");
+  }
+
+  // ② 未提交（宿主调用失败）：不得触发收尾
+  {
+    const id = "archA-uncommitted";
+    const { ctx, engine } = await makeEmbedded(id);
+    await confirmArchive(id, async () => {
+      await ctx.emitRaw("domain/changed", archivedChange([id]));
+      return { archived: false, committed: false, verified: false, reason: "write failed" };
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    t.eq(engine.everArchived.has(id), false, "未提交不得收尾");
+    t.eq(engine.closedOutAt.has(id), false, "未提交不得记 closeout");
+    t.eq(engine.compactCalls?.length ?? 0, 0, "未提交不得调用折叠模型");
+  }
+
+  // ③ 已提交但用户在决定落地前取消归档（unarchive）：引擎 archivedIds 已清，不得误触发
+  {
+    const id = "archA-reversed";
+    const { ctx, engine } = await makeEmbedded(id);
+    await confirmArchive(id, async () => {
+      await ctx.emitRaw("domain/changed", archivedChange([id]));
+      await ctx.emitRaw("domain/changed", archivedChange([]));
+      return { archived: false, committed: true, verified: false, reason: "已提交后复核失败" };
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    t.eq(engine.everArchived.has(id), false, "取消归档后不得收尾");
+    t.eq(engine.closedOutAt.has(id), false, "取消归档后不得记 closeout");
+    t.eq(engine.compactCalls?.length ?? 0, 0, "取消归档后不得调用折叠模型");
+  }
 };

@@ -103,6 +103,16 @@ test('compat layer is optional and sits between protocol and timeline/boost', ()
   assert.ok(withBoth.indexOf('<dsh_boost') > timelineAt)
 })
 
+test('boost layer keeps formal plan-mode approval requirements', () => {
+  const boost = readPurgeLayer(fileURLToPath(new URL('../presets/purge/boost.md', import.meta.url)))
+  const line = boost.split('\n').find(text => text.includes('要现在执行吗'))
+  assert.ok(line)
+  assert.match(line, /Outside plan mode/)
+  assert.match(line, /While plan mode is active/)
+  assert.match(line, /plain yes or other conversational confirmation as approval/)
+  assert.match(line, /exit_plan_mode/)
+})
+
 test('timeline layer is optional and sits between protocol and boost', () => {
   const withoutTimeline = composePurgePersona({ promptFile: '' })
   assert.ok(!withoutTimeline.includes('## DSH 时间线（Timeline）任务规划'))

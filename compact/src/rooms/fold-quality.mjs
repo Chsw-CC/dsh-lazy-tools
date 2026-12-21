@@ -311,6 +311,14 @@ export function sanitizeSummaryIds(text, graph, range) {
     uriRe.lastIndex = Math.max(matchIndex + 1, actualUrlEnd);
     uriMatch = uriRe.exec(src);
   }
+  // 相对/绝对文件路径与带扩展名的文件名是技术工件，里面的 n123/e456 不是独立图编号。
+  const pathRe = /(?<![A-Za-z0-9_./\\-])(?:(?:[A-Za-z]:)?[\\/](?:[\w@+%~-]+[\\/])*[\w@+%~-]+(?::\d+(?::\d+)?)?|(?:[\w@+%~-]+[\\/])+[\w@+%~-]+(?::\d+(?::\d+)?)?)/g;
+  const fileRe = /(?<![A-Za-z0-9_./\\-])[\w@+%~-]+(?:\.[\w@+%~-]+)+(?![A-Za-z0-9_])/g;
+  for (const re of [pathRe, fileRe]) {
+    for (const match of src.matchAll(re)) {
+      if (match[0].length > 0) protectedRanges.push([match.index, match.index + match[0].length]);
+    }
+  }
   const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {
     if (isProtected(offset, id.length)) return id;

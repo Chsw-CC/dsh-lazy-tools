@@ -199,6 +199,179 @@ function parsePresetBlockId(blockLines) {
   return inspectPresetBlockId(blockLines).id;
 }
 
+function leadingLength(line) {
+  return (/^[ \t]*/.exec(String(line ?? "")) ?? [""])[0].length;
+}
+
+/** 顶层宿主 `- insert:` 操作的直接子序列项（保留原始缩进文本）；普通 config 里的嵌套 insert 不算。 */
+function topLevelInsertChildBlocks(blockLines) {
+  const lines = Array.isArray(blockLines) ? blockLines : [];
+  if (lines.length === 0) return [];
+  const tracker = createBlockScalarTracker();
+  const kinds = lines.map((line) => tracker.skipLineKind(String(line ?? "")));
+  const significant = (i) => !kinds[i].skip && String(lines[i] ?? "").trim() !== "";
+  const first = String(lines[0] ?? "");
+  const dash = /^([ \t]*)-([ \t]+|$)/.exec(first);
+  if (dash === null || dash[1].length !== 0) return [];
+  const INSERT_KEY_RE = /^(?:insert|'insert'|"insert")[ \t]*:[ \t]*(?:#.*)?$/;
+  let insertKeyIndent = null;
+  let searchFrom = 1;
+  const firstRest = first.slice(dash[0].length);
+  if (INSERT_KEY_RE.test(firstRest.trim())) {
+    insertKeyIndent = dash[0].length;
+  } else if (/^(?:#.*)?$/.test(firstRest.trim())) {
+    // 独占短横：`-\\n  insert:\\n    - id: ...`
+    let mapIndent = null;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (!significant(i)) continue;
+      const lead = leadingLength(lines[i]);
+      if (lead === 0) break;
+      if (mapIndent === null) mapIndent = lead;
+      if (lead < mapIndent) break;
+      if (lead === mapIndent && INSERT_KEY_RE.test(lines[i].slice(lead).trim())) {
+        insertKeyIndent = mapIndent;
+        searchFrom = i + 1;
+        break;
+      }
+    }
+  }
+  if (insertKeyIndent === null) return [];
+  const isSeqItem = (content) => content === "-" || /^-[ \t]/.test(content);
+  const children = [];
+  let childIndent = null;
+  for (let i = searchFrom; i < lines.length; i += 1) {
+    if (!significant(i)) continue;
+    const lead = leadingLength(lines[i]);
+    const content = lines[i].slice(lead);
+    if (lead <= insertKeyIndent) break;
+    if (!isSeqItem(content)) {
+      if (childIndent === null || lead <= childIndent) break;
+      continue;
+    }
+    if (childIndent === null) childIndent = lead;
+    if (lead < childIndent) break;
+    if (lead !== childIndent) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!significant(j)) continue;
+      const nextLead = leadingLength(lines[j]);
+      if (nextLead < childIndent) { end = j; break; }
+      if (nextLead === childIndent) { end = j; break; }
+    }
+    children.push({ lines: lines.slice(i, end), indent: childIndent });
+    i = end - 1;
+  }
+  return children;
+}
+
+/**
+ * 按宿主补丁顺序枚举用户层里所有 preset 定义：顶层序列条目，以及顶层宿主 `- insert:`
+ * 的直接子项。普通 config/plugins 里的嵌套示例不算。
+ */
+function collectTopLevelPresetDefinitions(text) {
+  const entries = [];
+  let unresolved = false;
+  for (const block of splitTopLevelBlocks(text).blocks) {
+    const inspected = inspectPresetBlockId(block.lines);
+    if (inspected.id !== null) {
+      entries.push({ id: inspected.id, lines: block.lines, inserted: false, indent: 0, keyIndent: inspected.keyIndent });
+      continue;
+    }
+    if (inspected.presetLike) unresolved = true;
+    for (const child of topLevelInsertChildBlocks(block.lines)) {
+      const childInfo = inspectPresetBlockId(child.lines);
+      if (childInfo.id !== null) {
+        entries.push({ id: childInfo.id, lines: child.lines, inserted: true, indent: child.indent, keyIndent: childInfo.keyIndent });
+      } else if (childInfo.presetLike) unresolved = true;
+    }
+  }
+  return { entries, unresolved };
+}
+
+/** 顶层条目直接映射字段的范围（相对 keyIndent 列；块标量正文与嵌套内容不算直接字段）。 */
+function directFieldSpans(lines, keyIndent) {
+  const src = Array.isArray(lines) ? lines.map((line) => String(line ?? "")) : [];
+  const tracker = createBlockScalarTracker();
+  const kinds = src.map((line) => tracker.skipLineKind(line));
+  const fields = [];
+  let invalid = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const raw = src[i];
+    if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
+    const kind = kinds[i];
+    let content = "";
+    if (i === 0) {
+      const dash = /^([ \t]*)-([ \t]+|$)/.exec(raw);
+      if (dash === null) { invalid = true; continue; }
+      if (dash[2] === "" || /^(?:#.*)?$/.test(raw.slice(dash[0].length).trim())) continue;
+      content = raw.slice(dash[0].length);
+    } else {
+      if (kind.blockScalar && !kind.propertyLine) continue;
+      const lead = leadingLength(raw);
+      if (lead !== keyIndent) continue;
+      content = raw.slice(lead);
+    }
+    const entry = parseYamlMappingKey(content);
+    if (entry?.invalidKey || entry === null || typeof entry.key !== "string") { invalid = true; continue; }
+    fields.push({ key: entry.key, rest: entry.rest, start: i, end: src.length });
+  }
+  for (let i = 0; i < fields.length; i += 1) {
+    let end = i + 1 < fields.length ? fields[i + 1].start : src.length;
+    while (end > fields[i].start + 1) {
+      const last = src[end - 1];
+      if (last.trim() === "") { end -= 1; continue; }
+      if (last.trim().startsWith("#") && leadingLength(last) <= keyIndent) { end -= 1; continue; }
+      break;
+    }
+    fields[i].end = end;
+  }
+  return { fields, invalid };
+}
+
+function dedentBlockLines(lines, indent) {
+  if (!(indent > 0)) return lines.map((line) => String(line ?? ""));
+  return lines.map((line) => {
+    const raw = String(line ?? "");
+    if (raw.trim() === "") return "";
+    return raw.slice(Math.min(leadingLength(raw), indent));
+  });
+}
+
+/** 把后置同 ID 部分更新的直接字段并入最终条目；只动更新里出现的字段。 */
+function mergePartialPresetUpdate(baseLines, baseKeyIndent, updateLines, updateKeyIndent) {
+  const update = directFieldSpans(updateLines, updateKeyIndent);
+  if (update.invalid) return { ok: false };
+  let lines = [...baseLines];
+  for (const field of update.fields) {
+    if (field.key === "id") continue;
+    const adjusted = [];
+    for (let k = field.start; k < field.end; k += 1) {
+      const raw = updateLines[k];
+      if (raw.trim() === "") { adjusted.push(""); continue; }
+      if (k === field.start) {
+        adjusted.push(" ".repeat(baseKeyIndent) + raw.slice(Math.min(updateKeyIndent, raw.length)));
+      } else {
+        const lead = leadingLength(raw);
+        adjusted.push(" ".repeat(baseKeyIndent + Math.max(0, lead - updateKeyIndent)) + raw.slice(lead));
+      }
+    }
+    const base = directFieldSpans(lines, baseKeyIndent);
+    if (base.invalid) return { ok: false };
+    const target = base.fields.find((item) => item.key === field.key);
+    if (target !== undefined) {
+      if (target.start === 0 && adjusted.length > 0) {
+        adjusted[0] = lines[0].slice(0, baseKeyIndent) + adjusted[0].slice(baseKeyIndent);
+      }
+      lines.splice(target.start, target.end - target.start, ...adjusted);
+    } else {
+      let insertAt = lines.length;
+      while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt -= 1;
+      lines.splice(insertAt, 0, ...adjusted);
+    }
+  }
+  return { ok: true, lines };
+}
+
 /** 只在第零列的序列指示符切块，允许独占短横，排除文档头及缩进的嵌套序列。 */
 export function splitTopLevelBlocks(text) {
   const LF = String.fromCharCode(10);
@@ -225,27 +398,56 @@ export function splitTopLevelBlocks(text) {
  * @returns {Array<{id:string, text:string, swapped:boolean}>}
  */
 export function presetRowsNeedingHomeLayer(profilePatchText) {
-  const { blocks } = splitTopLevelBlocks(profilePatchText);
-  const out = [];
-  const failures = [];
-  let unresolved = false;
-  for (const block of blocks) {
-    const inspected = inspectPresetBlockId(block.lines);
-    const id = inspected.id;
-    if (id === null) {
-      if (inspected.foundKey && inspected.presetLike) unresolved = true;
+  const LF = String.fromCharCode(10);
+  const { entries, unresolved } = collectTopLevelPresetDefinitions(profilePatchText);
+  // 宿主按顺序应用同 ID 定义：后置带 config 的覆盖/重新 insert 整块替换配置，
+  // 仅 name/disabled 等部分更新保留原 config 并合并直接字段。先归并出每个 ID 的最终条目，
+  // 再决定它是否仍含原生压缩，避免把被后置覆盖的旧候选写进更晚生效的 home 层。
+  const states = new Map();
+  for (const entry of entries) {
+    let lines = entry.lines.map((line) => String(line ?? ""));
+    let keyIndent = entry.keyIndent ?? 2;
+    if (entry.inserted && entry.indent > 0) {
+      lines = dedentBlockLines(lines, entry.indent);
+      keyIndent = Math.max(0, keyIndent - entry.indent);
+    }
+    const info = directFieldSpans(lines, keyIndent);
+    const hasConfig = !info.invalid && info.fields.some((field) => field.key === "config");
+    const fullReplace = entry.inserted || hasConfig;
+    const existing = states.get(entry.id);
+    if (existing === undefined) {
+      states.set(entry.id, { id: entry.id, lines, keyIndent, mergeFailed: false });
       continue;
     }
-    if (block.text === undefined) block.text = block.lines.join(String.fromCharCode(10));
-    const blockText = block.lines.join(String.fromCharCode(10));
+    if (fullReplace) {
+      states.set(entry.id, { id: entry.id, lines, keyIndent, mergeFailed: false });
+      continue;
+    }
+    if (existing.mergeFailed) continue;
+    const merged = mergePartialPresetUpdate(existing.lines, existing.keyIndent, lines, keyIndent);
+    if (!merged.ok) {
+      existing.mergeFailed = true;
+      continue;
+    }
+    existing.lines = merged.lines;
+  }
+  const out = [];
+  const failures = [];
+  for (const state of states.values()) {
+    const id = state.id;
+    if (state.mergeFailed) {
+      failures.push({ id, reason: "同 ID 后置部分更新无法安全合并" });
+      continue;
+    }
+    const blockText = state.lines.join(LF);
     if (hasExternalAnchorReference(blockText)) continue; // 复制到 home 层会丢失块外锚点定义，整条跳过自愈
-    const report = swapCompactionMemberWithReport(block.lines);
+    const report = swapCompactionMemberWithReport(state.lines);
     if (report.failed) {
       failures.push({ id, reason: report.unreplaced.join("；") || "自愈转换失败" });
       continue;
     }
     if (report.lines === null) continue; // 确认没有 compaction-basic 成员，无需自愈
-    out.push({ id, text: report.lines.join(String.fromCharCode(10)), swapped: true });
+    out.push({ id, text: report.lines.join(LF), swapped: true });
   }
   // 数组保持旧调用方契约；失败详情挂在不可枚举属性上，供 planHomePatch 保留已有登记。
   Object.defineProperty(out, "failures", { value: failures, enumerable: false });
@@ -471,12 +673,9 @@ export function otherProfilesDefiningPresetUnderHome(home, currentProfile, id) {
       if (error?.code === "ENOENT") continue;
       throw error;
     }
-    let defines = false;
-    for (const block of splitTopLevelBlocks(text).blocks) {
-      const inspected = inspectPresetBlockId(block.lines);
-      if (inspected.presetLike) throw new Error(`profile ${entry.name} 的 patch 含无法可靠解析的预设 ID`);
-      if (inspected.id === id) defines = true;
-    }
+    const definitions = collectTopLevelPresetDefinitions(text);
+    if (definitions.unresolved) throw new Error(`profile ${entry.name} 的 patch 含无法可靠解析的预设 ID`);
+    const defines = definitions.entries.some((definition) => definition.id === id);
     if (defines) names.push(entry.name);
   }
   return names.sort();
@@ -533,11 +732,7 @@ export function planHomePatch(profilePatchText, homePatchText, extra = {}) {
   const profile = typeof extra?.profile === "string" && extra.profile.trim() !== "" ? extra.profile.trim() : "desktop";
   // 用户层已定义的 preset ID：第三方默认块不得再落一条同 ID 行覆盖用户配置
   // （宿主按 id 整值替换，后一条会把用户块里的 persona / 工具配置整段顶掉）。
-  const userIds = new Set();
-  for (const block of splitTopLevelBlocks(profilePatchText).blocks) {
-    const id = parsePresetBlockId(block.lines);
-    if (id !== null) userIds.add(id);
-  }
+  const userIds = new Set(collectTopLevelPresetDefinitions(profilePatchText).entries.map((definition) => definition.id));
   const requestedForeignBase = (Array.isArray(extra?.foreignRows) ? extra.foreignRows : []).filter((row) => !userIds.has(row.id));
   const existingOwner = foreignOwnerOf(homePatchText);
   // 归属 profile 被移除/改名后，记录里的名字只是孤儿标记：其它 profile 正常退出时可回收旧覆盖段；
@@ -1152,7 +1347,21 @@ export function healHomePatch({
       }
       const temp = `${homePatch}.tmp-gokifu-${process.pid}-${attempt}`;
       tempPath = temp;
-      nodeFs.writeFileSync(temp, finalPlan.next, "utf8");
+      // 替换已有 home patch 时沿用原文件权限（如 0600），避免 rename 后被 umask 放宽。
+      let originalMode = null;
+      try {
+        originalMode = nodeFs.statSync(homePatch).mode & 0o777;
+      } catch {
+        /* 新建文件使用下面的保守默认权限 */
+      }
+      nodeFs.writeFileSync(temp, finalPlan.next, { encoding: "utf8", mode: 0o600 });
+      if (originalMode !== null) {
+        try {
+          nodeFs.chmodSync(temp, originalMode);
+        } catch {
+          /* 尽力沿用被替换文件权限 */
+        }
+      }
       const lease = verifyLease();
       const verifyHome = readHome();
       const verifyProfile = readProfile();

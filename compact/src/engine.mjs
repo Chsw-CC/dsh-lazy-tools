@@ -639,6 +639,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     /** ★ P3：每会话基线 graph.json 的内容哈希（16 位）；delta 帧用它做 generation 保护。 */
     /** ★ P3：已进入 graph.json/delta 但还没写过 nodes/<id>.md 的节点（fold 时补写）。 */
     this.runtime = new Map();
+    /** 每次 summarize 的产物按会话暂存：共享的 `_lastSummary*` 只保留给旧测试/外部读取，
+     *  并发折叠两个会话时消费者按自己的 session.id 取回，不再互相串用。 */
+    this._summaryDrafts = new Map();
+    /** 每次折叠的区间按会话绑定（`_chessActiveRange` 仍镜像最后一次，兼容旧读取）。 */
+    this._activeRanges = new Map();
     /** ★ 1.21.0：`<home>/sessions/**` 的会话日志索引缓存（给「接管旧会话」找本地完整记录用）。
      *  key = home，value = { at, byDir: Map<会话目录名, 日志路径> }；30s 后过期重扫。 */
     this.sessionLogIndexCache = new Map();
@@ -709,9 +714,17 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const engine = ENGINE_BY_CTX.get(ctx);
         return engine?.#bundled ? null : engine ?? null;
       };
+      const owner = this;
       globalThis[Symbol.for("dsh-gokifu.engine")] = {
         latest: this,
         forCtx,
+        get graphDir() {
+          try {
+            return String(owner.chess?.graphDir ?? "");
+          } catch {
+            return "";
+          }
+        },
         closeoutNow: (agent, options) => (forCtx(agent?.ctx) ?? this).closeoutNow(agent, options),
         runBackfillWithModel: (options) => this.runBackfillSubagentOnce(options),
         isBackfillBusy: (id) => this._backfillInFlight?.has?.(String(id)) === true,
@@ -2715,15 +2728,21 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     if (!decision || this.archiveDecisions.has(decision)) return false;
     this.archiveDecisions.add(decision);
     this.waitingArchives.set(id, decision);
-    void decision.then(accepted => {
+    void decision.then(outcome => {
       if (this.waitingArchives.get(id) !== decision) return;
       this.waitingArchives.delete(id);
-      if (accepted && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown);
+      // 复制流程可能无法在宿主归档提交后复核源会话：区分「未提交」与
+      // 「已提交但未复核」，后者仍允许引擎按自己的 archivedIds 收尾并留痕。
+      const committed = outcome === true || outcome === "archive-committed"
+        || (outcome !== null && typeof outcome === "object" && outcome.committed === true);
+      const verified = outcome === true || (outcome !== null && typeof outcome === "object" && outcome.verified === true);
+      const review = typeof outcome === "object" && outcome !== null && typeof outcome.reason === "string" ? outcome.reason : null;
+      if (committed && this.acceptLateUsage && this.archivedIds.has(id)) this.#confirmedArchive(id, baselineKnown, verified ? null : review);
     }).catch(error => this.ctx.logger?.warn?.(`chess-context: 归档复核失败：${String(error)}`));
     return true;
   }
 
-  #confirmedArchive(id, baselineKnown) {
+  #confirmedArchive(id, baselineKnown, archiveUnverifiedReason = null) {
       this.everArchived.add(id);
       // 只对**本进程真的处理过事件**的会话收尾；基线可信时才放纵到宿主 store 里的 live 会话。
       // 历史归档（启动前就归档了）既没有事件流也没有会话对象，硬做只会白花一次模型调用。
@@ -2740,7 +2759,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       } catch {
         /* 活跃性表坏掉不许影响收尾 */
       }
-      this.#closeout(session, "archive");
+      this.#closeout(session, "archive", archiveUnverifiedReason === null ? null : { archiveUnverified: true, reason: archiveUnverifiedReason });
   }
 
   /** 把「agent 或 session」统一成 compactIfNeeded 能吃的形状（测试桩接收 {session}）。 */
@@ -3015,7 +3034,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     }
   }
 
-  #closeout(session, source = "disposed") {
+  #closeout(session, source = "disposed", evidence = null) {
     if (!session || typeof session.id !== "string") return;
     const closeoutId = session.id;
     const manual = this.manualCloseouts.get(closeoutId);
@@ -3069,6 +3088,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //     （在飞期间不许看起来结清，最小必须把它从"结清"里摘出来）。
         const willFold = this.chess.closeoutFold !== false && eventsSinceLastFold >= (this.chess.closeoutMinEvents ?? 40);
         const prevCloseoutForSource = g.closeout ?? null;
+        // 归档已由宿主提交、但复制流程未能复核：收尾照做，并把「待核对」写进图里。
+        const archiveUnverified = evidence?.archiveUnverified === true;
         g.closeout = {
           ...(g.closeout ?? {}),
           at: Date.now(),
@@ -3081,7 +3102,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             : {}),
           source,
           ...(willFold ? { foldAttempted: true, folded: 0 } : {}),
+          ...(archiveUnverified ? { archiveUnverified: true } : {}),
         };
+        if (archiveUnverified) {
+          if (typeof evidence.reason === "string" && evidence.reason !== "") g.closeout.archiveReview = evidence.reason.slice(0, 200);
+        } else {
+          delete g.closeout.archiveUnverified;
+          delete g.closeout.archiveReview;
+        }
         this.#flush(session, { full: true });
         if (willFold) {
           // ★ C298：分段收尾**不进 foldMarks**（走 compactRegion ⇒ 只记 ledger-budget.externalFolds），
@@ -3286,7 +3314,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.#runtimeFor(session).toolHint = toolHint;
     const treeBlock = toolHint ? `\n\n## 工具树（按当前权限查询）\n${toolHint}` : "";
     const ruleResult = () => {
-      const text = appendLazyRecallBlock(ruleSummary(g, this.#activeRange()), lazyRecall) + treeBlock;
+      const text = appendLazyRecallBlock(ruleSummary(g, this.#activeRange(session)), lazyRecall) + treeBlock;
       // ★ 2026-11-01（C7）：**规则摘要也要记保真度**。以前只有模型路径设置 `_lastSummaryText`，
       //   于是 `summaryMode: rules` / hybrid 全挂后的降级 fold，`foldMark.quality` 永远是 null，
       //   doctor 只能写「未采集」—— 而「降级路径有没有丢约束/失败边」恰恰是最该被机器证明的。
@@ -3301,6 +3329,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       this._lastSummaryProvider = undefined;
       this._lastSummaryModel = undefined;
       this._lastSummaryUsage = undefined;
+      this.#stashSummaryDraft(session);
       return {
         summary: [{ type: "text", text }],
         rawOutput: undefined,
@@ -3325,7 +3354,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     }
 
     const priorFold = hasPriorCheckpoint(session);
-    const range = this.#activeRange();
+    const range = this.#activeRange(session);
     // C39：本段是否早于棋谱（重启续跑的历史没有节点可引用）—— 摘要指令据此提示「只按 seq 引用」。
     const preGraphFold = foldClosureOf(g, range)?.preGraph === true;
     const instruction = buildChessInstruction({
@@ -3445,6 +3474,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         this.#markFoldMode(g, "rules");
         const degradedResult = { ...ruleResult(), degraded: "facts", factGuard: factGuardReport };
         this._lastSummaryFactGuard = factGuardReport;
+        this.#stashSummaryDraft(session);
         return degradedResult;
       }
       const rendered = renderFactGuardedSummary(guarded.envelope, { range });
@@ -3564,6 +3594,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     }
     this._lastSummaryFinishReason = finishReason2;
     this.#markFoldMode(g, mode);
+    this.#stashSummaryDraft(session);
     return {
       summary,
       rawOutput: raw,
@@ -3585,12 +3616,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
   async compactRegion(start, end, agent, signal) {
     const ownerRegion = ENGINE_BY_CTX.get(this?.ctx);
     if (ownerRegion !== undefined && ownerRegion !== this) return ownerRegion.compactRegion(start, end, agent, signal);
-    const prev = this._chessActiveRange ?? null;
+    const rangeSessionId = typeof agent?.session?.id === "string" ? agent.session.id : null;
+    const prev = rangeSessionId !== null && this._activeRanges?.has(rangeSessionId)
+      ? (this._activeRanges.get(rangeSessionId) ?? null)
+      : (this._chessActiveRange ?? null);
+    const prevLegacy = this._chessActiveRange ?? null;
     // ★ C198：**宿主直接调用** `compactRegion`（不走我们的 compactIfNeeded / compactNow）时，
     //   以前完全不留账 —— live 上表现为「上下文明显在被压（checkpoint 一条条出现），但 foldMarks 一动不动」，
     //   doctor 的「fold 新鲜度」还会误报「+13,326 事件没 fold」。
     //   判定：进入时 `_chessActiveRange` 为 null ⇒ 不是我们自己的路径（我们自己的路径会先 set 它）。
     const externalCall = prev === null && (this._manualCompactDepth ?? 0) === 0;
+    this.#setActiveRange(rangeSessionId, { start, end });
     this._chessActiveRange = { start, end };
     // ★ C655：手动 foldMark 的区间只认 compactNow 本次 result.shadowedRange。
     // 真实 Basic 可以绕过本方法，因此这里不再写任何引擎级区间槽（单槽或按会话 Map 都不是权威源）。
@@ -3599,10 +3635,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // ★ C587（审核发现）：**记账要无条件**。以前只在"宿主直调"时记，于是
       //   「我们自己的分段折叠撞上别人在飞」时压根不记账 ⇒ 上层的空转判定三项全 false
       //   ⇒ 真折了被判成空转 ⇒ 同一段再付一次钱。`externalCall` 现在只决定 trigger 标签。
+      // 但宿主契约是「成功提交才返回结果，否则抛错 / compactNow 返回 null」：
+      // 若宿主以 null/undefined 表示未提交，不能把这一段的指纹写成已折叠。
+      if (out === null || out === undefined) return out;
       this.#recordExternalFold(agent, start, end, { external: externalCall });
       return out;
     } finally {
-      this._chessActiveRange = prev;
+      if (rangeSessionId !== null) this.#setActiveRange(rangeSessionId, prev);
+      this._chessActiveRange = prevLegacy;
     }
   }
 
@@ -3624,13 +3664,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const session = agent?.session;
       if (session === null || session === undefined) return;
       const g = this.#graph(session);
+      if (typeof session.id === "string") this.#hydrateSummaryDraft(session.id);
       const summaryText = this._lastSummaryText ?? "";
       const summaryChars = this._lastSummaryChars ?? null;
       const modelText = this._lastSummaryModelText ?? "";
+      // ★ 先取出终止原因再清理实例字段：否则下面的 lastExternalFold 永远只能写 null。
+      const finishReason = this._lastSummaryFinishReason ?? null;
       // ★ C587：**只有"宿主直调"才清理这些一次性字段**。它们随后要被 recordFoldMark 读走
       //   （摘要正文/字符数/截断原因）；无条件清会把我们自己的 foldMark 变成"空摘要"
       //   （测试 P2-2-1/P2-2-2/C61 立刻红：summaryTokens 恒为 0）。
       if (opts?.external === true) {
+        this.#dropSummaryDraft(session.id);
         this._lastSummaryChars = undefined;
         this._lastSummaryFinishReason = undefined;
         this._lastSummaryInstructionTokens = undefined;
@@ -3654,7 +3698,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         seqEnd: end,
         summaryChars,
       // ★ C317：`"length"` = 摘要被 max_tokens 截断（内容可能不完整）；null = 没采集到
-      finishReason: this._lastSummaryFinishReason ?? null,
+      finishReason,
         closure: foldClosureOf(g, range),
         boundary: foldBoundaryOf(g, range),
         quality: summaryText === "" ? null : safeMeasureFoldQuality({ graph: g, range, summaryText, modelText }),
@@ -4251,6 +4295,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const timer = setInterval(kick, everyMs);
       timer?.unref?.();
       this._autoBackfill = { first, timer };
+      // 独立版（非 bundled）也要在插件卸载/热重载时停表：旧 interval 会继续持有引擎与图缓存。
+      this.ctx?.effect?.(() => () => {
+        clearTimeout(first);
+        clearInterval(timer);
+        if (this._autoBackfill?.first === first) this._autoBackfill = null;
+        this._backfillPending = false;
+      }, "lazy-tools: stop kifu backfill");
       // ★ C593：**启动就落一个"已布防"标记**。否则"补账没跑"和"定时器压根没起来"
       //   在磁盘上完全一样（都是没有 auto-backfill-state.json 的下一轮结果）。
       try {
@@ -5102,6 +5153,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   一次都没折过的会话如果先从尾巴开始，前段就永远补不上（真机 3a3fb03c：先折了 1981-2072，
         //   前面 543-1980 悬着；虽然缺口被记下来了，但"第一段从中间开始"对人读也不友好）。
         fromHead: (debt.gap !== undefined && debt.gap !== null) || (Array.isArray(graph.foldMarks) ? graph.foldMarks.length : 0) === 0,
+        // ★ 事实守卫要覆盖离线补折：在线摘要受保护，离线写回的模型正文同样必须回证。
+        factGuard: this.chess.factGuard === true,
+        sessionId: String(id),
         callModel: foldCallModel,
         measureQuality: ({ range, summaryText }) => measureFoldQuality({
           graph,
@@ -5448,6 +5502,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
    */
   recordFoldMark(session, { range = null, trigger = "manual", shadowedTokens = null } = {}) {
     const g = this.#graph(session);
+    if (typeof session?.id === "string") this.#hydrateSummaryDraft(session.id);
     const summaryText = this._lastSummaryText ?? "";
     const summaryChars = this._lastSummaryChars ?? null;
     const modelText = this._lastSummaryModelText ?? "";
@@ -5457,6 +5512,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     this._lastSummaryText = undefined;
     this._lastSummaryModelText = undefined;
     this._lastSummaryFinishReason = undefined;
+    this.#dropSummaryDraft(session?.id);
     const quality = summaryText === "" ? null : safeMeasureFoldQuality({ graph: g, range, summaryText, modelText });
     const mark = {
       at: Date.now(),
@@ -5483,8 +5539,65 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     return mark;
   }
 
-  #activeRange() {
+  #activeRange(session = null) {
+    const id = typeof session?.id === "string" ? session.id : null;
+    if (id !== null && this._activeRanges?.has(id)) return this._activeRanges.get(id) ?? null;
     return this._chessActiveRange ?? null;
+  }
+
+  #setActiveRange(id, range) {
+    if (typeof id !== "string" || id === "") return;
+    if (!this._activeRanges) this._activeRanges = new Map();
+    if (range === null) this._activeRanges.delete(id);
+    else this._activeRanges.set(id, range);
+  }
+
+  /** 把本次 summarize 产物按键快照；在返回前的同一同步段调用，避免并发会话串味。 */
+  #stashSummaryDraft(session) {
+    const id = typeof session?.id === "string" ? session.id : null;
+    if (id === null || id === "") return;
+    if (!this._summaryDrafts) this._summaryDrafts = new Map();
+    this._summaryDrafts.set(id, {
+      text: this._lastSummaryText,
+      chars: this._lastSummaryChars,
+      modelText: this._lastSummaryModelText,
+      finishReason: this._lastSummaryFinishReason,
+      mode: this._lastSummaryMode,
+      provider: this._lastSummaryProvider,
+      model: this._lastSummaryModel,
+      usage: this._lastSummaryUsage,
+      instructionTokens: this._lastSummaryInstructionTokens,
+      sanitized: this._lastSummarySanitized,
+      sanitizeChecked: this._lastSummarySanitizeChecked,
+      sanitizeRange: this._lastSummarySanitizeRange,
+      factGuard: this._lastSummaryFactGuard,
+      hasOwnProvider: Object.prototype.hasOwnProperty.call(this, "_lastSummaryProvider"),
+    });
+  }
+
+  /** 消费者按 session.id 取回自己的快照并恢复成既有 `_lastSummary*` 视图（兼容旧读取/断言）。 */
+  #hydrateSummaryDraft(sessionId) {
+    const draft = this._summaryDrafts?.get(sessionId);
+    if (draft === undefined) return false;
+    this._lastSummaryText = draft.text;
+    this._lastSummaryChars = draft.chars;
+    this._lastSummaryModelText = draft.modelText;
+    this._lastSummaryFinishReason = draft.finishReason;
+    this._lastSummaryMode = draft.mode;
+    if (draft.hasOwnProvider) this._lastSummaryProvider = draft.provider;
+    else delete this._lastSummaryProvider;
+    this._lastSummaryModel = draft.model;
+    this._lastSummaryUsage = draft.usage;
+    this._lastSummaryInstructionTokens = draft.instructionTokens;
+    this._lastSummarySanitized = draft.sanitized;
+    this._lastSummarySanitizeChecked = draft.sanitizeChecked;
+    this._lastSummarySanitizeRange = draft.sanitizeRange;
+    if (draft.factGuard !== undefined) this._lastSummaryFactGuard = draft.factGuard;
+    return true;
+  }
+
+  #dropSummaryDraft(sessionId) {
+    this._summaryDrafts?.delete(sessionId);
   }
 
   /* ─────────────────── 触发策略：growth-gated 增量 fold ─────────────────── */
@@ -5693,6 +5806,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     // ★ P2-2（task-192）：fold 端到端耗时（summary + commit + flush）—— 写进 foldMarks.ms
     const foldStartedAt = Date.now();
     this._chessActiveRange = { start: range.start, end: range.end };
+    this.#setActiveRange(session.id, { start: range.start, end: range.end });
     let result;
     this.#activeFoldReceipts.add(fold);
     try {
@@ -5729,6 +5843,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       throw error;
     } finally {
       this.#activeFoldReceipts.delete(fold);
+      this.#setActiveRange(session.id, null);
       this._chessActiveRange = null;
     }
     if (result === null || result === undefined) {
@@ -5817,6 +5932,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     // ★ P2-2（task-192）：每次 fold 的可观测字段 —— 路由、是否降级、耗时、真实 usage。
     //   旧图里的 foldMark 没有这些字段 ⇒ doctor 显示「—」（向后兼容）。
     //   **快照必须在下面清空 _lastSummary* 之前取**（否则 route 永远是 null —— 踩过）。
+    this.#hydrateSummaryDraft(session.id);
     const summaryMode = this._lastSummaryMode ?? null;
     const summaryChars = this._lastSummaryChars ?? null;
     const summaryText = this._lastSummaryText ?? "";
@@ -5827,6 +5943,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     this._lastSummaryChars = undefined;
     this._lastSummaryText = undefined;
     this._lastSummaryModelText = undefined;
+    this.#dropSummaryDraft(session.id);
     // ★ 2026-11-01：保真度 L1（零模型调用）—— 前两项必须 = 1。
     //   接在这里是为了让它有**真实语料消费者**：只算不接的指标会一直算着假数（第 2 轮的教训）。
     const foldQuality = safeMeasureFoldQuality({
@@ -6018,6 +6135,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
     const end = ordered[1];
     if (start === undefined || end === undefined || start === end) return null;
     this._chessActiveRange = { start, end, tier2: true };
+    this.#setActiveRange(session.id, { start, end, tier2: true });
     let result;
     try {
       result = await this.compactRegion(start, end, agent, signal);
@@ -6031,12 +6149,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // ★ C136：失败时也必须清掉 summarize 留下的 pending 摘要 —— 否则「谁生产谁消费」被破坏：
       //   下一次 fold（尤其规则路径不再覆盖这些字段时）会把**上一次失败尝试的摘要**当成自己的，
       //   于是 summaryChars / quality 都是错的，而 foldMark 看起来完全正常。
+      this.#dropSummaryDraft(session.id);
       this._lastSummaryChars = undefined;
       this._lastSummaryInstructionTokens = undefined;
       this._lastSummaryText = undefined;
       this._lastSummaryModelText = undefined;
       return null;
     } finally {
+      this.#setActiveRange(session.id, null);
       this._chessActiveRange = null;
     }
     if (result !== null && result !== undefined) {
@@ -6048,6 +6168,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 所以同样要记保真度（此前 tier2 foldMark 没有 quality，医生只能对它「未采集」）。
       // 同时把 summarize 留下的 pending 摘要文本**消费掉**：谁生产谁消费，避免这些字段一直挂到
       // 下一次常规 fold（虽然那里会被覆盖，但两处生命周期共用一组字段本身就是隐患）。
+      this.#hydrateSummaryDraft(session.id);
+      this.#dropSummaryDraft(session.id);
       const summaryText = this._lastSummaryText ?? "";
       const summaryChars = this._lastSummaryChars ?? null;
       const modelText = this._lastSummaryModelText ?? "";

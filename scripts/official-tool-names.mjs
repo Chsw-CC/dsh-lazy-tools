@@ -34,7 +34,10 @@ export async function scanArchive(blob) {
     if (!Number.isSafeInteger(entry.size) || !/^\d+$/.test(entry.offset) || (total += entry.size) > 128 * MiB) throw new Error('Invalid or oversized ASAR module set')
     const source = (await bytes(blob, 8 + size + Number(entry.offset), entry.size)).toString('utf8')
     inspected++
-    if (!/defineTool|\.tools\.register/.test(source)) continue
+    // Same fast-path guard as sourceEvidence() in lib/ownership.js. It must cover
+    // every registration form the shared extractor supports (for example
+    // `const registry = ctx.get('tools'); registry.register({...})`).
+    if (!/\b(?:execute|defineTool\w*|register)\b/.test(source)) continue
     const found = declaredToolNames(source)
     for (const name of found) names.add(name)
     if (!found.size || /\bname:\s*(?:toolName|config\.)/.test(source)) dynamic.push(path)
