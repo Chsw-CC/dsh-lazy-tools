@@ -440,14 +440,13 @@ export function hasDirectConfigField(blockText, idIndent = 0, keyIndent = idInde
   const lines = expandLeadingDashFields(blockText, keyIndent);
   const scalars = createBlockScalarTracker();
   const kinds = lines.map((line) => scalars.skipLineKind(line));
-  const contentLines = lines.slice(1);
   const fieldIndent = keyIndent;
-  for (let i = 0; i < contentLines.length; i += 1) {
-    const raw = contentLines[i];
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
     const lead = trimStartLength(raw);
     const content = raw.slice(lead);
-    const kind = kinds[i + 1];
+    const kind = kinds[i];
     if (kind.blockScalar && !kind.propertyLine && !isBlockScalarHeader(content)) continue;
     if (lead === fieldIndent && directMappingEntry(content)?.key === "config") return true;
   }
@@ -459,16 +458,15 @@ export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent
   const lines = expandLeadingDashFields(blockText, keyIndent);
   const scalars = createBlockScalarTracker();
   const kinds = lines.map((line) => scalars.skipLineKind(line));
-  const contentLines = lines.slice(1);
   const fieldIndent = keyIndent;
   let disabled = null;
   let uncertain = false;
-  for (let i = 0; i < contentLines.length; i += 1) {
-    const raw = contentLines[i];
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
     if (raw.trim() === "" || raw.trim().startsWith("#")) continue;
     const lead = trimStartLength(raw);
     const content = raw.slice(lead);
-    const kind = kinds[i + 1];
+    const kind = kinds[i];
     if (kind.blockScalar && !kind.propertyLine && !isBlockScalarHeader(content)) continue;
     if (lead !== fieldIndent) continue;
     const entry = directMappingEntry(content);
@@ -477,7 +475,7 @@ export function directDisabledInfo(blockText, idIndent = 0, keyIndent = idIndent
     if (value === "" || value.startsWith("#")) {
       // YAML 允许值写在后续缩进行（`disabled:\n    true`）；只接受更深缩进的第一个标量行。
       let nextValue = null;
-      for (let j = i + 2; j < lines.length; j += 1) {
+      for (let j = i + 1; j < lines.length; j += 1) {
         const next = lines[j];
         if (next.trim() === "") continue;
         const nextLead = trimStartLength(next);

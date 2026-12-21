@@ -357,12 +357,21 @@ test('an unchanged history cannot confirm an archive that another operation reve
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
     assert.equal(result.archived, false)
     assert.match(result.archiveReason, /无法确认/)
-    assert.equal(await decision, false)
+    if (Array.isArray(state) && state.length === 0) {
+      assert.equal(await decision, false)
+      assert.equal(result.archiveCommitted, undefined)
+    } else {
+      // 宿主调用已成功但归档状态读不出来：已提交、未复核，不能当作未提交吞掉收尾。
+      const outcome = await decision
+      assert.equal(outcome.committed, true)
+      assert.equal(outcome.verified, false)
+      assert.equal(result.archiveCommitted, true)
+    }
     assert.ok(!host.calls.some(([name]) => name === 'unarchiveSession'))
   }
 })
 
-test('embedded closeout only follows a verified archive', async () => {
+test('embedded closeout distinguishes verified, committed-unverified and uncommitted archives', async () => {
   for (const scenario of ['success', 'changed', 'write']) {
     let decision
     const host = makeHost({ duringArchive(data) {
@@ -371,10 +380,52 @@ test('embedded closeout only follows a verified archive', async () => {
       if (scenario !== 'success') data.seq++
     } })
     const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
-    assert.equal(await decision, scenario === 'success', scenario)
-    assert.equal(result.archived, scenario === 'success')
+    const outcome = await decision
+    if (scenario === 'success') {
+      assert.equal(outcome, true)
+      assert.equal(result.archived, true)
+      assert.equal(result.archiveCommitted, undefined)
+    } else if (scenario === 'changed') {
+      // 宿主归档调用成功、但源历史复核不一致：保留「已提交」信号给引擎收尾。
+      assert.equal(outcome.committed, true)
+      assert.equal(outcome.verified, false)
+      assert.match(outcome.reason, /检查归档列表/)
+      assert.equal(result.archived, false)
+      assert.equal(result.archiveCommitted, true)
+    } else {
+      assert.equal(outcome, false)
+      assert.equal(result.archived, false)
+      assert.equal(result.archiveCommitted, undefined)
+    }
     assert.equal(pendingArchive('session-old'), undefined)
   }
+})
+
+test('an archive call that succeeded but could not re-read the source keeps the committed signal', async () => {
+  const host = makeHost({
+    duringArchive() {
+      host.registry.archivedSessionIds = ['session-old']
+      host.services.sessionQuery.observeSession = async () => { throw new Error('offline') }
+    },
+  })
+  let decision
+  const originalArchive = host.registry.archiveSession
+  host.registry.archiveSession = async (...args) => {
+    const result = await originalArchive.apply(host.registry, args)
+    decision = pendingArchive('session-old')
+    return result
+  }
+  const result = await copySessionToMode(host.ctx, { sessionId: 'session-old', mode: 'writer', archiveOld: true })
+  assert.equal(result.ok, true)
+  assert.equal(result.archived, false)
+  assert.equal(result.archiveCommitted, true)
+  assert.match(result.archiveReason, /检查归档列表/)
+  assert.match(result.archiveReason, /offline/)
+  const outcome = await decision
+  assert.equal(outcome.committed, true)
+  assert.equal(outcome.verified, false)
+  assert.match(outcome.reason, /检查归档列表/)
+  assert.ok(!host.calls.some(([name]) => name === 'unarchiveSession'))
 })
 
 test('direct archive refuses a changed source, prior archive or missing archive service', async () => {

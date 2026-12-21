@@ -387,8 +387,8 @@ export const tests = {
   "AX-21 resultKindForValueFacts：success/failure 直通、classify 的 weak 优先、github 读形补 weak、其余 unverified"(t) {
     t.eq(resultKindForValueFacts({ result: "success" }, "bash", {}), "success", "success 直通（不看工具名）");
     t.eq(resultKindForValueFacts({ result: "failure" }, "github", { method: "GET" }), "failure", "failure 优先于 github 读形（失败结果不许升格）");
-    t.eq(resultKindForValueFacts({ result: "unverified", weak: "read" }, "read", {}), "read", "classify 的 weak 优先（只读工具）");
-    t.eq(resultKindForValueFacts({ result: "unverified", weak: "shell" }, "bash", {}), "shell", "shell 弱成功原样");
+    t.eq(resultKindForValueFacts({ result: "unverified", weak: "read" }, "read", {}), "weak", "read 弱成功归一为抽取器默认接受的 weak");
+    t.eq(resultKindForValueFacts({ result: "unverified", weak: "shell" }, "bash", {}), "shell", "shell 弱成功原样保留：AX-22 K2-19 反例要求非读形 bash 不进默认值事实链");
     t.eq(resultKindForValueFacts({ result: "unverified" }, "github", { path: "repos/o/r" }), "weak", "github 读形 ⇒ weak（K-2 S2-Q3 的真实形状）");
     t.eq(resultKindForValueFacts({ result: "unverified" }, "github", { method: "POST", body: { a: 1 } }), "unverified", "github 写形 ⇒ 仍是 unverified（一条事实都不产）");
     t.eq(resultKindForValueFacts({ result: "unverified" }, "custom_tool", {}), "unverified", "其它 unverified 工具不升格");

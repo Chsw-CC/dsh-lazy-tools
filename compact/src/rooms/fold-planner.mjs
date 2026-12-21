@@ -38,10 +38,14 @@ export function selectIncrementalRange({
   // 保留尾部：从后往前累计到 retainTokens
   let accumulated = 0;
   let keepFromIdx = pricedNodes.length;
-  for (let i = pricedNodes.length - 1; i >= 0; i -= 1) {
-    accumulated += pricedNodes[i].heuristicTokens ?? pricedNodes[i].tokens ?? 0;
-    keepFromIdx = i;
-    if (accumulated >= retainTokens) break;
+  // 零保留预算（overflow 显式传 retainTokens=0）：不占用任何尾部节点。
+  const zeroBudget = typeof retainTokens === "number" && Number.isFinite(retainTokens) && retainTokens <= 0;
+  if (!zeroBudget) {
+    for (let i = pricedNodes.length - 1; i >= 0; i -= 1) {
+      accumulated += pricedNodes[i].heuristicTokens ?? pricedNodes[i].tokens ?? 0;
+      keepFromIdx = i;
+      if (accumulated >= retainTokens) break;
+    }
   }
 
   // 起点：上一个 checkpoint 之后
@@ -52,18 +56,15 @@ export function selectIncrementalRange({
   }
 
   // 工具对边界：向后找第一个平衡点（宁可少压，不可切断 tool-call/result）
+  // 不设固定步数上限：要一直找到平衡边界，找不到就收缩到空区间返回 null。
   if (typeof balancedBefore === "function") {
-    let guard = 0;
-    while (startIdx < keepFromIdx && !safeCall(balancedBefore, surfaceNodes[startIdx]) && guard < 64) {
+    while (startIdx < keepFromIdx && !safeCall(balancedBefore, surfaceNodes[startIdx])) {
       startIdx += 1;
-      guard += 1;
     }
   }
   if (typeof balancedAfter === "function") {
-    let guard = 0;
-    while (keepFromIdx > startIdx && !safeCall(balancedAfter, surfaceNodes[keepFromIdx - 1]) && guard < 64) {
+    while (keepFromIdx > startIdx && !safeCall(balancedAfter, surfaceNodes[keepFromIdx - 1])) {
       keepFromIdx -= 1;
-      guard += 1;
     }
   }
 

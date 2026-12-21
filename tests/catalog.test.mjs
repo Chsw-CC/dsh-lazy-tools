@@ -260,20 +260,32 @@ test('a signature is clipped before the listing collapses to prefix groups', () 
 })
 
 test('a clipped signature never splits a parameter in half', () => {
+  const fields = ['alpha:str', 'bravo:num', 'charlie:bool', 'delta:str', 'echo:num']
   const entries = [{
     name: 'wide',
     description: 'Wide.',
-    signature: 'alpha:str, bravo:num, charlie:bool, delta:str, echo:num',
+    signature: fields.join(', '),
   }]
-  for (const budgetTokens of [200, 120, 90, 70, 60, 50, 40, 30]) {
+  const full = buildTieredCatalog(entries, { budgetTokens: 1000 })
+  assert.equal(full.tier, 1)
+  assert.equal(full.estimatedTokens, 18, 'the fixture must stay cheap enough to test clipping below its full cost')
+  let clippedCount = 0
+  for (const budgetTokens of [1000, 18, 17, 16, 15, 12, 10, 8, 6, 5, 4, 3, 2, 1]) {
     const rendered = buildTieredCatalog(entries, { budgetTokens })
-    if (!rendered.text.includes('wide(')) continue
-    const inner = rendered.text.slice(rendered.text.indexOf('wide(') + 5, rendered.text.lastIndexOf(')'))
-    for (const part of inner.split(', ')) {
-      if (part === '…') continue
-      assert.ok(/^(alpha|bravo|charlie|delta|echo):/.test(part), 'whole parameters only, got: ' + part)
+    const start = rendered.text.indexOf('wide(')
+    if (start === -1) continue
+    const inner = rendered.text.slice(start + 5, rendered.text.indexOf(')', start))
+    const parts = inner.split(', ')
+    const kept = parts.at(-1) === '…' ? parts.slice(0, -1) : parts
+    assert.deepEqual(kept, fields.slice(0, kept.length), 'whole original fields only, got: ' + inner)
+    if (kept.length < fields.length) {
+      assert.equal(parts.at(-1), '…', 'a shortened signature ends with an ellipsis: ' + inner)
+      clippedCount++
+    } else {
+      assert.ok(rendered.text.includes(fields.join(', ')), 'a full signature keeps every field: ' + rendered.text)
     }
   }
+  assert.ok(clippedCount > 0, 'at least one budget must actually trigger signature clipping')
 })
 
 test('estimateTokens counts a surrogate pair once, as the code-point walk did', () => {
@@ -299,4 +311,3 @@ test('every rendered tier reports the same count as a fresh measurement', () => 
     assert.equal(rendered.estimatedTokens, estimateTokens(rendered.text))
   }
 })
-

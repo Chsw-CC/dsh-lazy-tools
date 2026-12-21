@@ -239,7 +239,8 @@ export const VALUE_FACT_QUOTE_MAX_CHARS = 120;
 /**
  * 从图里收集**可渲染**的值事实（纯读、确定性）。
  *
- * 去重口径：`kind + 值类型 + 值` 相同 ⇒ 只留**第一条**（图边插入顺序 = 时间顺序）。
+ * 去重口径：`kind + 值类型 + 值 + 成员名` 相同 ⇒ 只留**第一条**（图边插入顺序 = 时间顺序）。
+ * 成员名来自 quote（如 `"private": false` 的 `private`）：不同成员即使标量相同也是两条事实。
  * 为什么必须去重：同一个值常常被多条边各记一次（重试、重读），逐条渲染等于把同一句话
  * 注入 N 遍 —— 白烧预算，且会让模型以为「这么多次都在说同一件事」有什么特别含义。
  *
@@ -263,7 +264,7 @@ export function collectValueFacts(g) {
         malformed += 1;
         continue;
       }
-      const key = `${fact.kind}\u0000${typeof fact.value}\u0000${String(fact.text)}`;
+      const key = `${fact.kind}\u0000${typeof fact.value}\u0000${String(fact.text)}\u0000${fact.key}`;
       if (seen.has(key)) continue;
       seen.add(key);
       facts.push(fact);
@@ -666,12 +667,17 @@ function oneLine(text) {
 export function laterSuccessOf(edge, successEdges = []) {
   const action = edge?.action;
   if (!action) return null;
+  const sig = typeof edge?.sig === "string" && edge.sig !== "" ? edge.sig : "";
   const endOf = (e) => evidenceEndSeq(e, -Infinity);
   const failEnd = endOf(edge);
   if (!Number.isFinite(failEnd)) return null;
   let best = null;
   for (const candidate of successEdges) {
-    if (candidate?.result !== "success" || candidate.action !== action) continue;
+    if (candidate?.result !== "success") continue;
+    const candidateSig = typeof candidate?.sig === "string" && candidate.sig !== "" ? candidate.sig : "";
+    // 两条记录都有完整调用指纹时按指纹配对；只在旧图缺 sig 时回退 action 比较。
+    const sameCall = sig !== "" && candidateSig !== "" ? candidateSig === sig : candidate.action === action;
+    if (!sameCall) continue;
     const end = endOf(candidate);
     if (!(end > failEnd)) continue;
     if (best === null || end < endOf(best)) best = candidate;
@@ -716,13 +722,27 @@ export function isInformativeAsk(text) {
 
 export function currentGoalOf(g, latestAgent) {
   const goal = typeof latestAgent?.goal === "string" ? latestAgent.goal.trim() : "";
-  if (goal !== "") return { text: goal, source: "agent-goal" };
   const users = (g?.order ?? [])
     .map((id) => g.nodes?.[id])
     .filter((n) => n !== undefined && n !== null && n.kind === "user" && typeof n.text === "string" && n.text.trim() !== "");
+  const rootIds = Array.isArray(g?.rootUserNodeIds) ? g.rootUserNodeIds : [];
+  // 先比较消息时序：晚于该 agent 节点的有效用户请求（改题）优先于旧 agent goal；
+  // 只有「继续」这类无信息量的新消息时仍沿用旧目标。
+  const agentSeq = Number(latestAgent?.seq);
+  if (Number.isFinite(agentSeq)) {
+    for (let i = users.length - 1; i >= 0; i -= 1) {
+      const candidate = users[i];
+      const seq = Number(candidate?.seq);
+      if (!Number.isFinite(seq) || seq <= agentSeq) continue;
+      if (rootIds.includes(candidate.id)) continue;
+      const text = candidate.text.trim();
+      if (!isInformativeAsk(text)) continue;
+      return { text, source: "latest-user" };
+    }
+  }
+  if (goal !== "") return { text: goal, source: "agent-goal" };
   if (users.length === 0) return null;
   const last = users[users.length - 1];
-  const rootIds = Array.isArray(g?.rootUserNodeIds) ? g.rootUserNodeIds : [];
   // 只有一条 user / 最新那条就是根 ⇒ 与 ROOT 重复，不给
   if (rootIds.includes(last.id) || users.length === 1) return null;
   // ★ C449：**只复诵"最新那条且它本身有信息量"**。
@@ -1193,24 +1213,32 @@ export function renderLedger(
   const failuresById = new Map(failures.map((e) => [e.id, e]));
   // ★ C17：成功边索引（按 action）—— 标注「这条失败后来被同一命令跑通了」，只建一次。
   const successEdges = Object.values(g.edges).filter((e) => e?.result === "success" && typeof e.action === "string" && e.action !== "");
-  // ★ C18：同一 action 的失败次数（只在同一段历史里计数；用来标「这条命令被反复试过 k 次」）。
+  // ★ C18：同一完整调用身份的失败次数（有 sig 按 sig，旧图回退 action；用来标「同一调用被反复试过 k 次」）。
+  const retryKeyOf = (edge) => {
+    if (typeof edge?.sig === "string" && edge.sig !== "") return `sig:${edge.sig}`;
+    if (typeof edge?.action === "string" && edge.action !== "") return `action:${edge.action}`;
+    return "";
+  };
   const failureActionCounts = new Map();
   for (const e of failures) {
-    if (typeof e?.action !== "string" || e.action === "") continue;
-    failureActionCounts.set(e.action, (failureActionCounts.get(e.action) ?? 0) + 1);
+    const key = retryKeyOf(e);
+    if (key === "") continue;
+    failureActionCounts.set(key, (failureActionCounts.get(key) ?? 0) + 1);
   }
-  // 只在同 action 组里**最近的那条**上标 ↻k（每条都标会白烧 token：计数是同一个数字）。
+  // 只在同调用身份组里**最近的那条**上标 ↻k（每条都标会白烧 token：计数是同一个数字）。
   const endSeqOf = (edge) => evidenceEndSeq(edge, -Infinity);
   const latestFailureByAction = new Map();
   for (const e of failures) {
-    if (typeof e?.action !== "string" || e.action === "") continue;
-    const prev = latestFailureByAction.get(e.action);
-    if (prev === undefined || endSeqOf(e) >= endSeqOf(prev)) latestFailureByAction.set(e.action, e);
+    const key = retryKeyOf(e);
+    if (key === "") continue;
+    const prev = latestFailureByAction.get(key);
+    if (prev === undefined || endSeqOf(e) >= endSeqOf(prev)) latestFailureByAction.set(key, e);
   }
   const retriedTimesOf = (edge) => {
-    if (typeof edge?.action !== "string") return 1;
-    if (latestFailureByAction.get(edge.action) !== edge) return 1;
-    return failureActionCounts.get(edge.action) ?? 1;
+    const key = retryKeyOf(edge);
+    if (key === "") return 1;
+    if (latestFailureByAction.get(key) !== edge) return 1;
+    return failureActionCounts.get(key) ?? 1;
   };
   /** 数据缺口：这些失败边连 evidence 都没有 ⇒ 模型无法回查（不是渲染的锅，指标里单独计）。 */
   const evidenceMissing = failures.filter((e) => seqSpan(e) === "").length;
@@ -1806,7 +1834,9 @@ export function renderLedger(
 export function renderMinimalLedger(g, { maxTokens = 500, now = Date.now(), factGuard = false, maxValueFacts = VALUE_FACT_RENDER_LIMIT } = {}) {
   const root = g?.rootNode ?? (g?.rootUserNodeIds ?? []).map((id) => g?.nodes?.[id]).filter(Boolean)[0];
   const latest = latestAgentNode(g);
-  const goalText = clip(String(latest?.goal ?? root?.text ?? "").replace(/\s+/g, " ").trim(), 120);
+  // 与完整清单共用同一套时序规则（晚于 agent 的有效用户请求覆盖旧 goal；「继续」沿用旧目标）。
+  const goalOf = currentGoalOf(g, latest);
+  const goalText = clip(String(goalOf?.text ?? root?.text ?? "").replace(/\s+/g, " ").trim(), 120);
   // ★ C656：**计数必须覆盖所有 user 节点**（旧版只看 root —— 后续用户消息里的约束被漏算，
   //   而这一行是零失败会话里**唯一**提到约束的地方，漏算等于在说"没有那几条约束"）。
   //   与主清单同一口径（`collectConstraints`：按原文去重）。

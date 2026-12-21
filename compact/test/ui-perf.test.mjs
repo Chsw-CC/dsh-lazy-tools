@@ -417,9 +417,21 @@ tests["P4 · state.latest / state.today 与旧实现逐字段（含字段顺序�
     if (res.status !== 200) throw new Error(`state 应 200，得到 ${res.status}`);
     if (res.json.latest === null) throw new Error("latest 不该是 null（夹具构造错了）");
     if (res.json.latest.session !== "gamma") throw new Error(`latest 应指向 gamma，得到 ${res.json.latest.session}`);
-    const wantLatest = JSON.stringify(refLatestGraph(home));
-    const gotLatest = JSON.stringify(res.json.latest);
-    if (gotLatest !== wantLatest) throw new Error(`latest 与旧实现不同：\n  旧: ${wantLatest}\n  新: ${gotLatest}`);
+    const wantLatest = refLatestGraph(home);
+    const gotLatest = res.json.latest;
+    // 旧字段必须逐个且顺序一致；审查修复新增的窗口绑定字段允许追加在末尾。
+    const wantLatestKeys = Object.keys(wantLatest);
+    const gotLatestKeys = Object.keys(gotLatest);
+    for (const [i, key] of wantLatestKeys.entries()) {
+      if (gotLatestKeys[i] !== key) throw new Error(`latest 字段顺序变了：第 ${i} 个应为 ${key}，实际 ${gotLatestKeys[i]}`);
+      if (JSON.stringify(gotLatest[key]) !== JSON.stringify(wantLatest[key])) {
+        throw new Error(`latest.${key} 与旧实现不同：旧 ${JSON.stringify(wantLatest[key])} 新 ${JSON.stringify(gotLatest[key])}`);
+      }
+    }
+    const extraLatestKeys = gotLatestKeys.slice(wantLatestKeys.length);
+    if (extraLatestKeys.some((key) => key !== "windowTokens")) {
+      throw new Error(`latest 出现未允许的新字段：${JSON.stringify(extraLatestKeys)}`);
+    }
     // ★ C390：允许**追加**字段（如 truncated），但旧字段必须逐个且顺序一致。
     const refToday = refTodayAggregate(home);
     const gotToday = res.json.today;

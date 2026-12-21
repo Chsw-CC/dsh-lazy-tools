@@ -152,7 +152,24 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
   const maxParts = Math.floor(maxChunks);
   const chunks = [];
   const remaining = [];
+  // 图上有真实事件坐标（节点 seq）时优先按这些坐标切分：稀疏缺口里按 seq 跨度均分
+  // 会造出不存在的起点/终点，并让每段实际事件数超过预算。
+  const nodeSeqs = [...new Set(Object.values(graph?.nodes ?? {})
+    .map((node) => Number(node?.seq))
+    .filter((seq) => Number.isFinite(seq) && seq > 0))]
+    .sort((a, b) => a - b);
   for (const { from, end, events } of targets) {
+    const coords = nodeSeqs.filter((seq) => seq >= from && seq <= end);
+    if (coords.length === events && chunkEvents > 0) {
+      let index = 0;
+      while (index < coords.length && chunks.length < maxParts) {
+        const count = Math.min(chunkEvents, coords.length - index);
+        chunks.push({ start: coords[index], end: coords[index + count - 1], events: count, estTokens: Math.round(count * per) });
+        index += count;
+      }
+      if (index < coords.length) remaining.push({ from: coords[index], end, events: coords.length - index });
+      continue;
+    }
     // 稀疏缺口：按事件预算切分，再按比例映射到真实 seq 跨度。段数上限只截断，不扩大单段。
     const span = end - from + 1;
     let start = from;
@@ -264,22 +281,55 @@ export function advanceGap(next, key, covered, complete) {
   const originalEnd = end;
   let cursor = from;
   let events = Number(gap.events);
-  for (const chunk of covered) {
-    if (!Number.isFinite(chunk.start) || !Number.isFinite(chunk.end) || chunk.end < chunk.start) continue;
-    if (chunk.start > cursor && chunk.start <= end && chunk.end >= end) {
-      events -= Math.min(chunk.events ?? Infinity, end - chunk.start + 1);
-      end = chunk.start - 1;
+  const chunks = (Array.isArray(covered) ? covered : [])
+    .filter((chunk) => chunk !== null && typeof chunk === "object"
+      && Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && chunk.end >= chunk.start)
+    .slice()
+    .sort((a, b) => a.start - b.start);
+  let touched = false;
+  // 稀疏缺口（事件数 < 坐标跨度）上一轮成功分段后 from 可能停在 chunk.end+1（下一真实事件坐标之前）；
+  // 本轮第一段仍属于计划前缀，必须继续按 chunk.events 扣减，而不能当成只有后缀被覆盖（r3-00）。
+  // 仅当覆盖区间自带真实 events 计数时才启用该推断：无 events 的普通覆盖不允许把单个尾段当整段前缀
+  // （unverified finding：{from:10,end:60,events:6} 只覆盖 [50,60] 时不得清空整个缺口）。
+  const sparseGap = events < end - from + 1;
+  let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0;
+  for (const chunk of chunks) {
+    if (chunk.end < cursor) continue;
+    if (chunk.start > end) break;
+    // 覆盖从缺口起点开始的前缀：新稀疏坐标分段按真实事件数（chunk.events）扣减，
+    // 相邻分段的 seq 坐标可以不连续——covered 是计划前缀，中间没有未覆盖事件。
+    if (prefixStarted || chunk.start <= cursor) {
+      const coordCount = chunk.end - Math.max(chunk.start, cursor) + 1;
+      const count = Number.isFinite(chunk.events) && chunk.events > 0
+        ? Math.min(chunk.events, events)
+        : Math.min(coordCount, events);
+      events -= Math.max(0, count);
+      cursor = chunk.end + 1;
+      prefixStarted = true;
+      touched = true;
+      if (cursor > end || events <= 0) {
+        delete next[key];
+        return;
+      }
       continue;
     }
-    if (chunk.start > cursor || chunk.end < cursor) continue;
-    if (chunk.end >= end) {
-      delete next[key];
-      return;
+    // 只在成功段正好对齐缺口尾部时从后端扣减（保留中间未覆盖的事件）。
+    // 稀疏缺口且区间未携带 events 计数时无法判断尾段实际事件数：保守跳过，不清账。
+    if (chunk.start > from && chunk.end >= end && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
+      const backEvents = Number.isFinite(chunk.events) && chunk.events > 0 ? Math.min(chunk.events, events) : Math.min(end - chunk.start + 1, events);
+      events -= Math.max(0, backEvents);
+      end = chunk.start - 1;
+      touched = true;
+      if (events <= 0 || end < cursor) {
+        delete next[key];
+        return;
+      }
     }
-    events -= Math.min(chunk.events ?? Infinity, chunk.end - cursor + 1);
-    cursor = chunk.end + 1;
   }
-  if (cursor > from || end < originalEnd) next[key] = { from: cursor, end, events: Math.max(1, events) };
+  if (touched || cursor > from || end < originalEnd) {
+    if (events <= 0 || cursor > end) delete next[key];
+    else next[key] = { from: cursor, end, events: Math.max(1, events) };
+  }
 }
 
 /**
@@ -374,5 +424,8 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     return next;
   }
   next.folded = 1;
+  // 普通折叠已成功：上一次失败/无内容的旧状态不能继续随成功结果落盘。
+  delete next.foldError;
+  delete next.foldNote;
   return next;
 }

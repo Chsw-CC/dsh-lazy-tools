@@ -175,17 +175,25 @@ export function normalizeText(value) {
  *   · 超过 120 字符 ⇒ 按前 120 字符比较（协议允许截断）。
  */
 export function quoteFound(quote, eventText) {
+  return verifiedQuoteFragment(quote, eventText) !== null;
+}
+
+/**
+ * 返回**实际验证过**的引文片段（归一化后的完整引文 / 截断前缀 / 去省略号词干）。
+ * 后续否定、完成体、返回值检查只能用它，绝不能再用模型给的完整候选引文。
+ */
+export function verifiedQuoteFragment(quote, eventText) {
   const q = normalizeText(quote);
   const text = normalizeText(eventText);
-  if (q === "" || text === "") return false;
-  if (text.includes(q)) return true;
+  if (q === "" || text === "") return null;
+  if (text.includes(q)) return q;
   const stem = q.replace(/[.。…]+$/, "").trim();
-  if (stem !== q && stem.length >= 8 && text.includes(stem)) return true;
+  if (stem !== q && stem.length >= 8 && text.includes(stem)) return stem;
   if (q.length > MAX_QUOTE_CHARS) {
     const head = q.slice(0, MAX_QUOTE_CHARS).trim();
-    if (head.length >= 8 && text.includes(head)) return true;
+    if (head.length >= 8 && text.includes(head)) return head;
   }
-  return false;
+  return null;
 }
 
 /** 否定标记：claim 里有、而引文里一个都没有 ⇒ 无源负向断言。 */
@@ -343,7 +351,8 @@ function boundedQuote(value) {
 
 function factVerdict(candidate, verdict, reasons, extra = {}) {
   return {
-    id: typeof candidate?.id === "string" ? candidate.id : null,
+    // 与 evaluateFactCandidate / 叙事引用同一套归一：两端空白不进入记录 ID。
+    id: typeof candidate?.id === "string" ? candidate.id.trim() : null,
     kind: typeof candidate?.kind === "string" ? candidate.kind : null,
     subject: typeof candidate?.subject === "string" ? candidate.subject : null,
     claim: typeof candidate?.claim === "string" ? candidate.claim : null,
@@ -457,14 +466,14 @@ export function evaluateFactCandidate(candidate, source, state = {}) {
   }
 
   /* ⑦ 引文逐字 --------------------------------------------------------- */
-  if (!quoteFound(quote, event.text)) {
+  const quoteText = verifiedQuoteFragment(quote, event.text);
+  if (quoteText === null) {
     return factVerdict(candidate, VERDICT.REJECTED, [
       reason(REASONS.QUOTE_NOT_VERBATIM, `quote 未在 seq=${candidate.evidenceSeq} 的事件里逐字出现：${quote.slice(0, 40)}`),
     ], { validAtSeq, sourceRole: event.role ?? null });
   }
 
   /* ⑧ 五类已知失真的机械判据 ------------------------------------------- */
-  const quoteText = normalizeText(quote);
   const reasons = [];
 
   // ② 无源负向断言：claim 有否定标记，而引文里一个否定标记都没有。
@@ -490,7 +499,7 @@ export function evaluateFactCandidate(candidate, source, state = {}) {
   // ③ 过期「当前」：claim 说当前态，且它之后有带变更标记的证据，而该证据里没有这段引文。
   if (hasAny(claim, CURRENT_MARKERS)) {
     const later = events.filter((e) => isSeq(e?.seq) && e.seq > validAtSeq && hasAny(normalizeText(e.text), CHANGE_MARKERS));
-    const restated = later.some((e) => quoteFound(quote, e.text));
+    const restated = later.some((e) => verifiedQuoteFragment(quoteText, e.text) !== null);
     if (later.length > 0 && !restated) {
       const seqs = later.map((e) => e.seq).join(",");
       reasons.push(reason(REASONS.STALE_CURRENT, `validAtSeq=${validAtSeq} 之后还有变更证据（seq ${seqs}），「当前」已过期`));
@@ -523,7 +532,7 @@ export function evaluateFactCandidate(candidate, source, state = {}) {
 
 function narrativeVerdict(candidate, verdict, reasons, extra = {}) {
   return {
-    id: typeof candidate?.id === "string" ? candidate.id : null,
+    id: typeof candidate?.id === "string" ? candidate.id.trim() : null,
     text: typeof candidate?.text === "string" ? candidate.text : null,
     factRefs: Array.isArray(candidate?.factRefs) ? [...candidate.factRefs] : [],
     verdict,

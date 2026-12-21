@@ -94,26 +94,46 @@ function zstdFrameEnd(b, start) {
 const FRAME_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const SKIPPABLE_MAGIC_TAIL = Buffer.from([0x2a, 0x4d, 0x18]);
 
-/** 从 from 起向前搜索下一个标准帧或可跳过帧魔数；原生 indexOf 单次前进，总耗时为 O(n)。 */
-function findNextFrameMagic(b, from) {
-  const start = Math.max(0, from);
-  const magic = FRAME_MAGIC;
-  const standard = b.indexOf(magic, start);
-  let skippable = -1;
-  let probe = start;
-  for (;;) {
-    const tail = b.indexOf(SKIPPABLE_MAGIC_TAIL, probe);
-    if (tail < 0) break;
-    const at = tail - 1;
-    if (at >= start && b[at] >= 0x50 && b[at] <= 0x5f) {
-      skippable = at;
-      break;
+/**
+ * 为同一个 buffer 创建单调前进的魔数查找器：缓存两类魔数的下一个位置，
+ * 只在缓存被越过（或已确认不存在）时才继续向后搜索。重同步 cursor 只增不减，
+ * 因此整个恢复过程对 buffer 的扫描是 O(n)，不会在每个坏帧处重扫剩余尾部。
+ * 正常帧直接按帧长跳过负载，不会调用它扫描负载里的字节。
+ */
+function createFrameMagicFinder(b) {
+  let nextStandard = null; // null=尚未搜索；-1=后面不存在
+  let nextSkippable = null;
+  const searchStandard = (from) => {
+    if (nextStandard !== null && (nextStandard === -1 || nextStandard >= from)) return nextStandard;
+    const magic = FRAME_MAGIC;
+    nextStandard = b.indexOf(magic, from);
+    return nextStandard;
+  };
+  const searchSkippable = (from) => {
+    if (nextSkippable !== null && (nextSkippable === -1 || nextSkippable >= from)) return nextSkippable;
+    let found = -1;
+    let probe = from;
+    for (;;) {
+      const tail = b.indexOf(SKIPPABLE_MAGIC_TAIL, probe);
+      if (tail < 0) break;
+      const at = tail - 1;
+      if (at >= from && b[at] >= 0x50 && b[at] <= 0x5f) {
+        found = at;
+        break;
+      }
+      probe = tail + SKIPPABLE_MAGIC_TAIL.length;
     }
-    probe = tail + SKIPPABLE_MAGIC_TAIL.length;
-  }
-  if (standard < 0) return skippable;
-  if (skippable < 0) return standard;
-  return Math.min(standard, skippable);
+    nextSkippable = found;
+    return found;
+  };
+  return (from) => {
+    const start = Math.max(0, from);
+    const standard = searchStandard(start);
+    const skippable = searchSkippable(start);
+    if (standard < 0) return skippable;
+    if (skippable < 0) return standard;
+    return Math.min(standard, skippable);
+  };
 }
 
 /**
@@ -125,6 +145,7 @@ export function scanZstdFrames(buf) {
   const frames = [];
   const badPositions = [];
   let badFrames = 0;
+  const findNextFrameMagic = createFrameMagicFinder(b);
   let cursor = 0;
   while (cursor < b.length) {
     let end = -1;
@@ -136,7 +157,7 @@ export function scanZstdFrames(buf) {
     }
     badFrames += 1;
     badPositions.push(cursor);
-    const next = findNextFrameMagic(b, cursor + 1);
+    const next = findNextFrameMagic(cursor + 1);
     if (next < 0) break;
     cursor = next;
   }
@@ -150,6 +171,7 @@ export function scanZstdFrames(buf) {
  * 回调收到 { start, end, skippable, raw?, bad? }；返回 false 提前停止。
  */
 function iterateRecoveredZstdFrames(b, onFrame) {
+  const findNextFrameMagic = createFrameMagicFinder(b);
   let cursor = 0;
   while (cursor < b.length) {
     if (isFrameMagicAt(b, cursor)) {
@@ -174,7 +196,7 @@ function iterateRecoveredZstdFrames(b, onFrame) {
       }
     }
     if (onFrame({ start: cursor, end: -1, skippable: false, bad: true }) === false) return;
-    const next = findNextFrameMagic(b, cursor + 1);
+    const next = findNextFrameMagic(cursor + 1);
     if (next < 0) break;
     cursor = next;
   }

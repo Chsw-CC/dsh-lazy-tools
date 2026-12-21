@@ -113,7 +113,8 @@ export const tests = {
     const adj = resolveConfig({ thresholdRatio: 0.5, retainRatio: 0.6 });
     t.eq(adj.retainRatio, 0.45, "retainRatio ≥ thresholdRatio ⇒ 压到 threshold−0.05");
     const floor = resolveConfig({ thresholdRatio: 0.05, retainRatio: 0.9 });
-    t.eq(floor.retainRatio, 0.05, "压低不得低于 0.05");
+    t.eq(floor.retainRatio, 0, "最低阈值下保留比例必须严格小于阈值（允许降到 0）");
+    t.ok(floor.retainRatio < floor.thresholdRatio, "修正后 retainRatio 必须严格小于 thresholdRatio");
   },
 
   "AX-01：factGuard 是引擎作用域的实验开关（默认关 / 只认字面 true / 不进 UI 表）"(t) {

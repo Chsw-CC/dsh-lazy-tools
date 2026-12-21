@@ -51,7 +51,7 @@ export function hashText(value) {
 
 export function createGraph({ sessionId, cwd = "" }) {
   const now = Date.now();
-  return {
+  const graph = {
     version: GRAPH_VERSION,
     sessionId: String(sessionId ?? ""),
     cwd,
@@ -70,6 +70,8 @@ export function createGraph({ sessionId, cwd = "" }) {
     foldMarks: [],      // 每次 fold 的 {at, seqStart, seqEnd, nodeIds, edgeIds}
     lastFoldUsage: null,// 最近一次摘要调用的真实 usage {inputTokens, outputTokens, provider, model, at}
   };
+  dirtyOf(graph);
+  return graph;
 }
 
 /* ────────────────────────────── 节点 ────────────────────────────── */
@@ -764,6 +766,7 @@ export function fromJSON(text, { heal = false } = {}) {
   } catch {
     /* 自愈失败不影响加载 */
   }
+  dirtyOf(obj);
   return obj;
 }
 
@@ -1348,11 +1351,55 @@ export function renderIndexMd(g, toolHint = "") {
  */
 
 const DIRTY = new WeakMap();
+const NON_SCALAR_KEYS = new Set(["nodes", "edges", "order", "stateIndex"]);
+
+function scalarSnapshotOf(g) {
+  const snapshot = new Map();
+  for (const key of Object.keys(g ?? {})) {
+    if (NON_SCALAR_KEYS.has(key)) continue;
+    snapshot.set(key, JSON.stringify(g[key]));
+  }
+  return snapshot;
+}
+
+function cloneEntity(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function edgeEndpointsOf(edge) {
+  if (edge === null || typeof edge !== "object") return null;
+  return { from: edge.from ?? null, to: edge.to ?? null };
+}
+
+function edgeEndpointSnapshotOf(g) {
+  const snapshot = new Map();
+  for (const [id, edge] of Object.entries(g?.edges ?? {})) {
+    const endpoints = edgeEndpointsOf(edge);
+    if (endpoints !== null) snapshot.set(id, endpoints);
+  }
+  return snapshot;
+}
 
 function dirtyOf(g) {
   let d = DIRTY.get(g);
   if (d === undefined) {
-    d = { nodes: new Set(), edges: new Set(), delNodes: new Set(), delEdges: new Set(), orderAppend: [], orderDrop: [] };
+    d = {
+      nodes: new Set(),
+      edges: new Set(),
+      delNodes: new Set(),
+      delEdges: new Set(),
+      orderAppend: [],
+      orderDrop: [],
+      committedNodes: new Map(),
+      committedEdges: new Map(),
+      // ★ 提交代次：区分「快照之前就已落盘」与「快照之后成功落盘」的版本。回滚只能保留后者。
+      committedNodeGen: new Map(),
+      committedEdgeGen: new Map(),
+      commitSeq: 0,
+      committedScalars: scalarSnapshotOf(g),
+      edgeEndpoints: edgeEndpointSnapshotOf(g),
+      edgeDocNodes: new Set(),
+    };
     DIRTY.set(g, d);
   }
   return d;
@@ -1364,7 +1411,19 @@ export function markNodeDirty(g, id) {
 }
 /** 标记一条边被写。 */
 export function markEdgeDirty(g, id) {
-  if (id) dirtyOf(g).edges.add(id);
+  if (!id) return;
+  const d = dirtyOf(g);
+  const edge = g.edges?.[id];
+  const current = edgeEndpointsOf(edge);
+  const previous = d.edgeEndpoints.get(id);
+  if (previous !== undefined && (current === null || previous.from !== current.from || previous.to !== current.to)) {
+    // 边新增/改向/删除时，旧端点文档也引用这条边（入边/出边），必须一起刷新。
+    if (previous.from) d.edgeDocNodes.add(previous.from);
+    if (previous.to) d.edgeDocNodes.add(previous.to);
+  }
+  if (current === null) d.edgeEndpoints.delete(id);
+  else d.edgeEndpoints.set(id, current);
+  d.edges.add(id);
 }
 /**
  * 标记节点被删（order 里也要去掉）。
@@ -1434,11 +1493,16 @@ export function restoreFromSnapshot(g, snapshot, snapshotDirty = null) {
   const beforeDirty = peekDirty(g);
   // 只解析一次（真机图 3.6MB，解析两遍是白烧 30ms）
   const parsed = fromJSON(snapshot);
+  // 快照时刻已完成的提交代次；之后（gen > snapshotGen）的提交才是回滚必须保留的已落盘更新。
+  const live = dirtyOf(g);
+  const snapshotGen = snapshotDirty && Number.isFinite(snapshotDirty.commitSeq) ? snapshotDirty.commitSeq : live.commitSeq;
   // 先把引用抓出来：下面 `Object.assign` 会把 `g.nodes` / `g.edges` 换成快照的表
-  const kept = rollbackFloor(g, parsed, beforeDirty);
+  const kept = rollbackFloor(g, parsed, beforeDirty, snapshotGen);
+  const previousDocNodes = new Set(dirtyOf(g).edgeDocNodes);
 
   Object.assign(g, parsed);
-  clearDirty(g);
+  clearDirty(g, { commit: false });
+  for (const id of previousDocNodes) dirtyOf(g).edgeDocNodes.add(id);
   if (snapshotDirty) applyDirtySnapshot(g, snapshotDirty);
   // ★ 必须放在 applyDirtySnapshot 之后：这些标记不许被 dirty 快照的「回填」覆盖掉
   keepPersisted(g, kept);
@@ -1455,9 +1519,19 @@ export function restoreFromSnapshot(g, snapshot, snapshotDirty = null) {
  *
  * @returns {{nodes: Array<{id:string,node:any}>, edges: Array<{id:string,edge:any}>}} 按 id 数字序（= 创建序）
  */
-function rollbackFloor(g, snapshotGraph, beforeDirty) {
+function rollbackFloor(g, snapshotGraph, beforeDirty, snapshotGen = Infinity) {
+  const d = dirtyOf(g);
   const pendingNodes = new Set(beforeDirty?.nodes ?? []);
   const pendingEdges = new Set(beforeDirty?.edges ?? []);
+  const nodeGen = d.committedNodeGen ?? new Map();
+  const edgeGen = d.committedEdgeGen ?? new Map();
+  // 只有快照之后成功落盘的提交（gen > snapshotGen）才能盖过快照；快照之前的提交是旧状态。
+  const committedAfterSnapshot = (id, map, gens) => {
+    if (!map.has(id)) return undefined;
+    const gen = gens.get(id);
+    if (gen === undefined) return undefined;
+    return gen > snapshotGen ? map.get(id) : undefined;
+  };
   const num = (id) => {
     const n = Number(String(id).slice(1));
     return Number.isFinite(n) ? n : 0;
@@ -1465,23 +1539,59 @@ function rollbackFloor(g, snapshotGraph, beforeDirty) {
   const nodes = [];
   for (const [id, node] of Object.entries(g.nodes ?? {})) {
     if (!node) continue;
-    if (snapshotGraph.nodes?.[id] !== undefined) continue; // 快照里有 ⇒ 回滚会带回来，不用管
-    if (pendingNodes.has(id)) continue; // 还没落盘 ⇒ 丢掉才是回滚的本意
+    const snapNode = snapshotGraph.nodes?.[id];
+    const committed = committedAfterSnapshot(id, d.committedNodes, nodeGen);
+    if (snapNode !== undefined) {
+      // 快照已有该节点：若快照之后成功提交过不同内容，保留那次提交；否则快照本身即可反映提交前状态。
+      if (committed !== undefined && JSON.stringify(committed) !== JSON.stringify(snapNode)) {
+        nodes.push({ id, node: cloneEntity(committed) });
+      }
+      continue; // 快照里有 ⇒ 回滚会带回来，不用管
+    }
+    if (committed !== undefined) {
+      // 快照之后曾经成功落盘：即使之后又变 dirty，也保留最后一次已提交的内容并按提交记录重标。
+      nodes.push({ id, node: cloneEntity(committed) });
+      continue;
+    }
+    if (pendingNodes.has(id)) continue; // 从未落盘 ⇒ 丢掉才是回滚的本意
     nodes.push({ id, node });
+  }
+  // 快照之后提交过、却在失败尝试里被合并删除的节点同样不能丢（磁盘上仍有它）。
+  for (const [id, committed] of d.committedNodes) {
+    if (snapshotGraph.nodes?.[id] !== undefined) continue;
+    if (g.nodes?.[id] !== undefined) continue;
+    if (committedAfterSnapshot(id, d.committedNodes, nodeGen) === undefined) continue;
+    nodes.push({ id, node: cloneEntity(committed) });
   }
   nodes.sort((a, b) => num(a.id) - num(b.id));
   const edges = [];
   for (const [id, edge] of Object.entries(g.edges ?? {})) {
     if (!edge) continue;
     const snap = snapshotGraph.edges?.[id];
+    const committed = committedAfterSnapshot(id, d.committedEdges, edgeGen);
     if (snap !== undefined) {
-      // 快照已有同 id 边：若当前版本是已提交的新状态（未 dirty 且内容不同），保留它；
-      // 失败折叠产生的未提交修改（dirty）才允许被快照覆盖。
+      // 快照已有同 id 边：只有快照之后成功提交过且与快照不同的版本才保留。
+      // 快照之前提交的旧版本（gen <= snapshotGen）不得覆盖快照里更晚的未提交结算。
+      if (committed !== undefined && JSON.stringify(committed) !== JSON.stringify(snap)) {
+        edges.push({ id, edge: cloneEntity(committed) });
+        continue;
+      }
       if (!pendingEdges.has(id) && JSON.stringify(edge) !== JSON.stringify(snap)) edges.push({ id, edge });
+      continue;
+    }
+    if (committed !== undefined) {
+      // 快照之后创建并成功落盘：不能用当前 dirty 状态否定它的提交记录。
+      edges.push({ id, edge: cloneEntity(committed) });
       continue;
     }
     if (pendingEdges.has(id)) continue;
     edges.push({ id, edge });
+  }
+  for (const [id, committed] of d.committedEdges) {
+    if (snapshotGraph.edges?.[id] !== undefined) continue;
+    if (g.edges?.[id] !== undefined) continue;
+    if (committedAfterSnapshot(id, d.committedEdges, edgeGen) === undefined) continue;
+    edges.push({ id, edge: cloneEntity(committed) });
   }
   edges.sort((a, b) => num(a.id) - num(b.id));
   return { nodes, edges };
@@ -1557,20 +1667,74 @@ export function peekDirty(g) {
     delEdges: [...d.delEdges],
     orderAppend: [...d.orderAppend],
     orderDrop: [...d.orderDrop],
+    commitSeq: d.commitSeq ?? 0,
     empty:
       d.nodes.size === 0 && d.edges.size === 0 && d.delNodes.size === 0 && d.delEdges.size === 0 && d.orderAppend.length === 0 && d.orderDrop.length === 0,
   };
 }
 
-/** 写盘成功后清空 dirty（失败时不能清 —— 否则丢一次变更）。 */
-export function clearDirty(g) {
+/** 写盘成功后清空 dirty（失败时不能清 —— 否则丢一次变更）。commit=false 用于回滚/恢复，不记入已提交快照。 */
+export function clearDirty(g, { commit = true } = {}) {
   const d = dirtyOf(g);
+  if (commit) {
+    d.commitSeq = (d.commitSeq ?? 0) + 1;
+    for (const id of d.nodes) if (g.nodes?.[id] !== undefined) {
+      d.committedNodes.set(id, cloneEntity(g.nodes[id]));
+      d.committedNodeGen.set(id, d.commitSeq);
+    }
+    for (const id of d.edges) if (g.edges?.[id] !== undefined) {
+      d.committedEdges.set(id, cloneEntity(g.edges[id]));
+      d.committedEdgeGen.set(id, d.commitSeq);
+    }
+    for (const id of d.delNodes) {
+      d.committedNodes.delete(id);
+      d.committedNodeGen.delete(id);
+    }
+    for (const id of d.delEdges) {
+      d.committedEdges.delete(id);
+      d.committedEdgeGen.delete(id);
+    }
+    d.committedScalars = scalarSnapshotOf(g);
+  }
   d.nodes.clear();
   d.edges.clear();
   d.delNodes.clear();
   d.delEdges.clear();
   d.orderAppend.length = 0;
   d.orderDrop.length = 0;
+  d.edgeDocNodes.clear();
+  d.edgeEndpoints = edgeEndpointSnapshotOf(g);
+}
+
+/** 是否存在尚未提交的标量变化（foldCount / foldMarks / updatedAt 等，不含 nodes/edges/order）。 */
+export function hasScalarChanges(g) {
+  const d = dirtyOf(g);
+  const current = scalarSnapshotOf(g);
+  if (current.size !== d.committedScalars.size) return true;
+  for (const [key, value] of current) {
+    if (!d.committedScalars.has(key) || d.committedScalars.get(key) !== value) return true;
+  }
+  return false;
+}
+
+/** 因边变化（新增/改向/删除）而需要刷新节点文档的节点 id（端点 + 记录的旧端点）。 */
+export function dirtyNodeDocIds(g) {
+  const d = dirtyOf(g);
+  const ids = new Set();
+  for (const id of d.edges) {
+    const edge = g.edges?.[id];
+    if (!edge) continue;
+    if (edge.from) ids.add(edge.from);
+    if (edge.to) ids.add(edge.to);
+  }
+  for (const id of d.edgeDocNodes) if (id) ids.add(id);
+  for (const id of d.delEdges) {
+    const previous = d.edgeEndpoints.get(id) ?? edgeEndpointsOf(d.committedEdges.get(id) ?? null);
+    if (previous === null) continue;
+    if (previous.from) ids.add(previous.from);
+    if (previous.to) ids.add(previous.to);
+  }
+  return ids;
 }
 
 /** 从 dirty 集生成一帧增量（只放本帧真的要持久化的字段，不加新 schema）。 */
@@ -1684,6 +1848,17 @@ export function applyDelta(g, delta, { heal = false } = {}) {
   if (stubs.length > 0) g.repairedStubs = [...new Set([...(g.repairedStubs ?? []), ...stubs])];
   rebuildStateIndex(g);
   bumpRev(g);
+  {
+    // delta 代表已经落盘的增量：更新“已提交”基线快照（边端点与标量），避免把磁盘重放误判为本地未提交变更。
+    const d = dirtyOf(g);
+    for (const [id, edge] of Object.entries(delta.edges ?? {})) {
+      const endpoints = edgeEndpointsOf(edge);
+      if (endpoints === null) d.edgeEndpoints.delete(id);
+      else d.edgeEndpoints.set(id, endpoints);
+    }
+    for (const id of delta.delEdges ?? []) d.edgeEndpoints.delete(id);
+    d.committedScalars = scalarSnapshotOf(g);
+  }
   // 结构变了 ⇒ 索引缓存必须作废（直接删挂载的 Symbol，下次渲染重建）
   try {
     delete g[TEWARI_CACHE];

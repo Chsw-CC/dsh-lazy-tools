@@ -224,7 +224,9 @@ function extractUnsafe(input, options) {
     if (q === "" || q.length > limits.maxQuoteChars || q.includes("\u0000")) return false;
     // 逐字兜底：构造成本再低，也不允许一条「原文里找不到」的 quote 流出去。
     if (!text.includes(q)) return false;
-    const key = `${kind}\u0000${typeof value}\u0000${String(value)}`;
+    // 成员身份（quote 里的键名/原文字面）也算身份：`{"private":false,"archived":false}`
+    // 是两个不同事实，不能因为标量值相同被合并。
+    const key = `${kind}\u0000${typeof value}\u0000${String(value)}\u0000${q}`;
     if (seen.has(key)) return false;
     seen.add(key);
     out.push({ kind, value, quote: q, evidenceSeq: ctx.evidenceSeq, validAtSeq: ctx.validAtSeq, source: ctx.source });
@@ -409,14 +411,16 @@ export function readShapeForValueFacts(toolName, args) {
  * @param {{result?:string, weak?:string|null}} verdict classify 的返回值
  * @param {string} toolName tool-call 的工具名
  * @param {unknown} args tool-call 的实参
- * @returns {"success"|"failure"|"unverified"|"weak"|"read"|"shell"}
+ * @returns {"success"|"failure"|"unverified"|"weak"}
  */
 export function resultKindForValueFacts(verdict, toolName, args, readShaped) {
   const v = verdict !== null && typeof verdict === "object" ? verdict : {};
   if (v.result === "success") return "success";
   if (v.result === "failure") return "failure";
-  // 剩下的只有 unverified：classify 自己的弱成功（read / shell）优先
-  if (typeof v.weak === "string" && v.weak !== "") return v.weak;
+  // 剩下的只有 unverified：classify 自己的弱成功优先。普通 read 的 weak:"read" 映射为抽取器
+  // 默认接受的 "weak"（边的 result 仍是 unverified；不默认打开正文/数组实验选项）。
+  // shell 保持原值：AX-22 的 K2-19 反例钉住「非读形 shell 不进入值事实链」，不在这里放开。
+  if (typeof v.weak === "string" && v.weak !== "") return v.weak === "read" ? "weak" : v.weak;
   // 恢复的交接项只带最小读形判定；实参已丢失且未登记判定时禁用 GitHub 缺省 GET 回退，
   // 避免把实际为写形的调用误当成可抽取值的读结果。
   if (readShaped === true) return "weak";

@@ -246,8 +246,85 @@ export function findCompactionPluginMembers(inputLines) {
   const tracker = createBlockScalarTracker();
   const kinds = lines.map((line) => tracker.skipLineKind(line));
   const skip = kinds.map((kind) => kind.blockScalar === true);
+  // 跨行单/双引号标量：引号内续行里的 `plugins:` / `- id:` 都是字符串正文，不是结构键。
+  // 块标量正文不参与引号状态（其中的孤立引号是正文）；注释行在引号外直接忽略。
+  const quotedContinuation = lines.map(() => false);
+  {
+    let quote = null;
+    let flowDepth = 0;
+    let plainContinuation = false;
+    let plainOwnerIndent = -1;
+    const scan = (line) => {
+      const continuedPlain = plainContinuation;
+      const lineIndent = (/^[ \t]*/.exec(line) ?? [""])[0].length;
+      plainContinuation = false;
+      let plainOpened = false;
+      let sawColon = false;
+      let nodeStart = quote === null && !continuedPlain;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (quote === '"') {
+          if (ch === "\\") i += 1;
+          else if (ch === '"') { quote = null; nodeStart = false; }
+          continue;
+        }
+        if (quote === "'") {
+          if (ch === "'" && line[i + 1] === "'") i += 1;
+          else if (ch === "'") { quote = null; nodeStart = false; }
+          continue;
+        }
+        if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+        if (ch === " " || ch === "\t" || ch === "\r") continue;
+        // 逗号只在流式集合（[...] / {...}）里是节点分隔符；块上下文普通标量里的 `, "` 只是正文，
+        // 不能让后续引号开启跨行引号状态（r12：`prefix: Say, "hello` 是普通标量）。
+        if (ch === "[" || ch === "{") { flowDepth += 1; nodeStart = true; continue; }
+        if (ch === "]" || ch === "}") { flowDepth = Math.max(0, flowDepth - 1); nodeStart = false; continue; }
+        if (ch === ",") { if (flowDepth > 0) nodeStart = true; continue; }
+        if (ch === ":" && (i + 1 >= line.length || /\s/.test(line[i + 1]))) {
+          sawColon = true;
+          nodeStart = true;
+          // 映射键值以普通标量开头时，后续行是该普通标量的续行，行首不再重新进入“节点起点”
+          // （r3-06：`prefix: Say "hello` 的续行里行首/行中的引号只是正文，不能开启跨行引号）。
+          if (flowDepth === 0) {
+            let j = i + 1;
+            while (j < line.length && (line[j] === " " || line[j] === "\t")) j += 1;
+            if (j < line.length && !/[\[\]{},"'|>!&*#%@`]/.test(line[j])) {
+              plainOpened = true;
+              plainOwnerIndent = lineIndent;
+            }
+          }
+          continue;
+        }
+        if ((ch === "-" || ch === "?") && nodeStart && (i + 1 >= line.length || /\s/.test(line[i + 1]))) { nodeStart = true; continue; }
+        if ((ch === '"' || ch === "'") && nodeStart) { quote = ch; nodeStart = false; continue; }
+        nodeStart = false;
+      }
+      if (quote === null) {
+        plainContinuation = flowDepth === 0 && (plainOpened || (continuedPlain && !sawColon && line.trim() !== ""));
+      }
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+      const kind = kinds[i];
+      // 活动引号优先：跨行引号标量里的 `suffix: |` 只是字符串正文，不能让预计算的块标量跳过
+      // 吞掉引号续行（r13）；活动引号内每一行都必须送进 scan 以找到真正的闭合引号。
+      if (quote !== null) {
+        quotedContinuation[i] = true;
+        scan(lines[i]);
+        continue;
+      }
+      if (kind.blockScalar && kind.propertyLine !== true) continue;
+      if (lines[i].trim() === "" || lines[i].trim().startsWith("#")) continue;
+      // w4-05：普通标量续行只可能是比所属键更深缩进的行；同级/更浅的下一行是新键，必须结束续行
+      // 并恢复正常引号识别（例如 `"x: ": goodbye` 这样的带引号键）。
+      if (plainContinuation) {
+        const lead = (/^[ \t]*/.exec(lines[i]) ?? [""])[0].length;
+        if (lead <= plainOwnerIndent) plainContinuation = false;
+      }
+      scan(lines[i]);
+    }
+  }
   // `config: &a` / `plugins: !!seq` 这类带节点属性的结构行仍是映射键，不能当块标量头部跳过；正文才跳过。
-  const isBlockedLine = (index) => skip[index] === true && kinds[index]?.propertyLine !== true;
+  const isBlockedLine = (index) => quotedContinuation[index] === true || (skip[index] === true && kinds[index]?.propertyLine !== true);
   const leadOf = (line) => (/^[ \t]*/.exec(line) ?? [""])[0].length;
   const contentOf = (line) => line.replace(/^\s+/, "");
   let keyUncertain = false;
@@ -267,6 +344,7 @@ export function findCompactionPluginMembers(inputLines) {
   };
   const nextNonBlank = (from, upper = lines.length) => {
     for (let i = from; i < upper; i += 1) {
+      if (isBlockedLine(i)) continue;
       const t = lines[i].trim();
       if (t === "" || t.startsWith("#")) continue;
       return i;
@@ -274,13 +352,33 @@ export function findCompactionPluginMembers(inputLines) {
     return -1;
   };
   const scalarValue = (rest) => String(rest ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
-  const firstIndex = nextVisible(0);
-  if (firstIndex < 0) return { structured: false, members: [] };
+  // 跳过 YAML 文档头（`%YAML` 指令与 `---` 标记）后再判断根节点是否为序列。
+  let firstIndex = nextVisible(0);
+  let documentHeader = false;
+  while (firstIndex >= 0) {
+    const headLine = lines[firstIndex];
+    if (leadOf(headLine) !== 0) break;
+    const trimmedHead = headLine.trim();
+    if (trimmedHead.startsWith("%")) {
+      firstIndex = nextVisible(firstIndex + 1);
+      continue;
+    }
+    const docStart = /^---(?:[ \t]+(.*))?$/.exec(trimmedHead);
+    if (docStart === null) break;
+    documentHeader = true;
+    const tail = String(docStart[1] ?? "").trim();
+    if (tail !== "" && !tail.startsWith("#")) return { structured: true, members: [], uncertain: true };
+    firstIndex = nextVisible(firstIndex + 1);
+  }
+  if (firstIndex < 0) return documentHeader ? { structured: true, members: [] } : { structured: false, members: [] };
   const firstLine = lines[firstIndex];
   const rootIndent = leadOf(firstLine);
   const firstContent = contentOf(firstLine);
   const rootIsSeq = /^-[ \t]*(?:#.*)?$/.test(firstContent) || /^-[ \t]+/.test(firstContent);
-  if (!rootIsSeq) return { structured: false, members: [] };
+  if (!rootIsSeq) {
+    // 带文档头的完整 YAML 文档若无法确认根结构，必须报不确定，不能退回允许全文匹配的成员片段模式。
+    return documentHeader ? { structured: true, members: [], uncertain: true } : { structured: false, members: [] };
+  }
   // 找到同一顶层缩进下的所有序列项范围；只解析 preset-* 条目。
   const roots = [];
   for (let cursor = firstIndex; cursor >= 0 && cursor < lines.length; ) {

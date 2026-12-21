@@ -10,7 +10,8 @@
  *
  * 本文件钉住三件事（任何一条被回退，这里先红）：
  *   ① 两条写回点都要落 `summaryText`（用引擎已有的 `_lastSummaryText`，不重算）；
- *   ② **同一份正文在图里只许出现一次** —— 别处已存同一份就只留 `summaryTextRef` 引用；
+ *   ② 引擎折痕必须自带稳定正文 `summaryText` —— 不得引用会被下一次离线补折覆盖的
+ *      `lastOfflineSummary` 单槽（离线写回点自己负责的单副本协议不受影响）；
  *   ③ `tier2` **不写**（它的正文是两段已落摘要的合并，再存一份 = 复制），
  *      而 doctor / 覆盖率审计的文案**不许**把它写成「没有摘要正文」—— 真机 27/27 条 tier2
  *      折痕都有 `summaryChars`（1,504–4,017 字符），那是「不落盘」，不是「没有」。
@@ -103,7 +104,7 @@ tests["T29-3 没有正文时一个字段都不写（别用空串冒充「有正�
   t.eq(mark.summaryChars, null, "没有摘要 ⇒ summaryChars 记 null（「不知道」不是 0）");
 };
 
-tests["T29-4 同一份正文只许出现一次：lastOfflineSummary 已有 ⇒ 只留引用"] = async (t) => {
+tests["T29-4 engine 折痕自带稳定正文，不引用可被离线补折覆盖的 lastOfflineSummary 单槽"] = async (t) => {
   const harness = await load();
   const { session, engine } = newEngine(harness, "t29-ref");
   const BODY = ["## 目标", "- 硬约束：不要动 prod 配置。"].join(NL);
@@ -114,10 +115,9 @@ tests["T29-4 同一份正文只许出现一次：lastOfflineSummary 已有 ⇒ �
   engine._lastSummaryText = BODY;
   engine._lastSummaryChars = BODY.length;
   const mark = engine.recordFoldMark(session, { range: { start: 2, end: 4 }, trigger: "manual" });
-  t.eq(mark.summaryTextRef, "lastOfflineSummary", "同一段同一份正文已在别处 ⇒ 必须只留引用");
-  t.eq(Object.hasOwn(mark, "summaryText"), false, "有引用就不许再存副本");
-  // 硬约束的机器判据：整张图（JSON）里这份正文只出现一次。
-  t.eq(countOf(JSON.stringify(g), JSON.stringify(BODY).slice(1, -1)), 1, "同一份正文在图里只许出现一次（重复 = 磁盘成本翻倍）");
+  t.eq(mark.summaryText, BODY, "在线/手动折痕必须自带正文（引用单槽会在下一次离线补折后读错正文）");
+  t.eq(Object.hasOwn(mark, "summaryTextRef"), false, "engine 折痕不得生成指向 lastOfflineSummary 的引用");
+  t.eq(countOf(JSON.stringify(g), JSON.stringify(BODY).slice(1, -1)), 2, "槽位一份 + 折痕自带一份（安全优先于去重）");
 };
 
 tests["T29-5 tier2 不落 summaryText（而它不是「没有正文」，是「不重复写」）"] = (t) => {

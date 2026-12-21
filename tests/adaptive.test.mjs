@@ -131,6 +131,29 @@ test('a corrupt frame after valid frames still decodes the valid prefix', async 
   assert.ok(scan.error)
 })
 
+test('a torn trailing frame keeps valid prefix counts but marks the scan incomplete', async () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    const cwd = 'C:/torn'
+    const dir = join(home, 'sessions', 'torn', 't1')
+    mkdirSync(dir, { recursive: true })
+    const prefix = zstdCompressSync(Buffer.from(JSON.stringify(sessionHeader('t1', cwd, now)) + '\n'
+      + JSON.stringify(toolCall(now - DAY, 'read')) + '\n'))
+    const torn = zstdCompressSync(Buffer.from('{"type":"tool/call"}\n')).subarray(0, 6)
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([prefix, torn]))
+    const decoded = await decodeSessionLog(Buffer.concat([prefix, torn]))
+    assert.equal(decoded.torn, true)
+    assert.equal(decoded.badFrames, 0)
+    const result = await scanAdaptiveHistory({ home, now })
+    assert.equal(result.torn, 1)
+    assert.equal(result.complete, false)
+    const project = result.projects[adaptiveProjectKey(cwd)]
+    assert.equal(project.tools.read.recent, 1, 'complete frames before the torn frame are still counted')
+    assert.equal(project.complete, false)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('output budget stops a high-ratio decompression instead of materialising it', async () => {
   const big = zstdCompressSync(Buffer.from('x'.repeat(10_000)))
   const decoded = await decodeSessionLog(big, { maxOutputBytes: 100 })
@@ -256,6 +279,39 @@ test('a cap keeps active previous promotions before new candidates and an incomp
   assert.ok(incomplete.decisions.some(d => d.tool === 'a' && d.action === 'keep' && d.reason === 'incomplete-scan'))
 })
 
+test('previous promotions dropped by maxPromoted are recorded as cap-exceeded demotions', () => {
+  const now = 1_800_000_000_000
+  const settings = normalizeAdaptiveConfig({ enabled: true, dryRun: false, maxPromoted: 1 })
+  const stats = {
+    calls: { recent: 20, history: 260 }, sessions: { recent: 4, history: 8 }, promoted: ['a', 'b'],
+    tools: {
+      a: { recent: 5, recentSessions: 2, history: 10, historySessions: 2, lastAt: now - DAY },
+      b: { recent: 8, recentSessions: 3, history: 20, historySessions: 3, lastAt: now - DAY },
+    },
+  }
+  const result = evaluateAdaptiveProject(stats, settings, now)
+  assert.deepEqual(result.promoted, ['b'], 'only one previous promotion fits the cap')
+  assert.ok(result.decisions.some(d => d.tool === 'b' && d.action === 'keep' && d.reason === 'active'))
+  assert.ok(result.decisions.some(d => d.tool === 'a' && d.action === 'demote' && d.reason === 'cap-exceeded'))
+  assert.ok(!result.decisions.some(d => d.tool === 'a' && d.action === 'keep'), 'a dropped item is not displayed as kept')
+})
+
+test('a cached overlay applies the current neverPromote and maxPromoted limits', () => {
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    const key = adaptiveProjectKey('C:/capped')
+    const path = adaptiveStorePath(home)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify({ version: 1, updatedAt: 1, scan: null,
+      projects: { [key]: { key, cwd: 'C:/capped', promoted: ['alpha', 'beta'], decisions: [] } } }))
+    const capped = createAdaptiveTuning({ enabled: true, dryRun: false, maxPromoted: 1 }, { home, now: () => now })
+    assert.deepEqual(capped.overlayMap()[key].promote, ['alpha'], 'cached promotions are capped before use')
+    const filtered = createAdaptiveTuning({ enabled: true, dryRun: false, maxPromoted: 1, neverPromote: ['alpha'] }, { home, now: () => now })
+    assert.deepEqual(filtered.overlayMap()[key].promote, ['beta'], 'neverPromote is filtered before applying the cap')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('refresh persists an atomic overlay, a fresh instance reads it, and clear rolls it back', async () => {
   const now = 1_800_000_000_000
   const { home, cwd } = usageFixture(now)
@@ -338,6 +394,11 @@ test('an adaptive overlay applies only to its own project and a snapshot is froz
   assert.ok(visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('weather'), 'existing snapshot stays frozen')
   assert.ok(!visibility.resolve(snapshot, index, undefined, undefined, 'c:\\work\\').has('bash'))
   assert.ok(!visibility.resolve(visibility.snapshot(selection, ''), index, undefined, undefined, 'c:\\work\\').has('weather'), 'a later snapshot sees the next overlay')
+  overlays = { 'c:\\work\\': { promote: ['weather'] } }
+  const autoOnly = visibility.snapshot(selection, '')
+  assert.ok(visibility.resolve(autoOnly, index, undefined, undefined, 'c:\\work\\').has('weather'),
+    'an auto promotion is visible without manual rules')
   const lazy = visibility.snapshot({ ...selection, tools: { weather: 'lazy' } }, '')
-  assert.ok(!visibility.resolve(lazy, index, undefined, undefined, 'c:\\work\\').has('weather'), 'a manual lazy choice keeps priority over the overlay')
+  assert.ok(!visibility.resolve(lazy, index, undefined, undefined, 'c:\\work\\').has('weather'),
+    'a manual lazy choice keeps priority over the overlay')
 })

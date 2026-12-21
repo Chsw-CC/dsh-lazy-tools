@@ -45,6 +45,8 @@ import {
   markNodeDeleted,
   markOrderAppend,
   invalidateGraphCaches,
+  hasScalarChanges,
+  dirtyNodeDocIds,
   GRAPH_COMPAT_VERSION,
 } from "./kifu-model.mjs";
 
@@ -90,6 +92,216 @@ export function sessionPaths(root, sessionId) {
     nodesDir: nodePath.join(dir, "nodes"),
     budgetFile: nodePath.join(root, LEDGER_BUDGET_FILE),
   };
+}
+
+/** 每会话排他写入锁：引擎 flush / 恢复与 migrate 回灌共用同一把磁盘锁。 */
+export const GRAPH_LOCK_NAME = "graph.json.lock";
+export const GRAPH_LOCK_STALE_MS = 120_000;
+
+export function graphLockPath(dir) {
+  return nodePath.join(dir, GRAPH_LOCK_NAME);
+}
+
+/** 已结束操作释放锁失败时保留 (lockFile → token)，下次 acquire 可重试清理自己的遗留锁（r3-02）。 */
+const pendingReleaseTokens = new Map();
+/** 已结束闸门操作释放失败时保留 (gateFile → gateToken)，下次 acquireReclaimGate 先重试清理（w4-01）。 */
+const pendingGateReleaseTokens = new Map();
+
+/**
+ * 原子排他创建完整文件：先把 payload 写进唯一临时文件，再用 hard link 原子链接到目标名。
+ * 目标要么不存在（创建成功），要么已存在（EEXIST）；不会出现“文件已存在但内容尚未写完”的中间态。
+ * 不支持硬链接的文件系统退回 O_EXCL 直接写。
+ */
+function writeExclusiveAtomic(file, payload) {
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  nodeFs.writeFileSync(temp, payload, "utf8");
+  try {
+    // 硬链接不可用/失败时直接报错，不退回“先建空文件再写内容”的不安全路径：否则进程在写完身份前
+    // 中断会留下无法解析、且按所有权规则无法回收的锁/闸门（arch4）。调用方保留现有数据并返回错误。
+    try {
+      nodeFs.linkSync(temp, file);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST") return false;
+      const wrapped = new Error(`原子创建排他文件失败（${file}）：${String(error?.message ?? error)}`);
+      wrapped.code = error?.code ?? "ELINK";
+      throw wrapped;
+    }
+  } finally {
+    try { nodeFs.rmSync(temp, { force: true }); } catch { /* 临时文件清理失败不影响结果 */ }
+  }
+}
+
+function processAlive(pid) {
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+/**
+ * 获取会话级写入锁（原子排他创建完整锁文件）。跨进程写方（引擎 flush / migrate 回灌）互斥。
+ *
+ * 所有权规则：
+ *   · 持有进程仍存活（含当前进程）时绝不因超时回收——暂停/慢写入的持有者恢复后仍是唯一写方；
+ *   · 只有持有进程已死，或无法解析的遗留锁且超过保守时限，才允许回收；
+ *   · 回收通过 `.reclaim` 闸门串行化：闸门也原子创建（内容完整后才可见），无法确认持有者的闸门
+ *     绝不删除；确认持有者已死时用 rename 原子取走并核对内容所有权，清理后重新竞争闸门；
+ *   · 闸门内重读确认旧锁仍是同一失效锁才 unlink，释放闸门后才竞争创建新锁。
+ * 冲突时返回 ok:false，由调用方保留现有数据。
+ */
+export function acquireGraphLock(dir, { staleMs = GRAPH_LOCK_STALE_MS } = {}) {
+  const lockFile = graphLockPath(dir);
+  try {
+    nodeFs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    return { ok: false, error: `棋谱写入锁目录不可用（${lockFile}）：${String(error?.message ?? error)}` };
+  }
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+  const busyError = `棋谱会话正被其他写入方锁定（${lockFile}），已保留现有数据并拒绝提交`;
+  const readLock = () => {
+    let raw = null;
+    let stat = null;
+    try {
+      raw = nodeFs.readFileSync(lockFile, "utf8");
+      stat = nodeFs.statSync(lockFile);
+    } catch (error) {
+      if (error?.code === "ENOENT") return { missing: true };
+      return { error };
+    }
+    let info = null;
+    try { info = JSON.parse(raw); } catch { info = null; }
+    const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
+    const at = info && Number.isFinite(Number(info.at)) ? Number(info.at) : (stat?.mtimeMs ?? Date.now());
+    return { raw, info, pid, age: Date.now() - at, alive: pid === null ? false : processAlive(pid) };
+  };
+  const reclaimable = (lock) => {
+    if (lock.missing || lock.error) return false;
+    if (lock.pid !== null) return lock.pid !== process.pid && !lock.alive; // 存活 PID 永不因超时被抢
+    // 无法解析/无 pid 的旧遗留锁：新锁已原子创建不会出现半写；仅对确实损坏的旧文件用保守时限回收。
+    return lock.info === null ? lock.age > Math.max(staleMs, 5_000) : lock.age > staleMs;
+  };
+  const gateFile = `${lockFile}.reclaim`;
+  const acquireReclaimGate = () => {
+    const gateToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    const gatePayload = JSON.stringify({ pid: process.pid, at: Date.now(), token: gateToken });
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        if (writeExclusiveAtomic(gateFile, gatePayload)) return { ok: true, gateToken };
+      } catch {
+        return { ok: false };
+      }
+      // 闸门已存在：先确认其持有者 PID。无法解析/无 PID ⇒ 无法确认所有权，绝不删除（返回 busy）。
+      let raw = "";
+      try { raw = nodeFs.readFileSync(gateFile, "utf8"); }
+      catch (error) { if (error?.code === "ENOENT") continue; return { ok: false }; }
+      let info = null;
+      try { info = JSON.parse(raw); } catch { info = null; }
+      // w4-01：本进程已结束的闸门操作若上次释放失败（临时 EACCES 等），token 一致时先重试清理，
+      // 否则存活 PID 会让闸门永远挡住本会话的后续写入。
+      const pendingGateToken = pendingGateReleaseTokens.get(gateFile);
+      if (pendingGateToken !== undefined && info?.token === pendingGateToken) {
+        try {
+          nodeFs.rmSync(gateFile, { force: true });
+          pendingGateReleaseTokens.delete(gateFile);
+          continue;
+        } catch {
+          return { ok: false };
+        }
+      }
+      const pid = info && Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0 ? Number(info.pid) : null;
+      if (pid === null || processAlive(pid)) return { ok: false };
+      // 持有者已死：rename 是对固定路径的原子 CAS。只有 rename 成功者能清理；随后核对取走的正是
+      // 刚检查的那份闸门（raw 相同）；若误取到别人新建的新闸门，尽量原子 link 回去并退出。
+      const claim = `${gateFile}.claim-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      try {
+        nodeFs.renameSync(gateFile, claim);
+      } catch (error) {
+        if (error?.code === "ENOENT") continue;
+        return { ok: false };
+      }
+      let movedRaw = null;
+      try { movedRaw = nodeFs.readFileSync(claim, "utf8"); } catch { movedRaw = null; }
+      if (movedRaw !== raw) {
+        try { nodeFs.linkSync(claim, gateFile); } catch { /* 原位已有更新的闸门则保留它 */ }
+        try { nodeFs.rmSync(claim, { force: true }); } catch { /* 清理失败不影响 */ }
+        return { ok: false };
+      }
+      try { nodeFs.rmSync(claim, { force: true }); } catch { /* 死闸门清理失败则下轮 busy */ }
+    }
+    return { ok: false };
+  };
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      if (writeExclusiveAtomic(lockFile, payload)) return { ok: true, lockFile, token };
+    } catch (error) {
+      return { ok: false, error: `无法获取棋谱写入锁（${lockFile}）：${String(error?.message ?? error)}` };
+    }
+    const observed = readLock();
+    if (observed.missing) continue;
+    if (observed.error) return { ok: false, error: `无法读取棋谱写入锁（${lockFile}）：${String(observed.error?.message ?? observed.error)}` };
+    // r3-02：本进程先前释放失败且 token 仍是自己的锁 ⇒ 先重试清理，再重新竞争。
+    const pendingToken = pendingReleaseTokens.get(lockFile);
+    if (pendingToken !== undefined && observed.info?.token === pendingToken) {
+      try {
+        nodeFs.rmSync(lockFile, { force: true });
+        pendingReleaseTokens.delete(lockFile);
+        continue;
+      } catch {
+        return { ok: false, busy: true, error: busyError };
+      }
+    }
+    if (!reclaimable(observed)) return { ok: false, busy: true, error: busyError };
+    // 失效锁的回收：用独立闸门串行化；闸门内重读确认仍是同一失效锁，只移除旧锁（绝不 rename/移除新锁）。
+    const gate = acquireReclaimGate();
+    if (!gate.ok) return { ok: false, busy: true, error: busyError };
+    try {
+      const again = readLock();
+      if (!again.missing && !again.error && reclaimable(again) && again.raw === observed.raw) {
+        try { nodeFs.rmSync(lockFile, { force: true }); } catch { /* 下一轮原子创建会报告真实错误 */ }
+      }
+    } finally {
+      try {
+        const raw = nodeFs.readFileSync(gateFile, "utf8");
+        let info = null;
+        try { info = JSON.parse(raw); } catch { info = null; }
+        if (info?.token === gate.gateToken) {
+          try {
+            nodeFs.rmSync(gateFile, { force: true });
+            pendingGateReleaseTokens.delete(gateFile);
+          } catch {
+            // 闸门释放失败：记录已结束操作的 token，下次 acquireReclaimGate 核对同一 token 后重试清理。
+            pendingGateReleaseTokens.set(gateFile, gate.gateToken);
+          }
+        }
+      } catch (error) {
+        if (error?.code !== "ENOENT") pendingGateReleaseTokens.set(gateFile, gate.gateToken);
+      }
+    }
+    // 释放闸门后再参与原子排他竞争：只可能有一个写入方成功创建并持有新锁。
+  }
+  return { ok: false, busy: true, error: `棋谱写入锁竞争失败（${lockFile}），已保留现有数据并拒绝提交` };
+}
+
+/** 只释放自己持有的锁（核对 token，避免误删其他写入方新建的锁）；暂时失败登记待重试。 */
+export function releaseGraphLock(lock) {
+  if (lock === null || lock === undefined || lock.ok !== true) return false;
+  let info = null;
+  try {
+    info = JSON.parse(nodeFs.readFileSync(lock.lockFile, "utf8"));
+  } catch {
+    // 读不到（临时 EACCES/IO 或文件已消失）：登记 token，下次 acquire 读到同一 token 时重试清理。
+    pendingReleaseTokens.set(lock.lockFile, lock.token);
+    return false;
+  }
+  if (info?.token !== lock.token) return false;
+  try {
+    nodeFs.rmSync(lock.lockFile, { force: true });
+    pendingReleaseTokens.delete(lock.lockFile);
+    return true;
+  } catch {
+    pendingReleaseTokens.set(lock.lockFile, lock.token);
+    return false;
+  }
 }
 
 /** 默认 fs port（可注入 —— 测试用假 port 断言写序，不碰真实磁盘）。 */
@@ -935,7 +1147,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       Object.assign(graph, normalized);
       invalidateGraphCaches(graph);
       gst.loadedScalarJson = scalarSnapshot(graph);
-      clearDirty(graph);
+      clearDirty(graph, { commit: false });
       // 恢复后强制全量提交，dirty 只用于失败时仍保留本地变更的语义。
       for (const id of mappedDirtyNodes) if (graph.nodes?.[id]) markNodeDirty(graph, id);
       for (const id of mappedDirtyEdges) if (graph.edges?.[id]) markEdgeDirty(graph, id);
@@ -992,7 +1204,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
    * 对常驻图尝试重新读取 delta 并合并（不替换图对象）；失败时保持原图与不可读标记。
    * 供引擎在 delta 之前读失败、后续再次访问图/欠账扫描时恢复。
    */
-  function retryDeltaRecovery({ id } = {}, graph) {
+  function retryDeltaRecoveryUnlocked({ id } = {}, graph) {
     const key = String(id ?? "session");
     const st = graphRecovery.get(graph);
     if (st?.deltaUnreadable !== true) return { ok: true, recovered: false };
@@ -1011,11 +1223,34 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
     return { ...recovery, ok: true, recovered: true };
   }
 
+  function retryDeltaRecovery(params = {}, graph) {
+    if (graphRecovery.get(graph)?.deltaUnreadable !== true) return { ok: true, recovered: false };
+    const key = String(params?.id ?? "session");
+    const lock = acquireGraphLock(sessionPaths(root, key).dir);
+    if (!lock.ok) return { ok: false, error: lock.error, dirtyKept: true };
+    try {
+      return retryDeltaRecoveryUnlocked(params, graph);
+    } finally {
+      releaseGraphLock(lock);
+    }
+  }
+
   /**
    * 落盘（三层树 + 增量帧）。写序见 `_ORDER`。
    * @returns {{ok:true, baseHash, wroteBaseline:boolean, wroteDelta:boolean} | {ok:false, error:string, dirtyKept:true}}
    */
-  function flush({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false, toolHint = "" } = {}) {
+  function flush(params = {}, graph, options = {}) {
+    const key = String(params?.id ?? "session");
+    const lock = acquireGraphLock(sessionPaths(root, key).dir);
+    if (!lock.ok) return { ok: false, error: lock.error, dirtyKept: true };
+    try {
+      return flushUnlocked(params, graph, options);
+    } finally {
+      releaseGraphLock(lock);
+    }
+  }
+
+  function flushUnlocked({ id, cwd } = {}, graph, { tree = false, full = false, closeout = false, repaired = false, incomplete = false, toolHint = "" } = {}) {
     const key = String(id ?? "session");
     const p = sessionPaths(root, key);
     let wroteBaseline = false;
@@ -1133,6 +1368,8 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       }
 
       const dirty = peekDirty(graph);
+      const scalarChanged = hasScalarChanges(graph);
+      const edgeDocNodes = dirtyNodeDocIds(graph);
       const firstWrite = !treeWritten.has(key);
 
       // ── index.md ──────────────────────────────────────────────
@@ -1168,7 +1405,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
       } else if (tree || closeout || pending.size > 0) {
         // closeout 后会话静止：pending 与本轮 dirty 都必须当次写出；普通 full 仍走原来的节流。
         port.mkdirSync(p.nodesDir, { recursive: true });
-        const writeSet = new Set([...pending, ...dirty.nodes]);
+        const writeSet = new Set([...pending, ...dirty.nodes, ...edgeDocNodes]);
         for (const nodeId of writeSet) {
           if (!graph.nodes[nodeId]) continue;
           port.writeFileSync(nodePath.join(p.nodesDir, `${nodeId}.md`), renderNodeMd(graph, nodeId), "utf8");
@@ -1186,6 +1423,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         step("nodes");
       } else {
         for (const nodeId of dirty.nodes) pending.add(nodeId);
+        for (const nodeId of edgeDocNodes) if (graph.nodes?.[nodeId]) pending.add(nodeId);
       }
 
       // ── graph.json + delta（提交点 = rename）──────────────────
@@ -1203,7 +1441,7 @@ export function createPersistStore({ port = createFsPort(), root = "", onWarn = 
         const compactLimit = Math.max(DELTA_COMPACT_MIN, Math.floor(baseBytes * DELTA_COMPACT_RATIO));
         if (mustFull || deltaBytes > compactLimit) {
           replaceBaseline();
-        } else if (!dirty.empty) {
+        } else if (!dirty.empty || scalarChanged) {
           try {
             port.appendFileSync(p.deltaFile, encodeDeltaFrame(base, deltaFromDirty(graph, dirty)), "utf8");
           } catch (appendError) {
