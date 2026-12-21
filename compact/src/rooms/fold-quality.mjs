@@ -311,6 +311,28 @@ export function sanitizeSummaryIds(text, graph, range) {
     uriRe.lastIndex = Math.max(matchIndex + 1, actualUrlEnd);
     uriMatch = uriRe.exec(src);
   }
+  // 相对/绝对文件路径与带扩展名的文件名是技术工件，里面的 n123/e456 不是独立图编号。
+  const pathRe = /(?<![A-Za-z0-9_./\\-])(?:(?:[A-Za-z]:)?[\\/](?:[\w@+%~-]+[\\/])*[\w@+%~-]+(?::\d+(?::\d+)?)?|(?:[\w@+%~-]+[\\/])+[\w@+%~-]+(?::\d+(?::\d+)?)?)/g;
+  const fileRe = /(?<![A-Za-z0-9_./\\-])[\w@+%~-]+(?:\.[\w@+%~-]+)+(?![A-Za-z0-9_])/g;
+  for (const re of [pathRe, fileRe]) {
+    for (const match of src.matchAll(re)) {
+      // `e107/e113`、`n1/e20` 这类纯图编号用斜杠连接时是摘要引用（offline-fold 允许的写法），
+      // 不是文件路径：不能整段保护，否则其中不存在的编号会被漏清洗。真实路径含目录名/扩展名，不匹配此形状。
+      if (re === pathRe && /^[en][0-9]{1,4}(?:\/[en][0-9]{1,4})+$/.test(match[0])) {
+        // 只有独立引用（前后都不是 `/` `\` `.`）才排除；`e20/e9999.js` / `e20/e9999/x` 是真实路径的
+        // 前缀，必须继续保护（r3-01：否则 pathRe 只护到 e20/e9999 外，或漏护后被清洗成 e20/e?.js）。
+        const before = match.index > 0 ? src[match.index - 1] : "";
+        const end = match.index + match[0].length;
+        // 必须看匹配后的多个字符才能识别扩展名：tail=".js" 是路径一部分，tail=". " 是句末句号（w4-00）。
+        const tail = src.slice(end, end + 2);
+        // 只有仍是路径的一部分才保护：前接 `\` `/`，或后接 `/` `\` 或真正的扩展名（`.` + 字母数字）；
+        // 句末英文句号 `e20/e9999.` 不是文件扩展名，未知编号必须继续被清洗（w4-00）。
+        const joinedByPath = /[\/\\]/.test(before) || /^[\/\\]/.test(tail) || /^\.[A-Za-z0-9_-]/.test(tail);
+        if (!joinedByPath) continue;
+      }
+      if (match[0].length > 0) protectedRanges.push([match.index, match.index + match[0].length]);
+    }
+  }
   const isProtected = (offset, length) => protectedRanges.some(([a, b]) => offset >= a && offset + length <= b);
   const out = src.replace(/[en][0-9]{1,4}/g, (id, offset) => {
     if (isProtected(offset, id.length)) return id;

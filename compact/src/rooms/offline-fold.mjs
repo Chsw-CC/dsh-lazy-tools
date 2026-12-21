@@ -267,7 +267,8 @@ export function readDefaultModel(home, profile = "") {
   let provider = null;
   let model = null;
   const parseScalar = (raw) => {
-    const value = parseYamlScalar(String(raw ?? "").replace(/[ \t]*#.*$/, "").trim());
+    // 井号是否是注释由共享解析器按引号状态判断，不能提前截断引号内的 `#`（如 "tenant#blue"）。
+    const value = parseYamlScalar(String(raw ?? "").trim());
     return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
   };
   const scalars = createBlockScalarTracker();
@@ -1622,7 +1623,7 @@ export async function runOfflineFold({
     // ★ C587（审核发现）：这里原来传的是 `.length`（数字）⇒ 走 `*0.6` 的退化分支，
     //   C582 的"中文 0.6 / 英文 0.3"**在生产里根本没生效**（只有脚本那条路生效）。
     // ★ C595（真机 2026-11-04 22:1x）：**预算越大，慢模型越跑不完**。
-    //   默认模型换成 `kimi-k3.1-pro` 后实测：8,192 预算 ≈ 169 秒/段；若按 C582 的语言估算
+    //   默认模型换成实测较慢的模型后：8,192 预算 ≈ 169 秒/段；若按 C582 的语言估算
     //   放到 16,384，生成时间翻倍 ⇒ 撞上 C590 的 240 秒截止 ⇒ **每次都判 deadline、一段都不折**。
     //   摘要本身受 `suggestedLength` 约束（真机 8.8k 字符已够），没必要为了"给足"而让它慢一倍。
     const budgetCap = Math.max(1024, Math.min(HARD_MAX_TOKENS, Number(maxTokensCap) || 8_192));

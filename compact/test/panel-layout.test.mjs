@@ -196,6 +196,7 @@ function fixture(overrides = {}) {
     latest: {
       session: "session-panel-layout",
       totalAfter: 76543,
+      windowTokens: 128000,
       foldCount: 5,
       failures: 2,
       resolvedFailures: 1,
@@ -798,19 +799,26 @@ export const tests = {
     panel.runtime.render(panel.T.Page);
     t.eq(switches()[0].props["aria-checked"], "true", "空格键也能切回");
 
-    // ── 窗口占用条：分子来自 latest.totalAfter，分母来自宿主模型目录 ──
-    //   ⚠ 模型目录是 Page 的**独立 state**（panelRenderer 第 5 个参数），
-    //     不会从 state.models 自动灌进去 —— 不显式传就永远没有目录，占用条也不会画。
+    // ── 窗口占用条：分子来自 latest.totalAfter，分母来自该次折叠记录的 windowTokens ──
     const catalog = fixture().models;
     const withCatalog = panelRenderer(fixture(), SOURCE, null, null, catalog);
     const barsIn = (renderer) => findAll(renderer.runtime.tree(), (node) => node.props?.["data-window-occupancy"] !== undefined);
     const bars = () => barsIn(withCatalog);
-    t.eq(bars().length, 1, "有 totalAfter + 有目录时必须画占用条");
-    t.eq(bars()[0].props["data-window-occupancy"], "0.598", "占用率 = 76543 / 128000");
+    t.eq(bars().length, 1, "有 totalAfter + 有折叠窗口记录时必须画占用条");
+    t.eq(bars()[0].props["data-window-occupancy"], "0.598", "占用率 = 76543 / 128000（折叠记录的窗口）");
     t.includes(bars()[0].props["aria-label"], "59.8%", "读屏文案带百分比");
+    // 摘要模型草稿/目录换成别的窗口，不得改变历史占用的分母
+    const otherCatalog = { providers: [{ provider: "other", name: "Other", models: [{ id: "other-512k", name: "Other", contextWindow: 512000 }] }] };
+    const withDraft = panelRenderer(fixture(), SOURCE, { summarizationProvider: "other", summarizationModel: "other-512k" }, null, otherCatalog);
+    t.eq(barsIn(withDraft).length, 1, "改未保存的摘要模型后占用条仍在");
+    t.eq(barsIn(withDraft)[0].props["data-window-occupancy"], "0.598", "分母不随摘要模型草稿/目录变化");
+    // 旧数据没有绑定窗口（lastFold.windowTokens 也没有）⇒ 隐藏，不改用目录里别的模型窗口
+    const noWindow = fixture();
+    noWindow.latest = { ...noWindow.latest, windowTokens: null, lastFold: { shadowedTokens: 20000, seqStart: 401, seqEnd: 480 } };
+    t.eq(barsIn(panelRenderer(noWindow, SOURCE, null, null, catalog)).length, 0, "缺折叠窗口记录就隐藏占用条");
     // 目录为空 ⇒ 不画（绝不退回写死的窗口大小）
     const noCatalog = panelRenderer(fixture(), SOURCE, null, null, { providers: [] });
-    t.eq(barsIn(noCatalog).length, 0, "拿不到窗口就不画占用条");
+    t.eq(barsIn(noCatalog).length, 1, "占用条不再依赖摘要模型目录");
     // 没有 totalAfter ⇒ 也不画
     const noUsage = panelRenderer(fixture({ latest: null }), SOURCE, null, null, catalog);
     t.eq(barsIn(noUsage).length, 0, "没有 fold 记录就不画占用条");
@@ -858,5 +866,32 @@ export const tests = {
     t.eq(thresholdRow.props["data-field-dirty"], "true", "普通字段恢复为默认值后如实标脏");
     const thresholdSelect = findAll(thresholdRow, (node) => node.type === "select")[0];
     t.eq(thresholdSelect.props.value, "0.45", "普通字段确实恢复到 defaults 中的值");
+  },
+  "⑨ finding25 有 provider 但零有效模型时必须退回自由文本输入，不得渲染空选择器"(t) {
+    const shellModels = { providers: [{ provider: "empty", name: "Empty", models: [{ id: "broken-without-context", name: "", contextWindow: null }] }] };
+    const emptyModels = { providers: [{ provider: "empty", name: "Empty", models: [] }] };
+    const fieldRows = (models) => {
+      const state = fixture();
+      const panel = panelRenderer(state, SOURCE, null, null, models);
+      clickTab(panel, "config");
+      return {
+        panel,
+        rows: () => findAll(panel.runtime.tree(), (node) => node.props?.["data-field-key"] !== undefined),
+      };
+    };
+    const pickerRow = fieldRows(shellModels);
+    const providerPickerRow = pickerRow.rows().find((row) => row.props["data-field-key"] === "summarizationProvider");
+    t.eq(findAll(providerPickerRow, (node) => node.props?.["aria-haspopup"] === "listbox").length, 1, "有有效模型时显示自绘选择器");
+    t.eq(findAll(providerPickerRow, (node) => node.type === "input").length, 0, "有有效模型时不显示自由文本输入");
+
+    const emptyRow = fieldRows(emptyModels);
+    for (const key of ["summarizationProvider", "summarizationModel"]) {
+      const row = emptyRow.rows().find((item) => item.props["data-field-key"] === key);
+      const inputs = findAll(row, (node) => node.type === "input");
+      t.eq(inputs.length, 1, `${key}：零有效模型时必须有自由文本输入`);
+      t.eq(inputs[0].props.type, "text", `${key}：自由文本输入是 text`);
+      t.eq(findAll(row, (node) => node.props?.["aria-haspopup"] === "listbox").length, 0, `${key}：不得渲染只剩分组标题的空选择器`);
+      t.includes(textOf(row), "可手填", `${key}：提示必须与真实可手填一致`);
+    }
   },
 };

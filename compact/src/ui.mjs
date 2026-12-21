@@ -58,7 +58,7 @@ import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 // ★ A2-1（2026-10-30）：preset 块格式的唯一定义在 R13 的 preset-format 子房间（src/rooms/）。
 //   旧写法 import "../scripts/install.mjs" 是本仓库唯一的反向依赖（R-A 红点）。
-import { countResolvedFailures, isTruncatedFinish } from "./rooms/kifu-model.mjs";
+import { applyDelta, countResolvedFailures, decodeDeltaFrames, fromJSON, isTruncatedFinish, sha } from "./rooms/kifu-model.mjs";
 import { bundlesStateFromPackage, isSafeProfileName, readProfileBundlesState, readProfilePackageState, readTextOrNull, resolveProfileName } from "./rooms/profile-io.mjs";
 import { repoVersion, repoBuildId, processIsAlive } from "./rooms/build-stamp.mjs";
 import { parseEngineBlock, patchEngineBlockConfigRaw, replaceEngineBlockRaw, ENTRY_ID, PKG_NAME } from "./rooms/preset-format.mjs";
@@ -372,7 +372,18 @@ export function collectGraphFiles(home = resolveHome()) {
     // throwIfNoEntry:false 比 existsSync+statSync 少一次系统调用（这条在 133 个会话上是真金白银）
     const stat = nodeFs.statSync(file, { throwIfNoEntry: false });
     if (stat === undefined) continue;
-    files.push({ dir: entry.name, file, mtimeMs: stat.mtimeMs, size: stat.size });
+    // 增量文件也是当前图的一部分：它的变化必须让摘要缓存失效。
+    const deltaFile = `${file}.delta.jsonl`;
+    const deltaStat = nodeFs.statSync(deltaFile, { throwIfNoEntry: false });
+    files.push({
+      dir: entry.name,
+      file,
+      deltaFile,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      deltaMtimeMs: deltaStat === undefined ? null : deltaStat.mtimeMs,
+      deltaSize: deltaStat === undefined ? null : deltaStat.size,
+    });
   }
   return { root, files };
 }
@@ -397,7 +408,16 @@ const LIST_DEBTS_CACHE = new Map();
 /** 每个文件的聚合摘要缓存（key = 绝对路径 + mtimeMs + size）。 */
 function graphSummary(entry, cacheMax = GRAPH_CACHE_MAX) {
   const cached = GRAPH_CACHE.get(entry.file);
-  if (cached !== undefined && cached.mtimeMs === entry.mtimeMs && cached.size === entry.size) {
+  const deltaFile = entry.deltaFile ?? `${entry.file}.delta.jsonl`;
+  const deltaMtimeMs = entry.deltaMtimeMs ?? null;
+  const deltaSize = entry.deltaSize ?? null;
+  if (
+    cached !== undefined &&
+    cached.mtimeMs === entry.mtimeMs &&
+    cached.size === entry.size &&
+    cached.deltaMtimeMs === deltaMtimeMs &&
+    cached.deltaSize === deltaSize
+  ) {
     // 小扫描保留原始调用；只有大工作集需要显式容量（C282 的静态接线守卫也锁定这一分支）。
     if (cacheMax === GRAPH_CACHE_MAX) lruSet(GRAPH_CACHE, entry.file, cached);
     else lruSet(GRAPH_CACHE, entry.file, cached, cacheMax);
@@ -405,7 +425,27 @@ function graphSummary(entry, cacheMax = GRAPH_CACHE_MAX) {
   }
   let summary = null;
   try {
-    const g = JSON.parse(nodeFs.readFileSync(entry.file, "utf8"));
+    // graph.json 只是上一回合的基线：必须像持久层 load 一样按基线哈希重放 delta 帧。
+    // 这里用只读的同一套解码器（不隔离/不改写磁盘），面板刷新不能修改棋谱文件。
+    const text = nodeFs.readFileSync(entry.file, "utf8");
+    const raw = JSON.parse(text);
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("graph: invalid root");
+    // 旧图/测试夹具可能只有摘要需要的字段：补齐持久层加载边界要求的最小形状，再交给同一套 fromJSON。
+    if (raw.version === undefined) raw.version = 1;
+    if (raw.nodes === null || typeof raw.nodes !== "object") raw.nodes = {};
+    if (raw.edges === null || typeof raw.edges !== "object") raw.edges = {};
+    if (!Array.isArray(raw.order)) raw.order = Object.keys(raw.nodes);
+    const g = fromJSON(JSON.stringify(raw));
+    let deltaText = null;
+    try {
+      deltaText = nodeFs.readFileSync(deltaFile, "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    if (deltaText !== null && deltaText !== "") {
+      const decoded = decodeDeltaFrames(deltaText, sha(text).slice(0, 16));
+      for (const frame of decoded.frames) applyDelta(g, frame);
+    }
     summary = {
       foldMarks: g.foldMarks ?? [],
       foldCount: g.foldCount ?? 0,
@@ -422,7 +462,7 @@ function graphSummary(entry, cacheMax = GRAPH_CACHE_MAX) {
   } catch {
     summary = null; // 坏图：缓存「坏」这个事实，别每次重读
   }
-  const row = { mtimeMs: entry.mtimeMs, size: entry.size, summary };
+  const row = { mtimeMs: entry.mtimeMs, size: entry.size, deltaMtimeMs, deltaSize, summary };
   lruSet(GRAPH_CACHE, entry.file, row, cacheMax);
   return row;
 }
@@ -443,6 +483,18 @@ export function latestGraphFrom(scan) {
   if (best === null) return null;
   const summary = graphSummary(best, cacheMax).summary;
   if (summary === null) return null;
+  // 占用条的分母只看「产出 lastFoldTotalTokens 那次折叠」记录的模型窗口；
+  // 摘要模型草稿/目录里别的模型窗口不能替它作分母。
+  const measuredWindowTokens = (() => {
+    const total = summary.lastFoldTotalTokens;
+    if (!Number.isFinite(total)) return null;
+    for (let i = summary.foldMarks.length - 1; i >= 0; i -= 1) {
+      const mark = summary.foldMarks[i];
+      if (mark?.totalAfter !== total) continue;
+      if (typeof mark.windowTokens === "number" && Number.isFinite(mark.windowTokens) && mark.windowTokens > 0) return mark.windowTokens;
+    }
+    return null;
+  })();
   return {
     session: best.dir,
     updatedAt: best.mtimeMs,
@@ -455,6 +507,7 @@ export function latestGraphFrom(scan) {
     resolvedFailures: summary.resolvedFailures ?? 0,
     nodes: summary.nodes,
     edges: summary.edges,
+    windowTokens: measuredWindowTokens,
   };
 }
 
@@ -597,8 +650,9 @@ export const MODEL_PRICES_USD_PER_MTOK = Object.freeze({
  */
 export function priceForModel(model, { at = null } = {}) {
   const key = String(model ?? "").trim().toLowerCase();
-  const base = key.includes("pro") ? MODEL_PRICES_USD_PER_MTOK["deepseek-v4-pro"] : PRICE_USD_PER_MTOK;
-  const matched = key.includes("pro") || key.includes("flash");
+  // 只认价表里的确切模型 id；不能用名称子串（"gpt-4o-pro"/"myflash" 不是同一个模型）。
+  const matched = Object.prototype.hasOwnProperty.call(MODEL_PRICES_USD_PER_MTOK, key);
+  const base = matched ? MODEL_PRICES_USD_PER_MTOK[key] : PRICE_USD_PER_MTOK;
   // ★ C452：峰时价 = 低谷价 × 2（官方原文）。
   //   **不传 `at` = 按低谷算（下限），而不是按"现在"** —— 否则同一份 usage 的结果会在一天里翻倍，
   //   历史数字、单测、落盘文档全都会跟着漂（这是比"少算"更糟的一类问题）。
@@ -661,7 +715,9 @@ export function todayAggregateFrom(scan) {
         // ★ C453：**按这次折叠发生的时刻计价**。C452 把峰谷两档补上了，但如果这里不传时刻，
         //   每一次折叠都会被按低谷价算 —— 白天干活时面板就系统性**低报一倍**。
         //   `foldMark.at` 本来就有，只是以前没人用它定价。
-        const cost = estimateFoldCostUsd(mark?.usage, mark?.usage?.model, { at: mark?.at ?? null });
+        const explicitModel = typeof mark?.usage?.model === "string" ? mark.usage.model.trim() : "";
+        const priceKnown = explicitModel === "" || priceForModel(explicitModel, { at: mark?.at ?? null }).matched === true;
+        const cost = priceKnown ? estimateFoldCostUsd(mark?.usage, mark?.usage?.model, { at: mark?.at ?? null }) : null;
         if (cost !== null) {
           costUsd += cost;
           costKnown += 1;
@@ -3235,7 +3291,9 @@ function applyInner(ctx) {
           //   面板「补做收尾」就会列 0 条（看着像没欠账，其实扫错了目录）。
           const configuredGraphDir = (() => {
             try {
-              return String(bridge?.chess?.graphDir ?? "");
+              // 独立桥只公开最新引擎实例 latest（及其方法）；graphDir 也可由桥显式转发。
+              const owner = bridge?.latest ?? null;
+              return String(owner?.chess?.graphDir ?? bridge?.graphDir ?? bridge?.chess?.graphDir ?? "");
             } catch {
               return "";
             }

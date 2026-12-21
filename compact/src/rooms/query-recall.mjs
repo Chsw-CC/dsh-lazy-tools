@@ -14,7 +14,7 @@
  * 边界（红线，任何一条破了就不要这个功能）：
  *   · 纯函数：无 I/O、无模型、无宿主依赖、**无模块级可变状态 / 常驻缓存**；
  *   · 只读 `graph.edges`，复用 `parseTouchedFileAction`（touched-files）与 `evidenceSpan`（kifu-model）
- *     这两处既有的机械解析，不另写一份「路径到底怎么解析」；
+ *     这两处既有的机械解析（结构化 touchedPaths 优先、旧图回退 action），不另写一份「路径到底怎么解析」；
  *   · 只陈述已有事实，不写「下一步应该…」这类行为指导；
  *   · 默认不接生产路径（本文件只导出三个纯函数，由上层决定何时调用）。
  *
@@ -25,7 +25,7 @@
  */
 
 import { evidenceSpan } from "./kifu-model.mjs";
-import { parseTouchedFileAction } from "./touched-files.mjs";
+import { parseTouchedFileAction, touchedFilePathsOf } from "./touched-files.mjs";
 
 /** 渲染段的标题（有内容时 text 必须以此开头；空集时 text 为 ""，不输出空标题）。 */
 export const QUERY_RECALL_HEADER = "## 当前问题相关证据（机械召回）";
@@ -568,7 +568,7 @@ function offerTopK(heap, row, limit) {
  * 规则（顺序即契约）：
  *   1. 只读 `graph.edges`；每条边先取 `evidenceSpan` —— 没有 seq 的边**无法给出处**，不进结果
  *      （但仍计入 `stats.scannedEdges`，账必须真实）；
- *   2. 路径优先复用 `parseTouchedFileAction(edge.action)`；锚点与边路径规范化后比：
+ *   2. 路径优先复用 `touchedFilePathsOf(edge)`（结构化 touchedPaths 优先、旧图回退 action 且拒绝截断前缀）；锚点与边路径规范化后比：
  *      完整路径（100）> 仓库相对后缀（80）> 反引号 basename（60）；
  *   3. 符号在边的既有字符串字段（action / intent / sig / text / verify.summary / errorSnippet / result）
  *      里做**精确边界**匹配（40）—— `render` 不命中 `renderer`；
@@ -620,12 +620,14 @@ export function collectQueryRecall(graph, queryText, options = {}) {
     // 只有查询里**真的有路径锚点**时才解析 action（符号查询不必为 10k 条边白跑一遍解析器）。
     if (normalizedPaths.length > 0) {
       const rawAction = edge.action;
-      // ★ 廉价预筛（M-3 收尾）：解析器只认 `file_path=` / `path=` 两种键，没有这两者必然返回 null。
-      //   真实图里大半边是 bash/网络工具，先做两次 indexOf 就省掉它们整段正则解析。
-      if (typeof rawAction === "string" && (rawAction.includes("file_path=") || rawAction.includes("path="))) {
-        const edgePathRaw = parseTouchedFileAction(rawAction);
-        const edgePath = edgePathRaw === null ? "" : normalizeQueryPath(edgePathRaw);
-        if (edgePath !== "") {
+      // ★ 优先读 keeper 保存的完整结构化路径（touchedPaths）；只有旧图没有该字段才回退解析 action。
+      //   廉价预筛（M-3 收尾）：旧图解析器只认 `file_path=` / `path=` 两种键；真实图里大半边是
+      //   bash/网络工具，先做两次 indexOf 就省掉整段正则解析。
+      const structured = Array.isArray(edge.touchedPaths);
+      if (structured || (typeof rawAction === "string" && (rawAction.includes("file_path=") || rawAction.includes("path=")))) {
+        for (const edgePathRaw of touchedFilePathsOf(edge)) {
+          const edgePath = normalizeQueryPath(edgePathRaw);
+          if (edgePath === "") continue;
           for (const pair of normalizedPaths) {
             const score = matchPathScore(pair.normalized, edgePath, windowsSemantics);
             if (score > 0 && (bestPath === null || score > bestPath.score)) {

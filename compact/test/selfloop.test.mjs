@@ -104,7 +104,7 @@ export const tests = {
     w.touch(["D:/proj/b.txt", "D:/proj/c.txt"]);
     if (w.size !== 3) throw new Error(`数组入参应加 2 条，实际 size=${w.size}`);
     w.touch("x");
-    if (w.size !== 3) throw new Error("单字符应被丢弃（旧数据里的脏元素）");
+    if (w.size !== 4) throw new Error(`合法单字符文件名必须保留，size=${w.size}`);
   },
 
   "worldstate.hash：不同路径集合必须给出不同哈希"() {

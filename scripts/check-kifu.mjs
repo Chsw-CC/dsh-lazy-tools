@@ -1,6 +1,6 @@
 // Real Cordis Loader, DSH registry, preset lifecycle and both compaction services.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,7 +12,8 @@ import { ToolsService } from '@deepseek-ai/dsh-tools'
 import { createScope } from '@deepseek-ai/dsh-scope'
 const { withKifu } = await import(new URL('./kifu.js', import.meta.resolve('@chsw/dsh-lazy-tools')))
 
-const home = mkdtempSync(join(tmpdir(), 'lazy-kifu-'))
+// Resolve symlinked temp aliases first: readKifuLibrary refuses paths that differ from realpath.
+const home = mkdtempSync(join(realpathSync(tmpdir()), 'lazy-kifu-'))
 process.env.DSH_HOME = home
 process.env.DSH_GOKIFU_NO_HEAL = '1'
 const root = new Context()

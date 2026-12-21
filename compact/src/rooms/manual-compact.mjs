@@ -41,7 +41,7 @@ const HINTS = Object.freeze({
   "busy-lock": "另一次压缩正在进行（compaction lock 已激活）——等它结束（或先中断那次压缩）再重试。",
   cancelled: "这次手动压缩被取消了（signal abort）——重试即可；若反复被取消，检查上层是否在中断它。",
   summary: "摘要阶段失败或摘要没有变小——检查摘要模型是否可用、这段历史是否还有可压空间。",
-  persistence: "提交后的落盘 flush 失败（durability checkpoint）——检查磁盘/权限；历史未被缩短，可重试。",
+  persistence: "压缩已提交到会话，但落盘 flush 失败（durability checkpoint）——持久化未确认。检查磁盘/权限，并核对当前历史状态后再决定是否重试。",
   commit: "提交阶段失败（compaction/end 写入失败）——历史未被缩短，可重试；反复失败请带原始错误报障。",
   changed: "压缩期间历史被改动了（SurfaceChangedError）——先停掉其它写入（别的 agent/工具），再重试。",
   receiver:

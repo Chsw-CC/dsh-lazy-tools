@@ -79,6 +79,64 @@ export function parseTouchedFileAction(action) {
   return rest === "" ? null : rest.slice(0, MAX_PATH_CHARS);
 }
 
+/** 结构化字段里可安全写进摘要的路径（与 keeper.isFilePath 同口径；不截断成另一个文件名）。 */
+function isStructuredPath(value) {
+  return typeof value === "string" && value.trim() !== "" && value.length <= 4096 &&
+    !/[\0\r\n]/.test(value) && !/^[a-z][a-z\d+.-]+:\/\//i.test(value);
+}
+
+/**
+ * 旧图（没有 touchedPaths）才回退解析 action；可能被展示摘要截断的 action 一律不认，
+ * 避免把前缀当完整文件名写进「机械保留」摘要。
+ */
+function completeLegacyPath(action) {
+  const raw = String(action ?? "").trim();
+  const head = /^([A-Za-z0-9_-]+)\(/.exec(raw);
+  if (head === null || !FILE_TOOLS.has(head[1])) return null;
+  const body = raw.slice(head[0].length).replace(/\s+/g, " ");
+  // 找到路径键与它后面的文本：若路径之后还有下一个 `key=`，路径已被分隔符终止，即使后面的
+  // content 被 actionSummary(200)/kifu-model(240) 截断，路径本身仍完整（Q1-18 的合法长 action）。
+  let keyAt = -1;
+  let keyLen = 0;
+  for (const key of PATH_KEYS) {
+    const m = new RegExp(`(?:^|\\s)${key}=`).exec(body);
+    if (m !== null && (keyAt < 0 || m.index < keyAt)) { keyAt = m.index; keyLen = m[0].length; }
+  }
+  if (keyAt < 0) return null;
+  const rest = body.slice(keyAt + keyLen);
+  const terminated = NEXT_ARG_RE.test(rest);
+  if (!terminated) {
+    // 路径是最后一个参数：没有闭合括号、body 达 actionSummary 的 200 上限、或 action 达
+    // kifu-model 的 240 上限时都可能是被截断的前缀，无法确认完整性 ⇒ 不认。
+    const closed = raw.endsWith(")");
+    const bodyChars = closed ? body.length - 1 : body.length;
+    if (!closed || bodyChars >= 200 || raw.length >= 240) return null;
+  }
+  const path = parseTouchedFileAction(raw);
+  if (path === null || path.length >= MAX_PATH_CHARS) return null;
+  return path;
+}
+
+/**
+ * 一条边涉及的完整文件路径：优先结构化 `touchedPaths`（keeper 原样保存），
+ * 只有旧图缺该字段时才回退解析 action。
+ * @param {object} edge
+ * @returns {string[]}
+ */
+export function touchedFilePathsOf(edge) {
+  if (edge === null || typeof edge !== "object") return [];
+  if (Object.hasOwn(edge, "touchedPaths")) {
+    if (!Array.isArray(edge.touchedPaths)) return [];
+    const out = [];
+    for (const path of edge.touchedPaths) {
+      if (isStructuredPath(path) && !out.includes(path)) out.push(path);
+    }
+    return out;
+  }
+  const legacy = completeLegacyPath(edge.action);
+  return legacy === null ? [] : [legacy];
+}
+
 /** 边的 evidence 区间；支持数字与 `{start,end}`（旧图/测试夹具两种形态都出现过）。 */
 
 /**
@@ -107,9 +165,7 @@ export function extractTouchedFiles(graph, { range = null, limit = 5 } = {}) {
     const span = evidenceSpan(edge);
     if (span === null) continue;
     if (lo !== null && hi !== null && !(span.end >= lo && span.start <= hi)) continue;
-    const path = parseTouchedFileAction(edge.action);
-    if (path === null) continue;
-    rows.push({ path, seqStart: span.start, seqEnd: span.end, index });
+    for (const path of touchedFilePathsOf(edge)) rows.push({ path, seqStart: span.start, seqEnd: span.end, index });
   }
   rows.sort((a, b) => b.seqEnd - a.seqEnd || b.index - a.index);
   const seen = new Set();

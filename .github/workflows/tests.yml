@@ -15,7 +15,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  # A reusable-workflow call keeps the caller's github.workflow and github.ref, so
+  # two release runs dispatched from main would otherwise share this group and
+  # cancel each other's tests. Add the checked-out commit and caller tag when present.
+  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref }}-${{ github.event.release.tag_name || github.event.inputs.tag }}
   cancel-in-progress: true
 
 jobs:

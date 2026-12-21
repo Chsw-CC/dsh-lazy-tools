@@ -289,7 +289,7 @@ function numberOrUndefined(value) {
  *   · 枚举键：不在枚举里 ⇒ 默认值；
  *   · 布尔键：`!== false` 语义（不是严格 boolean）；
  *   · `retainTokens`：**没有默认** —— 未提供就是 `undefined`（不是 0）；
- *   · 末尾修正：`retainRatio >= thresholdRatio` ⇒ 压到 `max(0.05, thresholdRatio − 0.05)`。
+ *   · 末尾修正：`retainRatio >= thresholdRatio` ⇒ 压到 `max(0, min(thresholdRatio − 0.05, thresholdRatio − 1e-6))`（始终严格小于阈值）。
  *
  * @param {Record<string, any>} raw
  * @returns {Record<string, any>} 19 个键（不含 `onLedgerBudget` —— 那是 engine 的注入位）
@@ -336,7 +336,7 @@ export function resolveConfig(raw = {}) {
     queryRecall: c.queryRecall === true,
   };
   // 与 A2-4 之前 engine.mjs 的结尾修正逐字相同：保留尾部不得 ≥ 触发阈值。
-  if (out.retainRatio >= out.thresholdRatio) out.retainRatio = Math.max(0.05, Math.min(out.thresholdRatio - 0.05, out.thresholdRatio - 1e-6));
+  if (out.retainRatio >= out.thresholdRatio) out.retainRatio = Math.max(0, Math.min(out.thresholdRatio - 0.05, out.thresholdRatio - 1e-6));
   return out;
 }
 
@@ -396,7 +396,7 @@ export function describeConfig(presetConfig = {}) {
     origins[key] = valid ? "preset" : "sanitized";
   }
   if (typeof effective.retainRatio === "number" && typeof effective.thresholdRatio === "number" && effective.retainRatio >= effective.thresholdRatio) {
-    effective.retainRatio = Math.max(0.05, Math.min(effective.thresholdRatio - 0.05, effective.thresholdRatio - 1e-6));
+    effective.retainRatio = Math.max(0, Math.min(effective.thresholdRatio - 0.05, effective.thresholdRatio - 1e-6));
     origins.retainRatio = "adjusted";
   }
   const unconfiguredKeys = Object.keys(defaults)

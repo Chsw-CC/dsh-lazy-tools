@@ -1176,8 +1176,8 @@ const h = React.createElement;
 
     function Field(props) {
       const { field, value, onChange, models, providerValue, gridStyle, dirty } = props;
-      const groups = modelGroups(models);
-      const hasCatalog = groups.length > 0;
+      // 有分组但零有效模型时也要退回自由文本（不能给空弹层）。
+      const hasCatalog = modelsAvailable(models);
       const readOnly = field.readOnly === true;
       let control;
 
@@ -1659,12 +1659,18 @@ const h = React.createElement;
       /**
        * 窗口占用条（design/css/gokifu.css:462 的 `.gk-bar`）。
        *
-       * **分母只认宿主的模型目录**（`contextWindow`）：拿不到就不画，绝不退回 100 万这种猜出来的窗口
-       * （`test/ui-layout.test.mjs:189-190` 明确禁止写死）。分子是上一次折叠后的上下文总量
+       * **分母只认产出 `latest.totalAfter` 那次折叠记录的模型窗口**（`latest.windowTokens`，
+       * 或旧数据里该折痕的 `windowTokens`）：拿不到就不画，绝不退回 100 万这种猜出来的窗口，
+       * 也不用摘要模型草稿/目录里别的模型的窗口。分子是上一次折叠后的上下文总量
        * （`latest.totalAfter`）—— 语义是「上次折叠之后上下文有多大」，不是实时占用。
        * 放在**已有的一行里**（不新增一行）：状态卡的几何被高度审计钉着，多一行会整体推高。
        */
-      const windowTokens = resolveWindowTokens(models, draft?.summarizationProvider, draft?.summarizationModel);
+      const windowTokens = (() => {
+        for (const candidate of [latest?.windowTokens, latest?.lastFold?.windowTokens]) {
+          if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return candidate;
+        }
+        return null;
+      })();
       const usedTokens = typeof latest?.totalAfter === "number" && Number.isFinite(latest.totalAfter) ? latest.totalAfter : null;
       const occupancy = usedTokens !== null && typeof windowTokens === "number" && windowTokens > 0 ? Math.min(1, Math.max(0, usedTokens / windowTokens)) : null;
       const statusCard = h("div", { key: "status", style: styles.card, "data-panel-level": "primary", "data-status-kind": status.kind },
@@ -1678,7 +1684,7 @@ const h = React.createElement;
             role: "img",
             "data-window-occupancy": String(Math.round(occupancy * 1000) / 1000),
             "aria-label": `上下文窗口占用 ${pct(occupancy)}（${fmt(usedTokens)} / ${fmt(windowTokens)} tok）`,
-            title: `上次折叠后 ${fmt(usedTokens)} tok / 模型窗口 ${fmt(windowTokens)} tok`,
+            title: `上次折叠后 ${fmt(usedTokens)} tok / 折叠时模型窗口 ${fmt(windowTokens)} tok`,
           }, h("span", { style: styles.barFill(occupancy) }))));
 
       /**

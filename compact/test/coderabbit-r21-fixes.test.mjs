@@ -48,7 +48,7 @@ tests["R21-02 恢复项缺 args 且无 readShaped 时禁用 GitHub 默认 GET �
   t.eq(resultKindForValueFacts(verdict, "github", undefined, false), "unverified", "readShaped=false 时禁止弱读回退");
   t.eq(resultKindForValueFacts(verdict, "github", { method: "GET" }), "weak", "现有显式 GET 支持保留");
   t.eq(resultKindForValueFacts(verdict, "github", { method: "POST" }), "unverified", "POST 不弱读");
-  t.eq(resultKindForValueFacts({ result: "unverified", weak: "read" }, "github", undefined, false), "read", "classify 自身 weak 仍优先");
+  t.eq(resultKindForValueFacts({ result: "unverified", weak: "read" }, "github", undefined, false), "weak", "classify 自身 weak 仍优先（统一映射为 weak）");
   t.eq(isKnownStopped("history-pending"), true, "history-pending 是登记的离线停止原因");
   t.eq(Object.keys(STOPPED_REASONS).includes("history-pending"), true, "协议表包含 history-pending");
 };
