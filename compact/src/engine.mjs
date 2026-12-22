@@ -3972,7 +3972,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               // ★ inline 复审（Major）：以 max-tokens 截断结束的在线段不能当“完成”去扣重做区间 / 推进头尾缺口。
               //   这里按段记录截断状态（与离线 isTruncatedFinish 同源正则，读本段 lastExternalFold 指纹），
               //   runChunkedCloseout 把它带进 covered，applyCloseoutOutcome 只用未截断段扣减。
-              const chunkTruncated = /^(?:max[-_]?tokens?|length)$/i.test(String(this.ledgerBudget?.lastExternalFold?.finishReason ?? ""));
+              // ★ inline 复审（Minor）：lastExternalFold 是共享账本槽，#recordExternalFold 每次成功
+              //   compactRegion 都覆盖它。若另一会话的提交恰好落在本段 regionWork resolve 与此处之间的
+              //   微任务窗口，直接读 finishReason 会拿到对方的值（完整段被误记截断、或截断段沿用错误核销）。
+              //   只在归属匹配（同 session + 同区间）时采用本段 finishReason；归属不匹配时保守视为截断，
+              //   保留重做责任——宁可重折，不可漏折。
+              const lefForTrunc = this.ledgerBudget?.lastExternalFold ?? null;
+              const lefIsOurs = lefForTrunc !== null && typeof lefForTrunc === "object"
+                && String(lefForTrunc.session ?? "") === String(foldSession?.id ?? "")
+                && Number(lefForTrunc.seqStart) === Number(start)
+                && Number(lefForTrunc.seqEnd) === Number(end);
+              const chunkTruncated = !lefIsOurs || /^(?:max[-_]?tokens?|length)$/i.test(String(lefForTrunc?.finishReason ?? ""));
               const withTrunc = out !== null && typeof out === "object" ? { ...out, chunkTruncated } : out;
               if (raced === "timeout") {
                 // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。
@@ -5626,7 +5636,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         rangeEnd,
         // ★ C522：把"旧缺口有多大"告诉写回方 —— 它要按这次真压掉的量把游标往前推
         // 未核实尾缺口的 events 包括步骤事件，不能拿它减去消息数来推算前段缺口。
-        previousGapEvents: !checkingTail && debt.gap != null ? Number(debt.gap.events) : undefined,
+        // ★ inline 复审（Minor）：只有本轮窗口确实 reaching 缺口末端（补齐了对应普通缺口）才传
+        //   previousGapEvents；首目标是重做区间、窗口被夹在缺口之前时（arch1 修复），独立尾缺口
+        //   应原样留给后续轮次，否则写回方会按本轮终点伪造一个不属于原尾缺口的头缺口。
+        previousGapEvents: !checkingTail && debt.gap != null && rangeEnd >= gapEnd ? Number(debt.gap.events) : undefined,
         provider: target0.provider,
         model: target0.model,
       });

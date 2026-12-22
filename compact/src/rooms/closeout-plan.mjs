@@ -454,12 +454,31 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   推进头尾缺口，否则截断摘要被记成完整、重做责任被错误清除。只用未截断段扣减；
     //   截断区间保留重做责任，等下一轮真正折完。无截断标记时（旧回执/测试）全部参与，向后兼容。
     const foldableCovered = covered.filter((chunk) => !chunk || chunk.truncated !== true);
+    // ★ inline 复审（Major）：advanceGap 依赖“连续前缀”假设，而 foldableCovered 过滤后不再保证连续。
+    //   只把首个截断段之前的连续成功前缀交给 advanceGap（头尾缺口都按前向前缀推进），
+    //   防止截断段之后的完整段跨过截断位置把整个缺口错误清除。deductRedoRanges 按坐标扣减，仍用全部未截断段。
+    const prefixCovered = [];
+    for (const chunk of covered) {
+      if (chunk && chunk.truncated === true) break;
+      prefixCovered.push(chunk);
+    }
     const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0
       && foldableCovered.length === covered.length;
-    advanceGap(next, "offlineUncoveredHead", foldableCovered, complete);
-    advanceGap(next, "offlineUncoveredTail", foldableCovered, complete);
+    advanceGap(next, "offlineUncoveredHead", prefixCovered, complete);
+    advanceGap(next, "offlineUncoveredTail", prefixCovered, complete);
     // 在线分段成功也可能是为重做截断区间而来：按 covered 扣除已完成部分，保留失败/未完成碎片。
-    const remainingRedo = deductRedoRanges(base.redoRanges, foldableCovered);
+    let remainingRedo = deductRedoRanges(base.redoRanges, foldableCovered);
+    // ★ inline 复审（Major）：截断段必须持久化重做责任——deductRedoRanges 只扣既有区间、不新增。
+    //   为不在既有重做区间内的截断段补记重做，否则无剩余计划时（单段/末段截断）closeoutSettles
+    //   见 chunkedFolded>0 即认为已结清，下一轮会跳过截断段（漏折）。
+    for (const chunk of covered) {
+      if (!chunk || chunk.truncated !== true) continue;
+      const from = Number(chunk.start);
+      const to = Number(chunk.end);
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue;
+      if (remainingRedo.some((r) => Number(r?.from) === from && Number(r?.end) === to)) continue;
+      remainingRedo = [...remainingRedo, { from, end: to, events: Number(chunk.events) || (to - from + 1) }];
+    }
     delete next.redoRanges;
     delete next.truncatedRedo;
     if (remainingRedo.length > 0) next.redoRanges = remainingRedo;
@@ -477,7 +496,10 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
         // 旧分段结果不带规划起点，优先沿用旧游标，否则从首个成功段开始。
         const plannedThrough = result.tailThrough ?? (prior || covered[0].start - 1);
         let through = Math.max(prior, plannedThrough);
-        for (const { start, end } of covered) {
+        // ★ inline 复审（Major）：游标只推进到首个截断段之前的连续成功前缀，
+        //   否则截断段会被后续完整段的 chunkedThrough 跳过（下一轮从截断点之后才开始）。
+        for (const { start, end, truncated } of covered) {
+          if (truncated === true) break;
           if (Number.isFinite(start) && Number.isFinite(end) && start <= through + 1 && end > through) through = end;
         }
         if (through > 0) next.chunkedThrough = through;

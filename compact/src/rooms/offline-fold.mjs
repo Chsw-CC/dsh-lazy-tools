@@ -1487,8 +1487,11 @@ function attemptCount(calls) {
   // 必须按实记 0，不能当缺失算成 1，否则离线账本会把被拒绝的放大重试多记一次调用
   // （架构意见：本地审计要靠调用计数核对付费控制）。仅缺失/非法值才回退 1 兼容旧回执。
   if (calls === null || calls === undefined || calls === "") return 1;
-  const count = Math.floor(Number(calls));
-  return Number.isSafeInteger(count) && count >= 0 ? count : 1;
+  const num = Number(calls);
+  // ★ inline 复审（Minor）：0.5 这类无效小数不能在取整后当成 0——按无效值回退 1；
+  //   只有整数（含显式 0）才按实记，避免把无效小数计成零次调用。
+  if (!Number.isFinite(num) || !Number.isInteger(num)) return 1;
+  return num >= 0 ? num : 1;
 }
 
 function verifiedRetryUsage(usage) {

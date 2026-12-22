@@ -114,3 +114,34 @@ tests["在线分段截断段不扣重做区间：max-tokens 段保留重做责�
   t.eq(ok.redoRanges, undefined, "未截断段完整覆盖后重做清空");
   t.eq(ok.partial, undefined, "完整覆盖且无缺口时清除 partial");
 };
+
+tests["在线分段截断段持久化重做责任：无剩余计划时截断段仍记入 redoRanges"] = (t) => {
+  // 单段截断、无剩余计划：必须持久化重做责任，否则 closeoutSettles 见 chunkedFolded>0
+  // 即认为已结清，下一轮会跳过截断段（漏折）。
+  const res = applyCloseoutOutcome(
+    { source: "archive" },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 11, end: 20, events: 10, truncated: true }], remaining: [] },
+    null, 1000,
+  );
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段被持久化为重做区间");
+  t.eq(redos[0].from, 11, "重做区间起点是截断段起点");
+  t.eq(redos[0].end, 20, "重做区间终点是截断段终点");
+  t.eq(res.partial, true, "有截断段时保留 partial");
+};
+
+tests["截断段之后的完整段不跨过截断位置清除头缺口：advanceGap 只收截断前连续前缀"] = (t) => {
+  // 稀疏头缺口 {from:10,end:60,events:6}；首段 [10,30] 截断、后段 [40,60] 完整。
+  // advanceGap 只拿到首个截断段之前的连续前缀（空），头缺口保留，不被后段跨过截断点错误清除。
+  const res = applyCloseoutOutcome(
+    { source: "archive", offlineUncoveredHead: { from: 10, end: 60, events: 6 } },
+    { tier: "chunked", folded: 2, chunks: 2, covered: [
+      { start: 10, end: 30, events: 3, truncated: true },
+      { start: 40, end: 60, events: 3, truncated: false },
+    ], remaining: [] },
+    null, 1000,
+  );
+  t.eq(res.offlineUncoveredHead?.events > 0, true, "首段截断时头缺口保留（不被后段跨过清除）");
+  t.eq(res.offlineUncoveredHead?.from, 10, "头缺口起点不变");
+  t.eq(res.partial, true, "有截断段时保留 partial");
+};
