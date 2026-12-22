@@ -510,31 +510,38 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   缺口末端排除（只收窄 end，不推进起点，不跨过截断段），否则下一轮 closeoutTargets
     //   把缺口与截断 redo 合并后会重发已提交的后缀。头缺口与尾缺口都处理。
     {
-      const truncIdx = covered.findIndex((c) => c !== null && typeof c === "object" && c.truncated === true);
-      if (truncIdx >= 0) {
-        // 截断段本身已登记 redo 责任（见下），其坐标同样从缺口排除——否则缺口与 redo
-        // 重叠部分在 debtOfGraph 里被 gapEvents + redoEvents 重复计数。
-        const suffixStarts = [Number(covered[truncIdx]?.start)];
-        for (let i = truncIdx + 1; i < covered.length; i++) {
-          if (covered[i] !== null && typeof covered[i] === "object" && covered[i].truncated === true) break;
-          const st = Number(covered[i]?.start);
-          if (Number.isFinite(st)) suffixStarts.push(st);
-        }
-        const finiteStarts = suffixStarts.filter(Number.isFinite);
-        if (finiteStarts.length > 0) {
-          const suffixMinStart = Math.min(...finiteStarts);
-          for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
-            const gap = next[key];
-            if (!(gap?.events > 0)) continue;
-            const gFrom = Number(gap.from ?? gap.start);
-            const gEnd = Number(gap.end ?? gap.to);
-            if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < suffixMinStart) continue;
-            const newEnd = suffixMinStart - 1;
-            if (newEnd < gFrom) { delete next[key]; continue; }
-            const oldSpan = gEnd - gFrom + 1;
-            const newSpan = newEnd - gFrom + 1;
-            next[key] = { ...gap, end: newEnd, events: Math.max(1, Math.min(Number(gap.events) || oldSpan, Math.round((Number(gap.events) || oldSpan) * newSpan / oldSpan))) };
+      // ★ inline 复审（Minor，第十二轮）：首个截断段之后的连续完整段已完整提交——从剩余
+      //   缺口中排除（头缺口与尾缺口都处理），否则下一轮 closeoutTargets 把缺口与截断 redo
+      //   合并后会重发已提交的后缀。
+      // ★ inline 复审（Major，镜像 PR #40）：排除只能依据**提交证据**——完整段已提交、
+      //   截断段已登记 redo；本轮只提交了缺口首段且该段截断时，后续未执行的部分必须原样
+      //   保留（不得因一个截断回执注销未执行的工作，旧实现从截断段起点裁掉整个缺口）。
+      //   坐标 from 推进到最后一个重叠段之后（保留尾部未覆盖后缀），事件数按实际扣减。
+      {
+        // 只认有事件计数证据的段：无 events 的覆盖段实际消费多少事件未知，
+        // 按坐标跨度兜底会把稀疏缺口超扣删掉（r03：单尾段 [50,60] 不得清空 [10,60]×6）。
+        const committedRanges = covered
+          .map((c) => ({ start: Number(c?.start), end: Number(c?.end), events: Number(c?.events) }))
+          .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end >= r.start
+            && Number.isFinite(r.events) && r.events > 0);
+        for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
+          const gap = next[key];
+          if (!(gap?.events > 0)) continue;
+          const gFrom = Number(gap.from ?? gap.start);
+          const gEnd = Number(gap.end ?? gap.to);
+          if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+          let deducted = 0;
+          let lastEnd = gFrom - 1;
+          for (const r of committedRanges) {
+            if (r.end < gFrom || r.start > gEnd) continue;
+            const overlapSpan = Math.min(r.end, gEnd) - Math.max(r.start, gFrom) + 1;
+            deducted += Number.isFinite(r.events) && r.events > 0 ? Math.min(r.events, overlapSpan) : overlapSpan;
+            lastEnd = Math.max(lastEnd, Math.min(r.end, gEnd));
           }
+          const oldEvents = Number(gap.events) || (gEnd - gFrom + 1);
+          const newEvents = Math.max(0, oldEvents - deducted);
+          if (newEvents <= 0 || lastEnd >= gEnd) { delete next[key]; continue; }
+          if (lastEnd + 1 > gFrom) next[key] = { ...gap, from: lastEnd + 1, events: newEvents };
         }
       }
     }
@@ -550,7 +557,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue;
       // ★ inline 复审（Minor）：截断段已被既有重做区间覆盖（含包含关系）时不再登记，
       //   否则 debtOfGraph 会把重叠部分重复计数、放大费用估计与补折排序权重。
-      if (remainingRedo.some((r) => Number(r?.from) <= from && Number(r?.end) >= to)) continue;
+      // ★ inline 复审（Minor，镜像 PR #40）：带 seqs 的旧区间不能凭坐标包络断定已承接——
+      //   截断段可能覆盖缺口中不在 seqs 内的事件，包络跳过会让这些事件同时失去缺口和
+      //   重做责任。带 seqs 时保守走正常登记 + 坐标切割路径。
+      if (remainingRedo.some((r) => !(Array.isArray(r?.seqs) && r.seqs.length > 0)
+        && Number(r?.from) <= from && Number(r?.end) >= to)) continue;
       // ★ inline 复审（Minor，第九轮）：新截断段完整包含（或部分相交）旧重做区间时，
       //   先按坐标切掉相交部分再追加本段——否则旧 [1,40] + 新段 [1,60] 会累计出 100 条
       //   重做事件（实际并集只有 60）。用坐标切割而非 deductRedoRanges：截断段不是

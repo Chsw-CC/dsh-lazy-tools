@@ -267,3 +267,26 @@ tests["已完整提交的后缀从剩余缺口末端排除（不跨过截断段�
   t.eq(redos[0].from, 41, "重做起点");
   t.eq(redos[0].end, 80, "重做终点");
 };
+
+tests["缺口只提交首段且截断时，未提交后缀原样保留（不因截断回执注销）"] = (t) => {
+  // 头缺口 [1,100]（后方折痕 [101,200] 不在本轮）；计划五段只执行了首段 [1,20] 且截断。
+  // redo[1,20] 由截断段登记；[21,100] 没有提交证据，必须保留在缺口里（from 推进到 21），
+  // 不得像收窄实现那样从截断段起点把整个缺口删掉。
+  const res = applyCloseoutOutcome(
+    { source: "archive", offlineUncoveredHead: { from: 1, end: 100, events: 100 } },
+    { tier: "chunked", folded: 1, chunks: 5, covered: [
+      { start: 1, end: 20, events: 20, truncated: true },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const gap = res.offlineUncoveredHead;
+  t.eq(gap?.events > 0, true, "未提交部分保留在缺口");
+  t.eq(gap.from, 21, "缺口起点推进到最后一个重叠段之后");
+  t.eq(gap.end, 100, "缺口终点不变");
+  t.eq(gap.events, 80, "缺口事件数按实际扣减（100-20）");
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段 [1,20] 登记为重做");
+  t.eq(redos[0].from, 1, "重做起点");
+  t.eq(redos[0].end, 20, "重做终点");
+  t.eq(res.partial, true, "截断段保留 partial");
+};
