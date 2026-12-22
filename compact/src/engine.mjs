@@ -22,7 +22,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryPending, normalizeHistoryBoundary, normalizeHistoryHandoffs } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryPending, normalizeHistoryBoundary, normalizeHistoryHandoffs, isTruncatedFinish } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
@@ -3356,6 +3356,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       this._lastSummaryProvider = undefined;
       this._lastSummaryModel = undefined;
       this._lastSummaryUsage = undefined;
+      // ★ inline 复审（Minor）：规则摘要是机械生成的，没有模型终止原因；清除陈旧的
+      //   `_lastSummaryFinishReason`，否则上一次模型摘要的 max-tokens 会串进本段
+      //   lastExternalFold.finishReason，使 chunkTruncated 把完整规则摘要误判为截断、
+      //   多记 redoRanges。真实模型截断的检测与取出后即清的模式（3800/5919）不受影响。
+      this._lastSummaryFinishReason = undefined;
       this.#stashSummaryDraft(session);
       return {
         summary: [{ type: "text", text }],
@@ -3982,7 +3987,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 && String(lefForTrunc.session ?? "") === String(foldSession?.id ?? "")
                 && Number(lefForTrunc.seqStart) === Number(start)
                 && Number(lefForTrunc.seqEnd) === Number(end);
-              const chunkTruncated = !lefIsOurs || /^(?:max[-_]?tokens?|length)$/i.test(String(lefForTrunc?.finishReason ?? ""));
+              // ★ inline 复审（Major）：复用权威 isTruncatedFinish——它还认推断截断标记 max(assumed)
+              //   （finish 读不到、completion 顶到 98% 预算时反推为撞满 max_tokens）；自造正则会漏掉它，
+              //   让推断截断段被误记完整、丢失重做责任。
+              const chunkTruncated = !lefIsOurs || isTruncatedFinish(lefForTrunc?.finishReason);
               const withTrunc = out !== null && typeof out === "object" ? { ...out, chunkTruncated } : out;
               if (raced === "timeout") {
                 // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。

@@ -145,3 +145,22 @@ tests["截断段之后的完整段不跨过截断位置清除头缺口：advance
   t.eq(res.offlineUncoveredHead?.from, 10, "头缺口起点不变");
   t.eq(res.partial, true, "有截断段时保留 partial");
 };
+
+tests["截断子段被既有重做区间覆盖时不重复登记（含包含关系）"] = (t) => {
+  // 既有 redo [1,100]；本轮 [1,40] 截断后因 deadline 停止（无完整段、原区间完整保留）。
+  // 旧的端点相同判断不命中（100 ≠ 40），会追加 [1,40] ⇒ debtOfGraph 把重做计成 140 条；
+  // 包含关系判断必须拦截（debtOfGraph 重复计数会放大费用估计与补折排序权重）。
+  const res = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 1, end: 100, events: 100 }] },
+    { tier: "chunked", folded: 1, chunks: 3, covered: [
+      { start: 1, end: 40, events: 40, truncated: true },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断子段被原区间包含，不追加重复记录");
+  t.eq(redos[0].from, 1, "原区间起点保留");
+  t.eq(redos[0].end, 100, "原区间终点保留");
+  t.eq(redos[0].events, 100, "保留稀疏区间真实事件计数（不是 140）");
+  t.eq(res.partial, true, "未折完保留 partial");
+};

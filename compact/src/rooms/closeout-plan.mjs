@@ -476,7 +476,9 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       const from = Number(chunk.start);
       const to = Number(chunk.end);
       if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue;
-      if (remainingRedo.some((r) => Number(r?.from) === from && Number(r?.end) === to)) continue;
+      // ★ inline 复审（Minor）：截断段已被既有重做区间覆盖（含包含关系）时不再登记，
+      //   否则 debtOfGraph 会把重叠部分重复计数、放大费用估计与补折排序权重。
+      if (remainingRedo.some((r) => Number(r?.from) <= from && Number(r?.end) >= to)) continue;
       remainingRedo = [...remainingRedo, { from, end: to, events: Number(chunk.events) || (to - from + 1) }];
     }
     delete next.redoRanges;
@@ -496,10 +498,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
         // 旧分段结果不带规划起点，优先沿用旧游标，否则从首个成功段开始。
         const plannedThrough = result.tailThrough ?? (prior || covered[0].start - 1);
         let through = Math.max(prior, plannedThrough);
-        // ★ inline 复审（Major）：游标只推进到首个截断段之前的连续成功前缀，
-        //   否则截断段会被后续完整段的 chunkedThrough 跳过（下一轮从截断点之后才开始）。
-        for (const { start, end, truncated } of covered) {
-          if (truncated === true) break;
+        // ★ inline 复审（架构，minor）：游标按实际提交坐标推进——截断段的重做责任已单独持久化
+        //   进 redoRanges（见上），游标不再停在截断点之前；否则下一轮会从截断点之前重新推导
+        //   整段尾部，把截断段之后已提交的完整段再次送模型计费。截断段经 redoRanges 可靠重折
+        //   （手动路径）；自动路径忽略重做是设计如此，尾部选窗不会重复发送已提交内容。
+        for (const { start, end } of covered) {
           if (Number.isFinite(start) && Number.isFinite(end) && start <= through + 1 && end > through) through = end;
         }
         if (through > 0) next.chunkedThrough = through;
