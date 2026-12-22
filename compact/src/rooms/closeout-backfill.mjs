@@ -84,7 +84,7 @@ export function closeoutSettles(closeout) {
   return true; // 老 closeout（C466 之前写的）：保持原语义
 }
 
-export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
+export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo = false } = {}) {
   const marks = Array.isArray(graph?.foldMarks) ? graph.foldMarks : [];
   const last = marks.filter((mark) => Number.isFinite(Number(mark?.seqEnd))).at(-1);
   const lastFoldSeq = last === undefined ? null : Number(last.seqEnd);
@@ -161,7 +161,9 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
   const gapEvents = headGapEvents + tailGapExtra;
   // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
-  const redoRanges = (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
+  // ignoreRedo（自动补账选队列）：完全忽略重做区间——只有重做欠账的会话不占名额，
+  // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
+  const redoRanges = ignoreRedo ? [] : (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
     .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
     .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
   const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
@@ -242,10 +244,10 @@ export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_
       continue; // 坏图/读不出：跳过，不许让一次面板请求整页 500
     }
     if (!graph || typeof graph !== "object") continue;
-    const debt = debtOfGraph(graph, { minEvents });
+    // 自动路径（includeRedo=false）按「忽略重做区间」判定欠账：只有重做欠账的会话不占名额，
+    // 常规头/尾欠账仍正常入队（不因重做区间把整个会话剔除，架构意见）。
+    const debt = debtOfGraph(graph, { minEvents, ignoreRedo: !includeRedo });
     if (!debt.due) continue;
-    // redo 会话的过滤必须发生在排序与 limit 之前，否则它们占满前 limit 名会让自动补账拿不到正常欠账。
-    if (!includeRedo && debt.truncatedRedo === true) continue;
     items.push({ sessionId, ...debt });
   }
   const ranked = rankDebts(items, { limit });

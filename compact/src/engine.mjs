@@ -4212,6 +4212,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         }
       };
       let activationCount = 0;
+      // 上一轮内部超时交回首段时子代理的释放 Promise；新一轮派发前必须等它结束（架构意见：租约依赖执行结束条件）。
+      let contDisposal = null;
       let childId = null;
       let childError = null;
       let modelSettled = null;
@@ -4238,6 +4240,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               childError ??= "补折已取消";
               break;
             }
+            // 上一轮内部超时交回首段时，子代理释放可能仍在进行；派发新一轮前等它结束，避免新旧子代理重叠。
+            if (contDisposal !== null) { await contDisposal.catch(() => {}); contDisposal = null; }
             if (activationCount >= MAX_BACKFILL_CHILD_RUNS) {
               childError ??= "一次补折尝试请求了过多子代理";
               break;
@@ -4346,7 +4350,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   }
                 });
                 if (result === TIMED_OUT) {
-                  void disposeChild();
+                  contDisposal = disposeChild();
                   if (childSignal?.aborted === true) {
                     childError ??= "补折已取消";
                     // 用户/外层取消：不得把已保留的首段当成可提交结果继续落折。

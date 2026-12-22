@@ -211,3 +211,20 @@ tests["宽限期外的成功和失败都交回绝对累计账单，未知用量�
     mock.timers.reset();
   }
 };
+
+tests["完整折痕只覆盖旧重做区间的一部分时，扣除已完成子区间、只保留未覆盖碎片"] = async (t) => {
+  const graph = fixture();
+  const events = [];
+  for (let seq = 1; seq <= 50; seq += 1) events.push(message(seq));
+  const result = await runOfflineFold({
+    graph, events, rangeStart: 1, rangeEnd: 50,
+    callModel: async () => ({ text: "前半段摘要，完整收尾。", finish: "stop" }),
+  });
+  // 旧重做区间 [1,100]：本次 [1,50] 的完整折痕只覆盖其前半，应扣除后只留 [51,100]。
+  graph.closeout = { redoRanges: [{ from: 1, end: 100, events: 100 }] };
+  applyOfflineFoldToGraph(graph, result, { rangeStart: 1, rangeEnd: 50 });
+  const redos = graph.closeout?.redoRanges ?? [];
+  t.eq(redos.length, 1, "扣除后只剩一个未覆盖碎片");
+  t.eq(redos[0].from, 51, "已完成子区间 [1,50] 被扣除，碎片从 51 开始");
+  t.eq(redos[0].end, 100, "碎片仍延伸到原重做区间终点 100");
+};

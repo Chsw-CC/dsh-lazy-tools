@@ -2330,8 +2330,23 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     end: Number(c?.end),
     complete: !(c?.truncated === true || isTruncatedFinish(c?.finish)),
   }));
-  let redoRanges = priorRedoRanges.filter((r) =>
-    !chunkSpans.some((c) => c.complete && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start <= r.from && c.end >= r.end));
+  // 完整（未截断）的新折痕可能只覆盖旧重做区间的一部分：把已完成子区间从旧区间扣除，
+  // 只保留仍未覆盖的碎片，避免下一轮对已完成部分重复摘要、重复付费（架构意见）。
+  const completeSpans = chunkSpans.filter((c) => c.complete && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end >= c.start);
+  const subtractCuts = (ranges, cuts) => {
+    let out = ranges.map((r) => ({ ...r }));
+    for (const cut of cuts) {
+      const next = [];
+      for (const r of out) {
+        if (cut.end < r.from || cut.start > r.end) { next.push(r); continue; }
+        if (cut.start > r.from) next.push({ from: r.from, end: cut.start - 1, events: Math.max(1, cut.start - r.from) });
+        if (cut.end < r.end) next.push({ from: cut.end + 1, end: r.end, events: Math.max(1, r.end - cut.end) });
+      }
+      out = next;
+    }
+    return out.filter((r) => r.end >= r.from);
+  };
+  let redoRanges = subtractCuts(priorRedoRanges, completeSpans);
   const lastWroteChunk = chunks[chunks.length - 1];
   // 只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
   // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
@@ -2341,9 +2356,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     const redoFrom = Number(lastWroteChunk.start);
     if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
       const redoEvents = Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
-      // 本次截断折痕若覆盖了旧重做区间，用新的更宽区间替代旧区间（仍保留重做责任）。
-      redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
-      redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents });
+      // 已有重做区间完整覆盖新截断区间时不重复登记；否则用新的更宽区间替代被覆盖的旧区间。
+      if (!redoRanges.some((r) => r.from <= redoFrom && r.end >= redoEnd)) {
+        redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
+        redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents });
+      }
     }
   }
   if (redoRanges.length > 0) {
