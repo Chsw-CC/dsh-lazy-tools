@@ -130,9 +130,10 @@ tests["在线分段截断段持久化重做责任：无剩余计划时截断段�
   t.eq(res.partial, true, "有截断段时保留 partial");
 };
 
-tests["截断段之后的完整段不跨过截断位置清除头缺口：advanceGap 只收截断前连续前缀"] = (t) => {
+tests["缺口内截断段与已提交后缀被精确排除，责任转移到 redo（不丢不重）"] = (t) => {
   // 稀疏头缺口 {from:10,end:60,events:6}；首段 [10,30] 截断、后段 [40,60] 完整。
-  // advanceGap 只拿到首个截断段之前的连续前缀（空），头缺口保留，不被后段跨过截断点错误清除。
+  // 缺口坐标全部有着落：[10,30] 由截断段 redo 承载、[40,60] 已完整提交——缺口本身
+  // 清空（否则 gap 与 redo/已提交在 debtOfGraph 里重复计数），责任一个不丢。
   const res = applyCloseoutOutcome(
     { source: "archive", offlineUncoveredHead: { from: 10, end: 60, events: 6 } },
     { tier: "chunked", folded: 2, chunks: 2, covered: [
@@ -141,8 +142,11 @@ tests["截断段之后的完整段不跨过截断位置清除头缺口：advance
     ], remaining: [] },
     null, 1000,
   );
-  t.eq(res.offlineUncoveredHead?.events > 0, true, "首段截断时头缺口保留（不被后段跨过清除）");
-  t.eq(res.offlineUncoveredHead?.from, 10, "头缺口起点不变");
+  t.eq(res.offlineUncoveredHead, undefined, "缺口清空：坐标全部由 redo/已提交覆盖");
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段 [10,30] 登记为重做（责任转移到 redo）");
+  t.eq(redos[0].from, 10, "重做起点");
+  t.eq(redos[0].end, 30, "重做终点只到截断段，后段 [40,60] 已提交不进 redo");
   t.eq(res.partial, true, "有截断段时保留 partial");
 };
 
@@ -199,7 +203,7 @@ tests["合并截断区间时保留旧稀疏区间不相交的坐标责任"] = (t
   t.eq(redos.length, 2, "旧稀疏记录不整条消失：保留 [1,50] + 追加 [51,150]");
   t.eq(redos[0].from, 1, "不相交责任起点保留");
   t.eq(redos[0].end, 50, "不相交责任终点保留");
-  t.eq(redos[0].events, 2, "保留段 events 用原稀疏计数 2，不被坐标跨度 50 放大");
+  t.eq(redos[0].events, 1, "保留段 events 按剩余跨度比例缩减（round(2×50/100)=1），既不用跨度 50 放大、也不继承全量 2 重复计数");
   t.eq(redos[1].from, 51, "新段起点");
   t.eq(redos[1].end, 150, "新段终点");
   t.eq(redos[1].events, 3, "新段 events 用其自带计数");
@@ -241,4 +245,25 @@ tests["在线结清转存边界包含本轮 covered 的结束坐标"] = (t) => {
   t.eq(res.partial, undefined, "全部折完结清");
   t.eq(res.chunkedThrough, undefined, "游标删除");
   t.eq(res.offlineVerifiedThrough, 30, "边界转存为本轮已提交终点 30");
+};
+
+tests["已完整提交的后缀从剩余缺口末端排除（不跨过截断段推进起点）"] = (t) => {
+  // 头缺口 [1,100]；本轮 [1,40] 完整、[41,80] 截断、[81,100] 完整。
+  // advanceGap 只推进截断前前缀（缺口剩 [41,100]）；redo[41,80] 由截断段登记；
+  // 已提交后缀 [81,100] 必须从缺口末端排除，否则下一轮合并目标重发 [81,100]。
+  const res = applyCloseoutOutcome(
+    { source: "archive", offlineUncoveredHead: { from: 1, end: 100, events: 100 } },
+    { tier: "chunked", folded: 3, chunks: 3, covered: [
+      { start: 1, end: 40, events: 40, truncated: false },
+      { start: 41, end: 80, events: 40, truncated: true },
+      { start: 81, end: 100, events: 20, truncated: false },
+    ], remaining: [] },
+    null, 1000,
+  );
+  t.eq(res.offlineUncoveredHead, undefined, "缺口清空：[41,80] 由截断段 redo 覆盖、[81,100] 已完整提交，均从缺口排除");
+  t.eq(res.partial, true, "截断段保留 partial");
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段 [41,80] 登记为重做（下一轮唯一目标）");
+  t.eq(redos[0].from, 41, "重做起点");
+  t.eq(redos[0].end, 80, "重做终点");
 };

@@ -438,10 +438,18 @@ function cutRedoByCoordinates(ranges, from, to) {
       : undefined);
     // ★ inline 复审（Minor，第十一轮）：剩余事件数依据已有证据计算——密集区间
     //   （events === 坐标跨度）用剩余跨度，否则会把已被新段接管的事件重复计入
-    //   （redo[1,100,100] 切剩 [1,75] 仍记 100 ⇒ redoEvents=175 > 并集 150）；
-    //   稀疏区间（events < 跨度，无 seqs）保留原计数与坐标责任，不用跨度放大。
-    const dense = Number(r.events) === b - a + 1;
-    const remainEvents = (lo, hi) => Math.max(1, dense ? hi - lo + 1 : Number(r.events) || (hi - lo + 1));
+    //   （redo[1,100,100] 切剩 [1,75] 仍记 100 ⇒ redoEvents=175 > 并集 150）。
+    // ★ 架构复审（trivial，第十二轮）：稀疏区间（events < 跨度，无 seqs）按剩余跨度
+    //   比例缩减——新截断段接管了旧区间的一部分坐标，保留段若继承原全量计数，重叠
+    //   部分会与追加的新段重复计入（费用估计与排序权重虚高）。比例缩减只算剩余坐标
+    //   的份额，仍保留下限 1 以维持坐标责任不被清零。
+    const origEvents = Number(r.events);
+    const dense = origEvents === b - a + 1;
+    const remainEvents = (lo, hi) => {
+      const span = hi - lo + 1;
+      if (dense || !(Number.isFinite(origEvents) && origEvents > 0)) return Math.max(1, span);
+      return Math.max(1, Math.round(origEvents * span / (b - a + 1)));
+    };
     if (a < from) {
       const seqs = keepSeqs(a, from - 1);
       out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}) });
@@ -498,6 +506,38 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       && foldableCovered.length === covered.length;
     advanceGap(next, "offlineUncoveredHead", prefixCovered, complete);
     advanceGap(next, "offlineUncoveredTail", prefixCovered, complete);
+    // ★ inline 复审（Minor，第十二轮）：首个截断段之后的连续完整段已完整提交——从剩余
+    //   缺口末端排除（只收窄 end，不推进起点，不跨过截断段），否则下一轮 closeoutTargets
+    //   把缺口与截断 redo 合并后会重发已提交的后缀。头缺口与尾缺口都处理。
+    {
+      const truncIdx = covered.findIndex((c) => c !== null && typeof c === "object" && c.truncated === true);
+      if (truncIdx >= 0) {
+        // 截断段本身已登记 redo 责任（见下），其坐标同样从缺口排除——否则缺口与 redo
+        // 重叠部分在 debtOfGraph 里被 gapEvents + redoEvents 重复计数。
+        const suffixStarts = [Number(covered[truncIdx]?.start)];
+        for (let i = truncIdx + 1; i < covered.length; i++) {
+          if (covered[i] !== null && typeof covered[i] === "object" && covered[i].truncated === true) break;
+          const st = Number(covered[i]?.start);
+          if (Number.isFinite(st)) suffixStarts.push(st);
+        }
+        const finiteStarts = suffixStarts.filter(Number.isFinite);
+        if (finiteStarts.length > 0) {
+          const suffixMinStart = Math.min(...finiteStarts);
+          for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
+            const gap = next[key];
+            if (!(gap?.events > 0)) continue;
+            const gFrom = Number(gap.from ?? gap.start);
+            const gEnd = Number(gap.end ?? gap.to);
+            if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < suffixMinStart) continue;
+            const newEnd = suffixMinStart - 1;
+            if (newEnd < gFrom) { delete next[key]; continue; }
+            const oldSpan = gEnd - gFrom + 1;
+            const newSpan = newEnd - gFrom + 1;
+            next[key] = { ...gap, end: newEnd, events: Math.max(1, Math.min(Number(gap.events) || oldSpan, Math.round((Number(gap.events) || oldSpan) * newSpan / oldSpan))) };
+          }
+        }
+      }
+    }
     // 在线分段成功也可能是为重做截断区间而来：按 covered 扣除已完成部分，保留失败/未完成碎片。
     let remainingRedo = deductRedoRanges(base.redoRanges, foldableCovered);
     // ★ inline 复审（Major）：截断段必须持久化重做责任——deductRedoRanges 只扣既有区间、不新增。
