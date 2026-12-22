@@ -1047,3 +1047,38 @@ tests["#28 手动续写期间取消：不提交部分折痕并释放子代理"] 
     t.eq(disposed >= 1, true, "正在等待的续写子代理被 dispose");
   }, { debtEvents: 8, config: { autoContinueSummary: true } });
 };
+
+tests["#28 取消后继续启动被拒：异常路径不得提交首段部分折痕"] = async (t) => {
+  await withFixture("gokifu-backfill-cancel-start-reject-", async ({ home, engine }) => {
+    const calls = [];
+    const controller = new AbortController();
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        if (calls.length === 1) {
+          return {
+            childId: "child-first",
+            result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 首段正文" }] }),
+            dispose: async () => {},
+          };
+        }
+        return await new Promise((_, reject) => {
+          const onAbort = () => reject(new Error("startActivation aborted"));
+          if (spec.signal?.aborted) onAbort();
+          else spec.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    };
+    const pending = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime, signal: controller.signal });
+    for (let i = 0; i < 100 && calls.length < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    t.eq(calls.length, 2, "续写子代理已进入启动等待");
+    controller.abort(new Error("operator cancelled"));
+    const report = await pending;
+    t.eq(report.ok, false, "取消后不得报成功");
+    t.eq(report.segments ?? 0, 0, "取消后不得提交部分折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "图上不得新增折痕");
+  }, { debtEvents: 8, config: { autoContinueSummary: true } });
+};

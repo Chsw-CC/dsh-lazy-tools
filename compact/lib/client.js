@@ -571,7 +571,9 @@ const h = React.createElement;
           // 失败/截断时也必须显示已实际落盘的部分折痕与重做提示，不能只报“未确认成功”。
           const partialSaved = data.persisted === true && Number(data.segments) > 0;
           const lines = [error];
-          if (partialSaved) lines.push(`已写回 ${Number(data.segments)} 段部分折痕（摘要仍被截断；该区间已保留重做标记，可手动重试）`);
+          if (partialSaved) lines.push(data.redo === true
+            ? `已写回 ${Number(data.segments)} 段部分折痕（摘要仍被截断；该区间已保留重做标记，可手动重试）`
+            : `已写回 ${Number(data.segments)} 段部分折痕（摘要仍被截断；未登记重做标记，请核对后手动重跑）`);
           if (typeof data.report === "string" && data.report !== "") lines.push(data.report);
           return [...lines, ...warnings];
         }

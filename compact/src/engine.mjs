@@ -3551,7 +3551,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     }
     const raw = assembler.blocks();
     if (contentHasImage(raw)) throw new LlmError("chess summary cannot contain image output", "UNSUPPORTED_CONTENT");
-    const summary = raw.filter((block) => block.type === "text");
+    // 续写轮次可能把同一个词/JSON 字面量断在两段之间；原始块只用于图片检查与 rawOutput，
+    // 最终摘要必须使用按续写顺序直接拼接的连续正文，不能再由多块以换行拼回去。
+    const continuousText = typeof assembler.continuousText === "string" ? assembler.continuousText : null;
+    const summary = continuousText === null
+      ? raw.filter((block) => block.type === "text")
+      : [{ type: "text", text: continuousText }];
     if (!summary.some((block) => String(block.text ?? "").trim().length > 0)) {
       throw new Error("chess-context: summarization produced no text summary content");
     }
@@ -3559,8 +3564,8 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     // 最终产物里约束必然齐，但那不是模型的功劳。modelConstraintRecall 回答的是
     // 「如果去掉机械兜底，模型会丢多少约束」—— 它是决定「机械兜底值不值得维护」的唯一观测。
     // 必须在下面 push 机械段**之前**取，否则它就不是「模型自己的输出」了。
-    const modelText = typeof assembler.continuousText === "string"
-      ? assembler.continuousText
+    const modelText = continuousText !== null
+      ? continuousText
       : summary.map((block) => String(block.text ?? "")).join(String.fromCharCode(10));
     // ★ AX-06（2026-11-07）：`factGuard` 开启时，hybrid 产物先过**冷代码**守卫再渲染。
     //   约束（任务卡）：
@@ -4389,9 +4394,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               };
             } catch (error) {
               childError = String(error?.message ?? error).slice(0, 300);
+              const cancelled = childSignal?.aborted === true;
               return {
-                text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
-                finish: partial.trim() === "" ? "stop" : "max-tokens",
+                text: cancelled ? "" : partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
+                finish: cancelled || partial.trim() === "" ? "stop" : "max-tokens",
               };
             } finally {
               if (contTimer !== null) clearTimeout(contTimer);
@@ -4454,7 +4460,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         } catch { return false; }
       })()));
       const redoPending = resultTruncated && (firstResult?.redo === true || (resultId !== "" && Array.isArray(this.graphs.get(resultId)?.closeout?.redoRanges) && this.graphs.get(resultId).closeout.redoRanges.length > 0));
-      if (resultTruncated) childError ??= "补折摘要达到输出上限或未写完：已保留部分折痕并标记为待重做";
+      if (resultTruncated) childError ??= redoPending
+        ? "补折摘要达到输出上限或未写完：已保留部分折痕并标记为待重做"
+        : "补折摘要达到输出上限或未写完：已保留部分折痕，但该区间未登记重做标记";
       const ok = !reportMissing && childError === null && flushError === null && scanMessage === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
       const stopped = report?.results?.[0]?.stopped;
       const error = childError ?? report?.error ?? flushError ?? scanMessage ?? (report?.cancelled === true ? "补折已取消" : null) ??
@@ -4477,7 +4485,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         ...(resultTruncated ? { truncated: true } : {}),
         ...(redoPending ? { redo: true } : {}),
         ...(error === null ? {} : { error }),
-        report: noDebt ? "没有待补折会话" : scanMessage !== null ? "无法确认补折范围" : flushError !== null ? "折痕落盘失败" : resultTruncated && persisted ? "已写回 1 段部分折痕（截断，已保留重做标记）" : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
+        report: noDebt ? "没有待补折会话" : scanMessage !== null ? "无法确认补折范围" : flushError !== null ? "折痕落盘失败" : resultTruncated && persisted ? (redoPending ? "已写回 1 段部分折痕（截断，已保留重做标记）" : "已写回 1 段部分折痕（截断，未登记重做标记）") : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
       };
     } catch (error) {
       return { ok: false, subagent: true, dispatched: false, error: String(error?.message ?? error).slice(0, 300) };
@@ -5103,7 +5111,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const tailGap = graph.closeout?.offlineUncoveredTail;
       const checkingTail = !(graph.closeout?.offlineUncoveredHead?.events > 0) && tailGap?.events > 0 &&
         Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
-      const rangeEndRaw = Math.min(debt.maxSeq, resume ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
+      // 无普通缺口且非续折时，窗口终点也必须夹到首个目标（如重做区间 [1,50]），
+      // 否则会一直扩到 maxSeq 并把已折后缀重复送去摘要；小缺口合并仍走下方 gapWorthFolding 分支。
+      const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
       // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
       //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
       //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
@@ -5304,8 +5314,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // usage=被采用的 assembler；billedUsage/billedCalls=本轮全部 attempt（含失败）。
         let billedUsage = null;
         let billedCalls = 0;
+        let lastStreamAssembler = null;
         const streamOnce = async (extra, inputMessages = [{ role: "user", content: [{ type: "text", text: prompt }] }], extraSignal = null) => {
           const a = new BlockAssembler();
+          lastStreamAssembler = a;
           billedCalls += 1;
           const signals = [foldAbort.signal, callSignal, extraSignal].filter((value) => value !== null && value !== undefined);
           const effectiveSignal = signals.length > 1 && typeof AbortSignal.any === "function"
@@ -5410,7 +5422,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 } catch { /* 原始异常不可扩展时保留原异常 */ }
                 throw error;
               }
-              // 非取消错误（含内部续写截止）：保留首段以及第二轮已经收到的 usage。
+              // 非取消错误（含内部续写截止）：保留首段以及续写流已经收到的正文与 usage。
+              const partialContinuation = visibleTextOf(lastStreamAssembler);
+              if (partialContinuation.trim() !== "") combinedText += partialContinuation;
               combinedUsage = billedUsage ?? combinedUsage;
               this.ctx.logger?.warn?.(`chess-context: 离线摘要续写请求失败/超时，保留已输出正文（${String(error?.message ?? error).slice(0, 160)}）`);
               finalFinish = "max-tokens";

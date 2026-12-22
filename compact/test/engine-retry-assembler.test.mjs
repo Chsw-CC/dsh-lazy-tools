@@ -278,6 +278,23 @@ tests["#28 摘要续写仍撞上限：保留两段正文并诚实标 max-tokens�
   t.eq(out.usage, { inputTokens: 10, outputTokens: 180 }, "两段 usage 都进账");
 };
 
+tests["#28 续写跨轮正文直接拼接进最终摘要，不在断词处插换行"] = async (t) => {
+  const { engine, ctx, session } = await makeRig({ autoContinueSummary: true });
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    calls += 1;
+    yield { type: "text-delta", text: calls === 1 ? "## 目标\n- 修复 src/engi" : "ne.mjs 的截断续写" };
+    yield { type: "usage", usage: { inputTokens: 2, outputTokens: 8 } };
+    yield { type: "finish", finish: { kind: calls === 1 ? "max-tokens" : "stop" } };
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  const text = (out.summary ?? []).map((block) => String(block?.text ?? "")).join("\n");
+  t.includes(text, "src/engine.mjs", "最终摘要使用跨轮连续正文");
+  t.eq(text.includes("src/engi\nne.mjs"), false, "断词处不得被多块换行拼接拆开");
+};
+
 
 tests["#28 默认关闭：只保留首段正文与截断状态，不追加第二次请求"] = async (t) => {
   const { engine, ctx, session } = await makeRig();
