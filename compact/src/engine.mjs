@@ -3467,12 +3467,15 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         try {
           for await (const chunk of this.ctx.llm.stream(buildOptions(t, nextMessages))) current.push(chunk);
         } catch (error) {
-          if (round === 0 || text.trim() === "" || signal?.aborted) throw error;
-          // 非取消异常：第二轮已经收到的正文和 usage 仍要并入最终结果，再按截断收尾。
+          if (round === 0 || signal?.aborted) throw error;
+          // 非取消异常：先合并续轮已经收到的正文和 usage，再判断累计正文是否为空；
+          // 首轮只有推理（text 为空）但续轮已产出正文时，也必须保留 B 而不是直接抛错。
           const partialBlocks = typeof current?.blocks === "function" ? current.blocks() : [];
+          const addition = summaryTextOfBlocks(partialBlocks);
+          if (text.trim() === "" && addition.trim() === "") throw error;
           rawBlocks.push(...partialBlocks);
           usage = sumUsage(usage, current?.usage);
-          text += summaryTextOfBlocks(partialBlocks);
+          text += addition;
           this.ctx.logger?.warn?.(`chess-context: 摘要续写请求失败，保留已输出正文（${String(error?.message ?? error)}）`);
           finish = { kind: "max-tokens" };
           break;
@@ -4415,6 +4418,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             finish: cancelled || partial.trim() === "" ? "stop" : "max-tokens",
           };
         } finally {
+          // 内部续写超时交回首段时，子代理释放可能还在进行；afterSettlement/按钮锁等待的
+          // modelSettled 必须把这次释放也纳入结束条件，避免上一子代理未释放就允许下一次补折。
+          if (contDisposal !== null) {
+            modelSettled = Promise.allSettled([modelSettled, contDisposal]).then(() => undefined);
+          }
           settleModel?.();
           settleModel = null;
         }
@@ -4847,6 +4855,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               callModel: options?.callModel ?? null,
               logCandidates: logCandidatesForId,
               deadline: tickStart + budgetMs,
+              // 自动路径选人时已忽略 redo；实际折叠重算欠账时也必须沿用同一策略，
+              // 否则同时有 redo 与普通欠账的会话又把 redo 段纳入自动摘要（手动路径仍保留 redo）。
+              ignoreRedo: options?.manual !== true,
             },
           );
           const spent = Math.max(1, Date.now() - roundStarted);
@@ -5050,7 +5061,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
    * @param {object} target agent 或 session
    * @returns {Promise<object|null>} 给 `applyCloseoutOutcome` 的结果；做不了就 null（保持原结局）
    */
-  async #offlineCloseoutFold(target, { transportRetry = false, provider = null, model = null, signal = null, callModel: providedCallModel = null, logCandidates: providedLogCandidates = null, allowFreshLog = false, deadline: outerDeadline = null } = {}) {
+  async #offlineCloseoutFold(target, { transportRetry = false, provider = null, model = null, signal = null, callModel: providedCallModel = null, logCandidates: providedLogCandidates = null, allowFreshLog = false, deadline: outerDeadline = null, ignoreRedo = false } = {}) {
     let claimed = null;
     let unpin = null;
     const foldAbort = new AbortController();
@@ -5093,7 +5104,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 实际读入前复核该文件 mtime（刚写入的活日志不读）。
       const logCandidates = Array.isArray(providedLogCandidates) ? providedLogCandidates : findSessionLogExactCandidates(home, id);
       if (logCandidates.length === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-log", partial: true };
-      const debt = debtOfGraph(graph);
+      // 自动路径沿用选人时的 ignoreRedo 策略：只折普通头/尾欠账，把 redo 留给手动补折。
+      const debt = debtOfGraph(graph, { ignoreRedo });
       // 与在线分段共用剩余区间。compactRegion 只写 chunkedThrough，最后一条折痕可能远早于它。
       const { targets, resume } = closeoutTargets(debt, graph.closeout);
       if (!targets.length) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };

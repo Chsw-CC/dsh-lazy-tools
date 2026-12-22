@@ -1803,6 +1803,9 @@ export async function runOfflineFold({
       start,
       end,
       messages: messages.length,
+      // 本段实际送入模型的可折消息 seq（内部记账用；写折痕时按白名单取字段，不会落盘）。
+      // 重做区间扣减必须按真实事件坐标/条数，不能按序号跨度猜。
+      seqs: seqs.map(Number).filter(Number.isFinite),
       chars,
       dropped,
       // ★ C610：**输入侧裁切**（事件没放进去 / 单条被切），与下面的 `truncated` 是两件事
@@ -2266,7 +2269,12 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   // 先取出旧的重做区间；稍后与本次实际写出的 chunk 比较（只有被完整、未截断的新折痕覆盖才清除）。
   const priorRedoRanges = (Array.isArray(base.redoRanges) ? base.redoRanges : [])
     .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
-    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+    .map((r) => ({
+      from: Number(r.from),
+      end: Number(r.end),
+      events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)),
+      ...(Array.isArray(r.seqs) ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}),
+    }));
   delete base.redoRanges;
   delete base.truncatedRedo;
   delete base.foldNote;
@@ -2328,25 +2336,85 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const chunkSpans = chunks.map((c) => ({
     start: Number(c?.start),
     end: Number(c?.end),
+    messages: Math.max(1, Number(c?.messages) || 0),
+    seqs: Array.isArray(c?.seqs) && c.seqs.length > 0 ? c.seqs.map(Number).filter(Number.isFinite) : null,
     complete: !(c?.truncated === true || isTruncatedFinish(c?.finish)),
   }));
-  // 完整（未截断）的新折痕可能只覆盖旧重做区间的一部分：把已完成子区间从旧区间扣除，
-  // 只保留仍未覆盖的碎片，避免下一轮对已完成部分重复摘要、重复付费（架构意见）。
-  const completeSpans = chunkSpans.filter((c) => c.complete && Number.isFinite(c.start) && Number.isFinite(c.end) && c.end >= c.start);
-  const subtractCuts = (ranges, cuts) => {
-    let out = ranges.map((r) => ({ ...r }));
+  // 完整（未截断）的新折痕可能只覆盖旧重做区间的一部分：按实际可折事件扣减，
+  // 只保留仍未覆盖的碎片；日志含步骤事件时不能按 seq 跨度编造 events/坐标。
+  const subtractRedoCuts = (ranges, cuts) => {
+    let out = ranges.map((r) => ({ ...r, ...(Array.isArray(r.seqs) ? { seqs: [...r.seqs] } : {}) }));
+    const stripSeqs = (r) => {
+      const { seqs: _ignored, ...rest } = r;
+      return rest;
+    };
     for (const cut of cuts) {
+      if (!Number.isFinite(cut.start) || !Number.isFinite(cut.end) || cut.end < cut.start) continue;
+      const cutSeqs = Array.isArray(cut.seqs) && cut.seqs.length > 0 ? cut.seqs : null;
+      const cutSet = cutSeqs ? new Set(cutSeqs) : null;
       const next = [];
       for (const r of out) {
         if (cut.end < r.from || cut.start > r.end) { next.push(r); continue; }
-        if (cut.start > r.from) next.push({ from: r.from, end: cut.start - 1, events: Math.max(1, cut.start - r.from) });
-        if (cut.end < r.end) next.push({ from: cut.end + 1, end: r.end, events: Math.max(1, r.end - cut.end) });
+        const rSeqs = Array.isArray(r.seqs) && r.seqs.length > 0 ? r.seqs : null;
+        if (rSeqs && cutSet) {
+          const remain = rSeqs.filter((seq) => !cutSet.has(seq));
+          if (remain.length === rSeqs.length) { next.push(r); continue; }
+          if (remain.length === 0) continue;
+          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain });
+          continue;
+        }
+        if (cutSeqs) {
+          const inside = cutSeqs.filter((seq) => seq >= r.from && seq <= r.end);
+          if (inside.length === 0) { next.push(r); continue; }
+          const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
+          const remainEvents = Math.max(0, rEvents - inside.length);
+          if (remainEvents === 0) continue;
+          const minCut = Math.min(...inside);
+          const maxCut = Math.max(...inside);
+          const hasLeft = r.from < minCut;
+          const hasRight = maxCut < r.end;
+          if (hasLeft && !hasRight) { next.push({ ...stripSeqs(r), end: minCut - 1, events: remainEvents }); continue; }
+          if (!hasLeft && hasRight) { next.push({ ...stripSeqs(r), from: maxCut + 1, events: remainEvents }); continue; }
+          if (hasLeft && hasRight) {
+            const leftEvents = remainEvents > 1 ? Math.min(remainEvents - 1, Math.max(1, Math.ceil(remainEvents / 2))) : 0;
+            const rightEvents = remainEvents - leftEvents;
+            if (leftEvents > 0) next.push({ ...stripSeqs(r), end: minCut - 1, events: leftEvents });
+            if (rightEvents > 0) next.push({ ...stripSeqs(r), from: maxCut + 1, events: rightEvents });
+            continue;
+          }
+          // 已知覆盖坐标已夹住整个旧区间但事件数仍有剩余：没有可安全定位的坐标，交回下一轮按实际消息收敛。
+          continue;
+        }
+        // 没有 seq 元数据的历史区间：按重叠范围与事件数扣减（保守，不按跨度追加欠账）。
+        const overlapFrom = Math.max(r.from, cut.start);
+        const overlapTo = Math.min(r.end, cut.end);
+        if (overlapTo < overlapFrom) { next.push(r); continue; }
+        if (overlapFrom === r.from && overlapTo === r.end) continue;
+        const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
+        const overlapSpan = overlapTo - overlapFrom + 1;
+        const cutEvents = Math.max(1, Math.min(rEvents, Number(cut.messages) || overlapSpan));
+        const remainEvents = Math.max(0, rEvents - cutEvents);
+        if (remainEvents === 0) continue;
+        if (overlapFrom === r.from) {
+          next.push({ ...stripSeqs(r), from: overlapTo + 1, events: remainEvents });
+        } else if (overlapTo === r.end) {
+          next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: remainEvents });
+        } else {
+          const leftSpan = overlapFrom - r.from;
+          const rightSpan = r.end - overlapTo;
+          const leftEvents = remainEvents > 1
+            ? Math.min(remainEvents - 1, Math.max(1, Math.round(remainEvents * leftSpan / Math.max(1, leftSpan + rightSpan))))
+            : 0;
+          const rightEvents = remainEvents - leftEvents;
+          if (leftEvents > 0) next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: leftEvents });
+          if (rightEvents > 0) next.push({ ...stripSeqs(r), from: overlapTo + 1, events: rightEvents });
+        }
       }
-      out = next;
+      out = next.filter((r) => r.end >= r.from && (r.events === undefined || r.events > 0));
     }
-    return out.filter((r) => r.end >= r.from);
+    return out;
   };
-  let redoRanges = subtractCuts(priorRedoRanges, completeSpans);
+  let redoRanges = subtractRedoCuts(priorRedoRanges, chunkSpans.filter((c) => c.complete));
   const lastWroteChunk = chunks[chunks.length - 1];
   // 只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
   // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
@@ -2355,11 +2423,21 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     const redoEnd = Number(lastWroteChunk.end);
     const redoFrom = Number(lastWroteChunk.start);
     if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
-      const redoEvents = Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
+      const chunkSeqs = Array.isArray(lastWroteChunk.seqs) && lastWroteChunk.seqs.length > 0
+        ? lastWroteChunk.seqs.map(Number).filter(Number.isFinite)
+        : null;
+      const redoEvents = chunkSeqs !== null ? chunkSeqs.length : Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
       // 已有重做区间完整覆盖新截断区间时不重复登记；否则用新的更宽区间替代被覆盖的旧区间。
-      if (!redoRanges.some((r) => r.from <= redoFrom && r.end >= redoEnd)) {
+      const alreadyCovered = redoRanges.some((r) => {
+        if (chunkSeqs !== null && Array.isArray(r.seqs) && r.seqs.length > 0) {
+          const known = new Set(r.seqs);
+          return chunkSeqs.every((seq) => known.has(seq));
+        }
+        return r.from <= redoFrom && r.end >= redoEnd;
+      });
+      if (!alreadyCovered) {
         redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
-        redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents });
+        redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents, ...(chunkSeqs === null ? {} : { seqs: chunkSeqs }) });
       }
     }
   }
