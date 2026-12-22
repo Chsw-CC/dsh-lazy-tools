@@ -160,6 +160,27 @@ tests["C216 列出债务清单：坏图/无图只跳过，不许让整批请求�
   t.eq(listed.items[0].tail, 5000, "清单项带尾巴大小（面板要显示它）");
 };
 
+tests["C216 自动路径限量前先排除待重做会话：redo 不占满候选名额，手动路径仍可选中"] = (t) => {
+  const graphs = {
+    // 真实形态：截断折痕已写（尾巴 < 阈值），欠账来自 redoRanges；自动路径应整会话跳过这类“纯重做”会话。
+    redo1: { nodes: { n1: { seq: 100 } }, foldMarks: [{ seqStart: 1, seqEnd: 90, trigger: "archive-offline" }], closeout: { redoRanges: [{ from: 10, end: 20, events: 11 }] } },
+    redo2: { nodes: { n1: { seq: 100 } }, foldMarks: [{ seqStart: 1, seqEnd: 90, trigger: "archive-offline" }], closeout: { redoRanges: [{ from: 30, end: 40, events: 11 }] } },
+    normal: { nodes: { n1: { seq: 5000 } }, foldMarks: [] },
+  };
+  const loadGraph = (id) => graphs[id] ?? null;
+  // 自动路径（includeRedo=false）：两个待重做会话被排除，正常欠账仍能入选。
+  const auto = listDebts({ sessionIds: ["redo1", "redo2", "normal"], minEvents: 40, limit: 10, loadGraph, includeRedo: false });
+  t.eq(auto.items.map((x) => x.sessionId), ["normal"], "自动路径排除待重做会话");
+  // 限量场景：limit=1 时 redo 不得占掉唯一名额（过滤必须发生在排序与 limit 之前）。
+  const tight = listDebts({ sessionIds: ["redo1", "redo2", "normal"], minEvents: 40, limit: 1, loadGraph, includeRedo: false });
+  t.eq(tight.items.map((x) => x.sessionId), ["normal"], "限量前排除：normal 不被 redo 挤掉");
+  // 手动路径（默认 includeRedo=true）：redo 会话保留且带重做标记。
+  const manual = listDebts({ sessionIds: ["redo1", "redo2", "normal"], minEvents: 40, limit: 10, loadGraph });
+  t.eq(manual.items.length, 3, "手动路径保留待重做会话");
+  t.eq(manual.items.filter((x) => x.truncatedRedo === true).length, 2, "两个 redo 项带 truncatedRedo 标记");
+  t.eq(manual.items[0].sessionId, "normal", "排序仍按债务权重（normal 尾巴最大排最前）");
+};
+
 tests["C216 补账一圈：取消归档 → resume → 收尾 → **原样归档回去**（失败也还原）"] = async (t) => {
   const archivedIds = ["a1", "a2"];
   const calls = [];

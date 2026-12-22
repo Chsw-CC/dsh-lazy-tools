@@ -69,3 +69,26 @@ tests["C479 分段收尾没折完也要留原因（真机 c460d468：0/2 段、�
   t.eq(all.foldNote, undefined, "折完了不许写'没折完'");
   t.eq(all.folded, 3, "段数照记");
 };
+
+tests["在线分段成功扣除已完成重做区间：完整覆盖则清空，部分覆盖则按真实可折 seq 收敛碎片"] = (t) => {
+  // 完整覆盖：重做区间 [40,60]（可折 seq 40/60），分段成功 covered [40,60] ⇒ 重做清空。
+  const full = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 40, end: 60, events: 2, seqs: [40, 60] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 40, end: 60, events: 2 }], remaining: [] },
+    null, 1000,
+  );
+  t.eq(full.redoRanges, undefined, "完整覆盖后重做区间清空");
+  t.eq(full.partial, undefined, "无剩余缺口时清除 partial");
+  // 部分覆盖：重做区间 [10,60]（seq 10/40/60），分段只成功 covered [40,60] ⇒ 只剩 seq10 碎片。
+  const part = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 10, end: 60, events: 3, seqs: [10, 40, 60] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 40, end: 60, events: 2 }], remaining: [] },
+    null, 1000,
+  );
+  const redos = part.redoRanges ?? [];
+  t.eq(redos.length, 1, "部分覆盖后只剩未覆盖碎片");
+  t.eq(redos[0].from, 10, "碎片起点收敛到真实可折 seq10");
+  t.eq(redos[0].end, 10, "碎片终点按真实坐标，不是序号跨度 39");
+  t.eq(redos[0].events, 1, "碎片事件数是真实可折条数 1，不是跨度 30");
+  t.eq(part.partial, true, "仍有重做碎片时保留 partial");
+};

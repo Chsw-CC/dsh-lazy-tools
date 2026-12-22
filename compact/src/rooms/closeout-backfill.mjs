@@ -84,7 +84,7 @@ export function closeoutSettles(closeout) {
   return true; // 老 closeout（C466 之前写的）：保持原语义
 }
 
-export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
+export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo = false } = {}) {
   const marks = Array.isArray(graph?.foldMarks) ? graph.foldMarks : [];
   const last = marks.filter((mark) => Number.isFinite(Number(mark?.seqEnd))).at(-1);
   const lastFoldSeq = last === undefined ? null : Number(last.seqEnd);
@@ -160,6 +160,13 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
   const gapEvents = headGapEvents + tailGapExtra;
+  // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
+  // ignoreRedo（自动补账选队列）：完全忽略重做区间——只有重做欠账的会话不占名额，
+  // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
+  const redoRanges = ignoreRedo ? [] : (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
+    .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
+    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+  const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
   const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
@@ -168,7 +175,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     ? Number(gapHead.end ?? gapHead.to)
     : explicitTailGap ? tailEnd : NaN;
   const hasGap = headGapEvents > 0 || explicitTailGap;
-  const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
+  const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
    *   —— 只要有一个洞，**整条尾巴就不参与判定**了。
@@ -189,7 +196,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
   const through = Number(graph?.closeout?.chunkedThrough);
   const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
-  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -205,6 +212,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
     ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
+    ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };
 }
 
@@ -222,7 +230,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
  * @param {number} [options.limit] 最多返回几条（默认 {@link DEFAULT_LIMIT}）
  * @returns {{scanned:number, due:number, items:Array<{sessionId:string, tail:number}>}}
  */
-export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_EVENTS, limit = DEFAULT_LIMIT } = {}) {
+export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_EVENTS, limit = DEFAULT_LIMIT, includeRedo = true } = {}) {
   const items = [];
   let scanned = 0;
   for (const raw of sessionIds) {
@@ -236,7 +244,9 @@ export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_
       continue; // 坏图/读不出：跳过，不许让一次面板请求整页 500
     }
     if (!graph || typeof graph !== "object") continue;
-    const debt = debtOfGraph(graph, { minEvents });
+    // 自动路径（includeRedo=false）按「忽略重做区间」判定欠账：只有重做欠账的会话不占名额，
+    // 常规头/尾欠账仍正常入队（不因重做区间把整个会话剔除，架构意见）。
+    const debt = debtOfGraph(graph, { minEvents, ignoreRedo: !includeRedo });
     if (!debt.due) continue;
     items.push({ sessionId, ...debt });
   }
@@ -255,7 +265,7 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
   // ★ C520：排序要算上**前段缺口**。C519 之后 `tail` 可能已经是 0，而 `gapEvents` 还有上万 ——
   //   只按 tail 排，这些会话会永远排在最后，永远轮不到（等于没修）。
   // 与 debtOfGraph 同一去重口径：gapEvents 已是独立于 tail 的额外缺口，不再与 tail 重复计。
-  const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0);
+  const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0) + (Number(x?.redoEvents) || 0);
   list.sort((a, b) => weight(b) - weight(a));
   const capped = Math.max(0, Number(limit) || 0);
   return list.slice(0, capped);

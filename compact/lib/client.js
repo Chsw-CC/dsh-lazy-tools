@@ -567,12 +567,24 @@ const h = React.createElement;
       const error = typeof data.error === "string" && data.error !== "" ? `失败：${data.error}` : null;
       if (error && !results.length) return [error];
       if (data.subagent === true || data.dispatched === true || typeof data.childId === "string") {
-        if (error) return [error, ...warnings];
+        if (error) {
+          // 失败/截断时也必须显示已实际落盘的部分折痕与重做提示，不能只报“未确认成功”。
+          const partialSaved = data.persisted === true && Number(data.segments) > 0;
+          const lines = [error];
+          if (partialSaved) lines.push(data.redo === true
+            ? `已写回 ${Number(data.segments)} 段部分折痕（摘要仍被截断；该区间已保留重做标记，可手动重试）`
+            : `已写回 ${Number(data.segments)} 段部分折痕（摘要仍被截断；未登记重做标记，请核对后手动重跑）`);
+          if (typeof data.report === "string" && data.report !== "") lines.push(data.report);
+          return [...lines, ...warnings];
+        }
         if (data.dispatched !== true) return [typeof data.report === "string" && data.report !== "" ? data.report : "本次没有派生补折子代理", ...warnings];
         const id = String(data.childId ?? "未知");
         const provider = typeof data.provider === "string" && data.provider !== "" ? data.provider : "当前 provider";
         const model = typeof data.model === "string" && data.model !== "" ? data.model : "当前 model";
-        const head = data.ok === true ? `补折子代理 ${id} 已完成 · ${provider}/${model}` : `补折子代理 ${id} 未确认成功 · ${provider}/${model}`;
+        const partial = data.ok !== true && data.truncated === true && data.persisted === true && Number(data.segments) > 0;
+        const head = data.ok === true ? `补折子代理 ${id} 已完成 · ${provider}/${model}`
+          : partial ? `补折子代理 ${id} 已写回部分折痕但摘要仍被截断 · ${provider}/${model}`
+            : `补折子代理 ${id} 未确认成功 · ${provider}/${model}`;
         return typeof data.report === "string" && data.report !== "" ? [head, data.report, ...warnings] : [head, ...warnings];
       }
       if (data.dryRun === true) {
@@ -702,6 +714,9 @@ const h = React.createElement;
         if (typeof json.pendingRecoveryVersion === "string") error.pendingRecoveryVersion = json.pendingRecoveryVersion;
         if (Array.isArray(json.skipped)) error.skipped = json.skipped;
         error.status = res.status;
+        // 补折的业务失败报告（HTTP 200 + ok:false + error）仍须带回完整字段：persisted/segments/
+        // truncated/redo 决定面板能否如实显示“已落地部分折痕、仍欠重做”。HTTP 失败照常抛错。
+        if (action === "backfill-subagent" && res.ok && json && typeof json === "object" && json.subagent === true) error.report = json;
         throw error;
       }
       return json;
@@ -942,6 +957,7 @@ const h = React.createElement;
       // ★ C524：自动补账开关（默认开）——用户明确要的：不用每次手点「补账」
       { key: "autoBackfill", label: "自动补账", hint: "★ 这个开关已停用：引擎不读它，拨了不会有任何效果。真正的总闸是 autoArchiveBackfill（默认关，打开会产生摘要模型费用）；只想补一次就点下面的补账按钮", kind: "boolean" },
       { key: "summaryMode", label: "摘要方式", hint: "hybrid=规则事实+模型润色；rules=零模型调用；llm=全模型", kind: "enum", options: ["hybrid", "rules", "llm"] },
+      { key: "autoContinueSummary", label: "摘要/补折自动续写（付费，默认关）", hint: "输出撞上限时保留首段并自动追加一次续写请求；在线摘要、归档回退和手动补折均生效，可能增加模型费用；默认关，关闭仍保留首段正文", kind: "boolean" },
       { key: "maxTokens", label: "摘要输出上限（tokens）", hint: "太贴边会 MAX_TOKENS 截断", kind: "number", step: 256, min: 256, max: 65536 },
       { key: "hotLedger", label: "热清单", hint: "每步注入失败边清单", kind: "boolean" },
       { key: "hotLedgerMaxTokens", label: "热清单预算（tokens）", hint: "清单自身的 token 上限", kind: "number", step: 50, min: 0, max: 20000 },
@@ -1612,7 +1628,7 @@ const h = React.createElement;
         }
       }, []);
 
-      /** 点一下只派一个补折子代理；不启动后台定时器，也不逐批复用旧的同步补账循环。 */
+      /** 点一下发起一次补折（默认只派一个子代理；开启自动续写时同一次最多 3 次调用）；不启动后台定时器。 */
       const runBackfillSubagent = useCallback(async () => {
         setBackfillBusy(true);
         try {
@@ -1623,7 +1639,7 @@ const h = React.createElement;
           });
           setBackfill(result);
         } catch (e) {
-          setBackfill({ error: String(e?.message ?? e) });
+          setBackfill(e?.report && typeof e.report === "object" ? e.report : { error: String(e?.message ?? e) });
         } finally {
           setBackfillBusy(false);
         }
@@ -1804,7 +1820,7 @@ const h = React.createElement;
       const backfillText = backfillLines(backfill);
       const hasBackfillCatalog = backfillCatalogAvailable(models);
       const backfillCard = h("div", { key: "backfill", style: styles.card },
-        h("div", { style: styles.cardTitle }, "补折（点一下派一个子代理）"),
+        h("div", { style: styles.cardTitle }, "补折（默认一次派发；开启自动续写时单次最多 3 次子代理调用，可能增加费用）"),
         h("div", { style: styles.actions },
           h("div", { style: { flex: "1 1 180px", minWidth: 0 }, "data-backfill-provider": "summarizationProvider" },
             hasBackfillCatalog
@@ -1838,7 +1854,7 @@ const h = React.createElement;
             style: styles.btn,
             disabled: backfillBusy,
             "data-backfill-subagent": "true",
-            title: "补折：点一下派一个子代理",
+            title: "补折：可能产生模型费用；开启 autoContinueSummary 时单次最多 3 次子代理调用（首调 + 续写 + 可能的预算放大重试）",
             onClick: () => { void runBackfillSubagent(); },
           }, backfillBusy ? "补折中…" : "开始补账")),
         ...(backfillText.length ? backfillText : ["—"]).map((line, index) =>

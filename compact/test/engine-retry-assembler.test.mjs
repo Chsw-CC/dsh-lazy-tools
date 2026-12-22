@@ -147,7 +147,7 @@ function resultEvent(callId, text, seq, isError = false) {
 }
 
 /** 造一个「摘要模型配错、当前路由可用」的引擎 + 4 条真实事件。 */
-async function makeRig() {
+async function makeRig(extraConfig = {}) {
   const harness = await import("./engine-harness.test.mjs");
   const { Engine, graphDir, BlockAssembler } = await loadRc5Engine();
   const session = harness.makeSession({ id: "sess-retry-rc5" });
@@ -166,6 +166,7 @@ async function makeRig() {
     auto: false,
     summarizationProvider: BAD_PROVIDER,
     summarizationModel: BAD_MODEL,
+    ...extraConfig,
   });
   await ctx.emitRaw("session/event", session, userEvent("把测试跑绿。", 1));
   await ctx.emitRaw("session/event", session, assistantEvent("c1", "bash", { command: "npm test" }, 2));
@@ -223,4 +224,121 @@ tests["B1-1 回退分支在 rc.5 形状的 BlockAssembler 上必须真的走通�
 
   // ⑤ 不该出现「摘要模型全部不可用」那条误导性 warn（那是旧代码吞掉 TypeError 的痕迹）
   t.notIncludes(ctx.warns.join("\n"), "全部不可用", "不得出现「摘要模型全部不可用」—— 说明回退其实成功了");
+};
+
+tests["#28 摘要流达到输出上限：保留已输出正文并自动续写一次"] = async (t) => {
+  const { engine, ctx, session } = await makeRig({ autoContinueSummary: true });
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    calls += 1;
+    if (calls === 1) {
+      yield { type: "text-delta", text: "## 目标\n- 前半段摘要" };
+      yield { type: "usage", usage: { inputTokens: 10, outputTokens: 90 } };
+      yield { type: "finish", finish: { kind: "max-tokens" } };
+      return;
+    }
+    yield { type: "text-delta", text: "\n## 已建立事实\n- 后半段摘要" };
+    yield { type: "usage", usage: { inputTokens: 12, outputTokens: 30 } };
+    yield { type: "finish", finish: { kind: "stop" } };
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  t.eq(calls, 2, "被输出上限截断后只自动续写一次");
+  const continuation = ctx.streamCalls[1];
+  const tail = continuation.messages.slice(-2);
+  t.eq(tail[0].role, "assistant", "续写请求把已输出正文作为 assistant 轮带回");
+  t.eq(tail[0].content[0].text, "## 目标\n- 前半段摘要", "带回的是截断前已有的正文");
+  t.eq(tail[1].role, "user", "assistant 正文后跟续写指令");
+  t.includes(tail[1].content[0].text, "紧接着上面停下的位置继续写完", "续写指令要求从断点继续、不重复");
+  const text = (out.summary ?? []).map((b) => String(b?.text ?? "")).join("\n");
+  t.includes(text, "## 目标\n- 前半段摘要", "前段正文保留");
+  t.includes(text, "## 已建立事实\n- 后半段摘要", "续写正文拼回同一份摘要");
+  t.eq(out.usage, { inputTokens: 22, outputTokens: 120 }, "两次摘要调用的 usage 合并");
+  t.eq(engine._lastSummaryFinishReason, "stop", "续写完成 ⇒ 最终 finish 为 stop");
+};
+
+tests["#28 摘要续写仍撞上限：保留两段正文并诚实标 max-tokens，不丢首段"] = async (t) => {
+  const { engine, ctx, session } = await makeRig({ autoContinueSummary: true });
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    calls += 1;
+    yield { type: "text-delta", text: calls === 1 ? "## 目标\n- 第一段" : "\n- 第二段" };
+    yield { type: "usage", usage: { inputTokens: 5, outputTokens: 90 } };
+    yield { type: "finish", finish: { kind: "max-tokens" } };
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  t.eq(calls, 2, "只追加一次续写，不无限重发");
+  const text = (out.summary ?? []).map((b) => String(b?.text ?? "")).join("\n");
+  t.includes(text, "## 目标\n- 第一段", "首段正文保留");
+  t.includes(text, "- 第二段", "续写段正文保留");
+  t.eq(engine._lastSummaryFinishReason, "max-tokens", "最终仍被截断必须诚实记账");
+  t.eq(out.usage, { inputTokens: 10, outputTokens: 180 }, "两段 usage 都进账");
+};
+
+tests["#28 续写跨轮正文直接拼接进最终摘要，不在断词处插换行"] = async (t) => {
+  const { engine, ctx, session } = await makeRig({ autoContinueSummary: true });
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    calls += 1;
+    yield { type: "text-delta", text: calls === 1 ? "## 目标\n- 修复 src/engi" : "ne.mjs 的截断续写" };
+    yield { type: "usage", usage: { inputTokens: 2, outputTokens: 8 } };
+    yield { type: "finish", finish: { kind: calls === 1 ? "max-tokens" : "stop" } };
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  const text = (out.summary ?? []).map((block) => String(block?.text ?? "")).join("\n");
+  t.includes(text, "src/engine.mjs", "最终摘要使用跨轮连续正文");
+  t.eq(text.includes("src/engi\nne.mjs"), false, "断词处不得被多块换行拼接拆开");
+};
+
+
+tests["#28 默认关闭：只保留首段正文与截断状态，不追加第二次请求"] = async (t) => {
+  const { engine, ctx, session } = await makeRig();
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    if (options.model === BAD_MODEL) throw new Error("wrong model in switch test");
+    calls += 1;
+    yield { type: "text-delta", text: "## 目标\n- 默认关闭仍保留首段" };
+    yield { type: "usage", usage: { inputTokens: 7, outputTokens: 33 } };
+    yield { type: "finish", finish: { kind: "max-tokens" } };
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  t.eq(calls, 1, "autoContinueSummary 默认 false 不得追加续写请求");
+  const text = (out.summary ?? []).map((b) => String(b?.text ?? "")).join("\n");
+  t.includes(text, "默认关闭仍保留首段", "关闭开关仍保留首段正文");
+  t.eq(out.usage, { inputTokens: 7, outputTokens: 33 }, "保持首轮 usage");
+  t.eq(engine._lastSummaryFinishReason, "max-tokens", "诚实记截断");
+};
+
+tests["#28 续写流在收到正文后异常：合并第二轮已收正文与 usage"] = async (t) => {
+  const { engine, ctx, session } = await makeRig({ autoContinueSummary: true });
+  ctx.streamCalls.length = 0;
+  let calls = 0;
+  ctx.llm.stream = async function* (options) {
+    ctx.streamCalls.push(options);
+    if (options.model === BAD_MODEL) throw new Error("wrong model in exception test");
+    calls += 1;
+    if (calls === 1) {
+      yield { type: "text-delta", text: "## 目标\n- A" };
+      yield { type: "usage", usage: { inputTokens: 10, outputTokens: 20 } };
+      yield { type: "finish", finish: { kind: "max-tokens" } };
+      return;
+    }
+    yield { type: "text-delta", text: "\n- B" };
+    yield { type: "usage", usage: { inputTokens: 5, outputTokens: 7 } };
+    throw new Error("network broke after partial");
+  };
+  const out = await engine.summarize({ messages: [] }, { session, options: {} }, undefined);
+  t.eq(calls, 2, "只续写一次");
+  const text = (out.summary ?? []).map((b) => String(b?.text ?? "")).join("\n");
+  t.includes(text, "## 目标\n- A", "首段保留");
+  t.includes(text, "- B", "异常前第二轮已收到的正文必须保留");
+  t.eq(out.usage, { inputTokens: 15, outputTokens: 27 }, "第二轮已收到的 usage 必须入账");
+  t.eq(engine._lastSummaryFinishReason, "max-tokens", "异常收尾仍是未完成截断");
 };

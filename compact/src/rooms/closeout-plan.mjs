@@ -75,6 +75,8 @@ export function closeoutTargets(debt, closeout) {
     if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) ranges.push({ from, end, events });
   };
   addGap(debt.gap);
+  // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。
+  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
@@ -104,7 +106,9 @@ export function closeoutTargets(debt, closeout) {
 // 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
 export function retainOfflineTargets(next, targets, coveredEnd) {
   const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
+  const keptRedo = Array.isArray(next.redoRanges) ? next.redoRanges : [];
   for (const target of targets) {
+    if (keptRedo.some((r) => Number(r.from) <= Number(target.from) && Number(r.end) >= Number(target.end))) continue;
     if (target.end <= accountedEnd) continue;
     const from = Math.max(target.from, accountedEnd + 1);
     const events = Math.min(target.events, target.end - from + 1);
@@ -333,6 +337,71 @@ export function advanceGap(next, key, covered, complete) {
 }
 
 /**
+ * 在线分段收尾成功后，从 closeout.redoRanges 中扣除已完整成功的 covered 区间。
+ * 优先用重做区间携带的真实可折 seqs；历史区间缺少 seqs 时按事件数（covered.events）
+ * 与坐标重叠扣减，生成碎片只保留剩余事件计数，避免把纯步骤跨度重新记为欠账。
+ */
+function deductRedoRanges(redoRanges, covered) {
+  const cuts = (Array.isArray(covered) ? covered : [])
+    .map((chunk) => ({ start: Number(chunk?.start), end: Number(chunk?.end), events: Number(chunk?.events) }))
+    .filter((chunk) => Number.isFinite(chunk.start) && Number.isFinite(chunk.end) && chunk.end >= chunk.start);
+  let out = (Array.isArray(redoRanges) ? redoRanges : [])
+    .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
+    .map((r) => ({
+      from: Number(r.from),
+      end: Number(r.end),
+      events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)),
+      ...(Array.isArray(r.seqs) ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}),
+    }));
+  const stripSeqs = (r) => {
+    const { seqs: _ignored, ...rest } = r;
+    return rest;
+  };
+  for (const cut of cuts) {
+    const next = [];
+    const cutSpan = cut.end - cut.start + 1;
+    for (const r of out) {
+      if (cut.end < r.from || cut.start > r.end) { next.push(r); continue; }
+      const rSeqs = Array.isArray(r.seqs) && r.seqs.length > 0 ? r.seqs : null;
+      if (rSeqs) {
+        const remain = rSeqs.filter((seq) => seq < cut.start || seq > cut.end);
+        if (remain.length === rSeqs.length) { next.push(r); continue; }
+        if (remain.length === 0) continue;
+        next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain });
+        continue;
+      }
+      const overlapFrom = Math.max(r.from, cut.start);
+      const overlapTo = Math.min(r.end, cut.end);
+      if (overlapTo < overlapFrom) { next.push(r); continue; }
+      const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
+      if (overlapFrom === r.from && overlapTo === r.end) continue;
+      const overlapSpan = overlapTo - overlapFrom + 1;
+      const coveredEvents = Number.isFinite(cut.events) && cut.events > 0
+        ? Math.max(1, Math.min(rEvents, Math.round(cut.events * overlapSpan / Math.max(1, cutSpan))))
+        : overlapSpan;
+      const remainEvents = Math.max(0, rEvents - coveredEvents);
+      if (remainEvents === 0) continue;
+      if (overlapFrom === r.from) {
+        next.push({ ...stripSeqs(r), from: overlapTo + 1, events: remainEvents });
+      } else if (overlapTo === r.end) {
+        next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: remainEvents });
+      } else {
+        const leftSpan = overlapFrom - r.from;
+        const rightSpan = r.end - overlapTo;
+        const leftEvents = remainEvents > 1
+          ? Math.min(remainEvents - 1, Math.max(1, Math.round(remainEvents * leftSpan / Math.max(1, leftSpan + rightSpan))))
+          : 0;
+        const rightEvents = remainEvents - leftEvents;
+        if (leftEvents > 0) next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: leftEvents });
+        if (rightEvents > 0) next.push({ ...stripSeqs(r), from: overlapTo + 1, events: rightEvents });
+      }
+    }
+    out = next.filter((r) => r.end >= r.from && (r.events === undefined || r.events > 0));
+  }
+  return out;
+}
+
+/**
  * ★ C466：收尾折叠的**结局**怎么写回 `closeout`（纯函数，好测）。
  *
  * 由来（2026-11-03 真机验证单）：两次归档都记下了 `closeout`（source=archive、尾巴 7706 / 1069 事件），
@@ -380,7 +449,12 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0;
     advanceGap(next, "offlineUncoveredHead", covered, complete);
     advanceGap(next, "offlineUncoveredTail", covered, complete);
-    const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0;
+    // 在线分段成功也可能是为重做截断区间而来：按 covered 扣除已完成部分，保留失败/未完成碎片。
+    const remainingRedo = deductRedoRanges(base.redoRanges, covered);
+    delete next.redoRanges;
+    delete next.truncatedRedo;
+    if (remainingRedo.length > 0) next.redoRanges = remainingRedo;
+    const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0 || remainingRedo.length > 0;
     if (complete && !hasGap) {
       delete next.partial;
       delete next.chunkedThrough;

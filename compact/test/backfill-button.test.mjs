@@ -150,7 +150,7 @@ function writeDebt(home, id, events = 60) {
   return sessionDir;
 }
 
-async function withFixture(prefix, fn, { debts = ["debt"], config = {}, ctxServices = {} } = {}) {
+async function withFixture(prefix, fn, { debts = ["debt"], debtEvents = 60, config = {}, ctxServices = {} } = {}) {
   const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), prefix));
   const previousEnv = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
   const previousBridge = globalThis[ENGINE_KEY];
@@ -166,7 +166,7 @@ async function withFixture(prefix, fn, { debts = ["debt"], config = {}, ctxServi
     const profile = nodePath.join(home, "profiles", "desktop");
     nodeFs.mkdirSync(profile, { recursive: true });
     nodeFs.writeFileSync(nodePath.join(profile, "cordis.patch.yml"), "- id: agent-default-model\n  provider: fixture-provider\n  model: fixture-model\n");
-    for (const id of debts) writeDebt(home, id);
+    for (const id of debts) writeDebt(home, id, debtEvents);
     const { Engine } = await load();
     const ctx = makeCtx({ services: ctxServices });
     const graphDir = nodePath.join(home, "chess-context");
@@ -864,4 +864,237 @@ tests["㉑ 安全：offline-guard 只保留 structured_output；宿主无 restri
     threw = /restrict is unavailable/.test(String(error?.message ?? error));
   }
   t.eq(threw, true, "宿主无 tools.restrict 时守卫必须 fail-closed 抛错");
+};
+
+tests["#28 补折子代理达到输出上限：保留已有正文并自动续写一次"] = async (t) => {
+  for (const [label, firstOutput, expectNeedle] of [
+    [
+      "有正文",
+      [{ type: "reasoning", text: "内部推理" }, { type: "text", text: "## 目标\n- 前半段摘要" }],
+      "前半段摘要",
+    ],
+    [
+      "只有推理",
+      [{ type: "reasoning", text: "内部推理耗尽预算" }],
+      "还没有产出摘要正文",
+    ],
+  ]) {
+    await withFixture(`gokifu-backfill-max-tokens-${label === "有正文" ? "text" : "reason"}-`, async ({ home, engine }) => {
+      const calls = [];
+      const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+      const runtime = {
+        providers,
+        getProvider(name) { return providers.get(name); },
+        async startActivation(spec) {
+          if (spec.parent === null || typeof spec.parent !== "object") throw new Error("startActivation: spec.parent 缺失");
+          if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new Error("startActivation: spec.prompt 缺失");
+          calls.push(spec);
+          if (calls.length === 1) {
+            return {
+              childId: "child-cut",
+              result: Promise.resolve({ stopReason: "max-tokens", output: firstOutput }),
+              dispose: async () => {},
+            };
+          }
+          return {
+            childId: "child-cont",
+            result: Promise.resolve(summaryResult()),
+            dispose: async () => {},
+          };
+        },
+      };
+      const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+      t.eq(report.ok, true, `${label}: 自动续写后补折成功（${report.error ?? ""}）`);
+      t.eq(calls.length, 2, `${label}: 一次截断只自动续写一个子代理`);
+      const secondPrompt = calls[1].prompt[0].text;
+      t.includes(secondPrompt, expectNeedle, `${label}: 续写任务保留第一轮已产出的正文或明确无正文状态`);
+      t.includes(secondPrompt, "续写要求", `${label}: 续写任务带明确的继续指令`);
+      t.eq(diskMarks(home, "debt").length, 1, `${label}: 续写完成后补折痕真实落盘`);
+    }, { config: { autoContinueSummary: true } });
+  }
+};
+
+
+tests["#28 默认关闭：补折不追加续写，保留截断正文并标记待重做"] = async (t) => {
+  await withFixture("gokifu-backfill-max-tokens-off-", async ({ home, engine }) => {
+    const calls = [];
+    let mode = "cut";
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        if (spec.parent === null || typeof spec.parent !== "object") throw new Error("startActivation: spec.parent 缺失");
+        if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new Error("startActivation: spec.prompt 缺失");
+        calls.push(spec);
+        if (mode === "cut") {
+          return { childId: "child-cut", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 部分首段仍保留" }] }), dispose: async () => {} };
+        }
+        return { childId: "child-ok", result: Promise.resolve(summaryResult()), dispose: async () => {} };
+      },
+    };
+    const first = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(calls.length, 1, "默认关闭时只派发首个子代理：既不追加续写，也不允许离线器再以放大预算重派");
+    t.eq(first.ok, false, "截断未完成不得回执成功");
+    t.eq(first.persisted, true, "部分折痕已落盘");
+    t.eq(first.segments, 1, "实际写回 1 段");
+    t.eq(first.truncated, true, "回执标记截断");
+    t.eq(first.redo, true, "未完成区间保留重做责任");
+    const marks = diskMarks(home, "debt");
+    t.eq(marks.length, 1, "只写一条截断折痕");
+    t.eq(marks[0].truncated, true, "折痕诚实记 truncated");
+    let graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
+    t.includes(String(graph.lastOfflineSummary?.text ?? ""), "部分首段仍保留", "部分正文已落盘而非丢弃");
+    t.eq(graph.closeout?.redoRanges?.length, 1, "落盘 closeout 保留截断区间的重做目标");
+    t.eq(calls.every((c) => !c.prompt[0].text.includes("上一轮已输出部分")), true, "默认关闭时不得出现续写请求");
+    mode = "complete";
+    const second = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(second.ok, true, "手动重试可重新选中带 redo 标记的区间并成功");
+    t.eq(second.truncated, undefined, "成功重做后不再标截断");
+    t.eq(second.redo, undefined, "成功重做后清除重做标记");
+    graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
+    t.eq(graph.closeout?.redoRanges ?? [], [], "成功重做后 closeout 中的重做区间已清除");
+  }, { config: {}, debtEvents: 8 });
+};
+
+tests["#28 续写仍截断：累计两轮正文，第二轮 completed 但无正文仍诚实失败"] = async (t) => {
+  await withFixture("gokifu-backfill-max-tokens-accumulate-", async ({ home, engine }) => {
+    const calls = [];
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        if (calls.length === 1) {
+          return { childId: "child-a", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- A" }] }), dispose: async () => {} };
+        }
+        if (calls.length === 2) {
+          return { childId: "child-b", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "\n- B" }] }), dispose: async () => {} };
+        }
+        throw new Error("放大重试模拟失败");
+      },
+    };
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(report.ok, false, "续写仍截断不得报成功");
+    t.eq(report.truncated, true, "回执保留截断状态");
+    t.eq(report.redo, true, "回执保留待重做标记");
+    const graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
+    const text = String(graph.lastOfflineSummary?.text ?? "");
+    t.includes(text, "## 目标\n- A", "首段正文保留");
+    t.includes(text, "- B", "第二轮续写正文追加而非覆盖首段");
+    t.eq(calls.length >= 2, true, "确实派发了续写子代理");
+    t.includes(calls[1].prompt[0].text, "上一轮已输出部分", "续写提示包含首段正文");
+  }, { config: { autoContinueSummary: true }, debtEvents: 8 });
+};
+
+
+tests["#28 截断前缀与其他缺口并存：保留独立重做目标且不丢未覆盖尾部"] = async (t) => {
+  await withFixture("gokifu-backfill-redo-coexist-", async ({ home, engine }) => {
+    const calls = [];
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        return { childId: "child-prefix", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 前缀摘要未完成" }] }), dispose: async () => {} };
+      },
+    };
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(calls.length, 1, "默认关闭时不追加子代理");
+    t.eq(report.ok, false, "前缀截断不得报成功");
+    t.eq(report.redo, true, "截断前缀保留重做责任");
+    const graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
+    const redos = graph.closeout?.redoRanges ?? [];
+    const tail = graph.closeout?.offlineUncoveredTail;
+    t.eq(redos.length, 1, "截断的已写前缀单独登记为重做区间");
+    t.eq(redos[0].from <= redos[0].end, true, "重做区间坐标有效");
+    t.eq(tail && tail.events > 0, true, "原有未覆盖尾部仍然保留");
+    t.eq(redos[0].end < tail.from, true, "截断前缀与未覆盖尾部是两个独立区间");
+  }, { debtEvents: 60 });
+};
+
+tests["#28 手动续写期间取消：不提交部分折痕并释放子代理"] = async (t) => {
+  await withFixture("gokifu-backfill-cancel-cont-", async ({ home, engine }) => {
+    const calls = [];
+    let disposed = 0;
+    let releaseStarted;
+    const started = new Promise((resolve) => { releaseStarted = resolve; });
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        if (calls.length === 1) {
+          return { childId: "child-first", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 首段正文" }] }), dispose: async () => {} };
+        }
+        releaseStarted(calls.length);
+        return { childId: "child-cont", result: new Promise(() => {}), dispose: async () => { disposed += 1; } };
+      },
+    };
+    const controller = new AbortController();
+    const pending = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime, signal: controller.signal });
+    const count = await started;
+    t.eq(count, 2, "续写子代理已启动");
+    controller.abort(new Error("operator cancelled"));
+    const report = await pending;
+    t.eq(report.ok, false, "取消后不得报成功");
+    t.eq(report.segments ?? 0, 0, "取消后不得写回任何折痕");
+    t.eq(report.persisted ?? false, false, "没有部分折痕落盘");
+    t.eq(diskMarks(home, "debt").length, 0, "图上不得新增折痕");
+    t.eq(disposed >= 1, true, "正在等待的续写子代理被 dispose");
+  }, { debtEvents: 8, config: { autoContinueSummary: true } });
+};
+
+tests["#28 取消后继续启动被拒：异常路径不得提交首段部分折痕"] = async (t) => {
+  await withFixture("gokifu-backfill-cancel-start-reject-", async ({ home, engine }) => {
+    const calls = [];
+    const controller = new AbortController();
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        if (calls.length === 1) {
+          return {
+            childId: "child-first",
+            result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 首段正文" }] }),
+            dispose: async () => {},
+          };
+        }
+        return await new Promise((_, reject) => {
+          const onAbort = () => reject(new Error("startActivation aborted"));
+          if (spec.signal?.aborted) onAbort();
+          else spec.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    };
+    const pending = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime, signal: controller.signal });
+    for (let i = 0; i < 100 && calls.length < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    t.eq(calls.length, 2, "续写子代理已进入启动等待");
+    controller.abort(new Error("operator cancelled"));
+    const report = await pending;
+    t.eq(report.ok, false, "取消后不得报成功");
+    t.eq(report.segments ?? 0, 0, "取消后不得提交部分折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "图上不得新增折痕");
+  }, { debtEvents: 8, config: { autoContinueSummary: true } });
+};
+
+tests["#30 子代理非触顶原因失败但带正文：不得改标截断写回部分折痕"] = async (t) => {
+  await withFixture("gokifu-backfill-error-text-", async ({ home, engine }) => {
+    // 子代理以 error（非输出触顶）结束，但 output 里带了可见正文。
+    // 基线口径：未正常完成的正文一律丢弃；引擎不得把它改标 max-tokens 落盘（架构意见）。
+    const runtime = runtimeFixture([], {
+      stopReason: "error",
+      output: [{ type: "text", text: "## 目标\n- 异常结束带出的正文（非触顶原因）" }],
+    });
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(report.ok, false, "异常结束不得报成功");
+    t.eq(report.persisted ?? false, false, "非触顶失败的正文不得落盘");
+    t.eq(report.segments ?? 0, 0, "没有写回任何部分折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘不得出现新折痕");
+  }, { debtEvents: 60 });
 };

@@ -40,6 +40,32 @@ export function backfillSubagentOutcome(result) {
 }
 
 /**
+ * 从被输出上限截断的子代理结果中保留已经产生的可见正文。推理块不是摘要，
+ * 不计入；`output` 缺省或形状不符时返回空串，由续写提示明确要求直接产出正文。
+ */
+export function backfillSubagentPartialText(result) {
+  const blocks = Array.isArray(result?.output) ? result.output : [];
+  return blocks
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("");
+}
+
+/**
+ * 补折子代理被输出上限截断后的续写任务。有可见正文时把正文作为已输出部分
+ * 交回并要求从断点接续（最终 structured_output 返回完整摘要）；只有推理、
+ * 没有正文时明确要求直接产出摘要，避免再次把预算耗在重复思考上。
+ */
+export function backfillContinuationPrompt(prompt, partial = "") {
+  const task = String(prompt ?? "");
+  const prior = String(partial ?? "");
+  if (prior.trim() === "") {
+    return `${task}\n\n【续写要求】上一轮在输出上限处被截断，还没有产出摘要正文。请直接输出最终摘要并通过 structured_output 的 text 字段返回；不要再复述冗长的思考过程，也不要解释截断。`;
+  }
+  return `${task}\n\n【上一轮已输出部分（因输出上限被截断）】\n<<<PARTIAL\n${prior}\nPARTIAL>>>\n\n【续写要求】请紧接着上面停下的位置继续写完，不要重复已输出内容，不要重新开头，不要解释截断。最终通过 structured_output 的 text 字段返回完整摘要（已输出部分 + 续写部分）。`;
+}
+
+/**
  * 列出宿主 `subagents` 服务已注册的后端名。
  *
  * 为什么不能只写 `runtime.list?.()`：`0.2.2-rc.2` 与 `0.3.0-rc.1` / `rc.3` 的 `SubagentService`

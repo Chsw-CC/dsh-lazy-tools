@@ -46,6 +46,7 @@ const KNOWN_STOPPED = {
   "unsupported-zstd": "当前 Node 不支持 zstd 解压",
   "active-generation-changed": "等待模型期间会话活动代次变化 ⇒ 拒绝旧结果",
   "range-covered": "等待模型期间目标区间已被在线折叠覆盖 ⇒ 拒绝重复折痕",
+  "cancelled": "调用方在模型等待 / 放大重试期间取消 ⇒ 放弃部分折痕，保留欠账",
 };
 
 /** 从源码里抓出所有 `stopped: "xxx"` 字面量。 */
