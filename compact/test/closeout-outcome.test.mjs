@@ -199,7 +199,9 @@ tests["合并截断区间时保留旧稀疏区间不相交的坐标责任"] = (t
   t.eq(redos.length, 2, "旧稀疏记录不整条消失：保留 [1,50] + 追加 [51,150]");
   t.eq(redos[0].from, 1, "不相交责任起点保留");
   t.eq(redos[0].end, 50, "不相交责任终点保留");
+  t.eq(redos[0].events, 2, "保留段 events 用原稀疏计数 2，不被坐标跨度 50 放大");
   t.eq(redos[1].from, 51, "新段起点");
   t.eq(redos[1].end, 150, "新段终点");
+  t.eq(redos[1].events, 3, "新段 events 用其自带计数");
   t.eq(res.partial, true, "截断段保留 partial");
 };

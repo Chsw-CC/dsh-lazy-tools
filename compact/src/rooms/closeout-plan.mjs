@@ -438,11 +438,13 @@ function cutRedoByCoordinates(ranges, from, to) {
       : undefined);
     if (a < from) {
       const seqs = keepSeqs(a, from - 1);
-      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : from - a), ...(seqs ? { seqs } : {}) });
+      // ★ inline 复审（Minor，第十轮）：没有 seqs 时用原区间的已知事件计数（稀疏计数是
+      //   已有证据，不得被坐标跨度放大），仅在缺失时回退到跨度。
+      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : Number(r.events) || (from - a)), ...(seqs ? { seqs } : {}) });
     }
     if (b > to) {
       const seqs = keepSeqs(to + 1, b);
-      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : b - to), ...(seqs ? { seqs } : {}) });
+      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : Number(r.events) || (b - to)), ...(seqs ? { seqs } : {}) });
     }
   }
   return out;
@@ -521,9 +523,14 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0 || remainingRedo.length > 0;
     if (complete && !hasGap) {
       delete next.partial;
+      // ★ 架构复审（trivial，第十轮）：在线结清也会删除 chunkedThrough——先把它转存为
+      //   offlineVerifiedThrough（与离线写回同一证据通道），保住已提交边界；否则后续手动
+      //   收尾会从更早折痕重建尾部、重发已提交的后缀。
+      const settledThrough = Math.max(Number(base.chunkedThrough) || 0, Number(next.offlineVerifiedThrough) || 0);
       delete next.chunkedThrough;
       delete next.foldError;
       delete next.foldNote;
+      if (settledThrough > 0) next.offlineVerifiedThrough = settledThrough;
     } else if (folded < chunks || result.remaining?.length > 0 || hasGap) {
       next.partial = true;
       if (covered.length) {

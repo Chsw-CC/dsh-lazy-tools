@@ -3985,22 +3985,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               }
               const out = settled.value;
               // ★ inline 复审（Major）：以 max-tokens 截断结束的在线段不能当“完成”去扣重做区间 / 推进头尾缺口。
-              //   这里按段记录截断状态（与离线 isTruncatedFinish 同源正则，读本段 lastExternalFold 指纹），
-              //   runChunkedCloseout 把它带进 covered，applyCloseoutOutcome 只用未截断段扣减。
-              // ★ inline 复审（Minor）：lastExternalFold 是共享账本槽，#recordExternalFold 每次成功
-              //   compactRegion 都覆盖它。若另一会话的提交恰好落在本段 regionWork resolve 与此处之间的
-              //   微任务窗口，直接读 finishReason 会拿到对方的值（完整段被误记截断、或截断段沿用错误核销）。
-              //   只在归属匹配（同 session + 同区间）时采用本段 finishReason；归属不匹配时保守视为截断，
-              //   保留重做责任——宁可重折，不可漏折。
-              const lefForTrunc = this.ledgerBudget?.lastExternalFold ?? null;
-              const lefIsOurs = lefForTrunc !== null && typeof lefForTrunc === "object"
-                && String(lefForTrunc.session ?? "") === String(foldSession?.id ?? "")
-                && Number(lefForTrunc.seqStart) === Number(start)
-                && Number(lefForTrunc.seqEnd) === Number(end);
-              // ★ inline 复审（Major）：复用权威 isTruncatedFinish——它还认推断截断标记 max(assumed)
-              //   （finish 读不到、completion 顶到 98% 预算时反推为撞满 max_tokens）；自造正则会漏掉它，
-              //   让推断截断段被误记完整、丢失重做责任。
-              const chunkTruncated = !lefIsOurs || isTruncatedFinish(lefForTrunc?.finishReason);
+              //   runChunkedCloseout 把截断状态带进 covered，applyCloseoutOutcome 只用未截断段扣减。
+              // ★ inline 复审（Minor，第十轮）：截断状态直接用 regionWork 在 compactRegion 返回后
+              //   就地记录的结果（归属校验 + isTruncatedFinish 都在 wrapper 内）——不在返回后再读
+              //   共享账本槽：两次读取之间的微任务间隙可能被另一会话覆盖，把已完成段误标截断、
+              //   多登记重做并重折该段。
+              const chunkTruncated = settled.chunkTruncated === true;
               const withTrunc = out !== null && typeof out === "object" ? { ...out, chunkTruncated } : out;
               if (raced === "timeout") {
                 // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。
