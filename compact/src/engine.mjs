@@ -628,6 +628,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.archiveDecisions = new WeakSet();
     this.waitingArchives = new Map();
     this.manualCloseouts = new Map();
+    // ★ inline 复审（Minor，镜像 PR #39）：每次外部折叠的**专属归属记录**（键=会话+区间）。
+    //   共享的 lastExternalFold 槽在 await 恢复的微任务间隙可能被其他会话覆盖，专属键不会。
+    this.externalFoldClaims = new Map();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -3831,6 +3834,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         boundary: foldBoundaryOf(g, range),
         quality: summaryText === "" ? null : safeMeasureFoldQuality({ graph: g, range, summaryText, modelText }),
       };
+      // ★ inline 复审（Minor，镜像 PR #39）：同键覆盖（每次同区间折叠刷新），regionWork
+      //   读取后删除——共享槽的微任务间隙覆盖问题在这里被键隔离解决。
+      this.externalFoldClaims?.set(`${session.id}:${start}:${end}`, { at: budget.lastExternalFold.at, finishReason });
       this.#persistLedgerBudget();
     } catch (error) {
       if (process.env.GOKIFU_DEBUG_C198 === "1") console.error("[C198] record failed:", error);
@@ -3962,12 +3968,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   const value = await this.compactRegion(start, end, this.#asAgent(target), controller.signal);
                   // ★ inline 复审（Major）：宿主提交可能在超时宽限期（waitForCancellation 1500ms）之后才返回，
                   //   走 release 迟到补账路径——那里按 planned.chunks 构造 covered，没有截断状态，会把
-                  //   迟到的截断提交当完整段核销、清除重做责任。这里在 compactRegion 返回后**就地**按同一
-                  //   归属条件（ourStamp：session+区间+时间）记录截断状态，随结果带回给 release。
-                  //   归属不匹配时保守视为截断（宁可重折，不可漏折）。
-                  const lefLate = this.ledgerBudget?.lastExternalFold ?? null;
-                  const ownedLate = ourStamp();
-                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(lefLate?.finishReason) };
+                  //   迟到的截断提交当完整段核销、清除重做责任。这里在 compactRegion 返回后**就地**记录
+                  //   截断状态，随结果带回给 release；归属不匹配时保守视为截断（宁可重折，不可漏折）。
+                  // ★ inline 复审（Minor，镜像 PR #39）：归属判定读**本次调用的专属 claim**（会话+区间键），
+                  //   不读共享的 lastExternalFold——await 恢复的微任务间隙里共享槽可能已被其他会话覆盖，
+                  //   把完整提交误判成截断、多记 redo 并重折该段。读后删除，防止陈旧累积。
+                  const claimKey = `${foldSession?.id ?? ""}:${start}:${end}`;
+                  const claim = this.externalFoldClaims?.get(claimKey) ?? null;
+                  this.externalFoldClaims?.delete(claimKey);
+                  // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
+                  // 回退到共享槽指纹判定——真宿主走 claim 通道，不受微任务间隙影响。
+                  const lefFallback = claim === null ? this.ledgerBudget?.lastExternalFold ?? null : null;
+                  const ownedLate = claim !== null
+                    ? Number(claim.at ?? 0) >= foldStartedAt
+                    : ourStamp();
+                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason) };
                 } catch (error) {
                   return { ok: false, error };
                 }

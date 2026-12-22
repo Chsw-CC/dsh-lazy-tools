@@ -300,7 +300,12 @@ export function advanceGap(next, key, covered, complete) {
   // 仅当覆盖区间自带真实 events 计数时才启用该推断：无 events 的普通覆盖不允许把单个尾段当整段前缀
   // （unverified finding：{from:10,end:60,events:6} 只覆盖 [50,60] 时不得清空整个缺口）。
   const sparseGap = events < end - from + 1;
-  let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0;
+  // ★ inline 复审（架构，镜像 PR #39）：前缀推断只从**与缺口起点衔接**的段启用——
+  //   孤立落在缺口中部/末端的段（如 redo/尾债目标）不是计划前缀，当前缀扣会让 cursor
+  //   越过缺口终点而误删整条缺口（events 余额丢失）。末端对齐的段由后端扣减分支处理
+  //   （保留前部），与 r3-00 的清账语义一致。
+  let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
+    && Number(chunks[0].start) <= from;
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;
@@ -530,18 +535,30 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           const gFrom = Number(gap.from ?? gap.start);
           const gEnd = Number(gap.end ?? gap.to);
           if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+          const overlaps = committedRanges
+            .filter((r) => r.end >= gFrom && r.start <= gEnd)
+            .sort((a, b) => a.start - b.start);
+          if (overlaps.length === 0) continue;
           let deducted = 0;
-          let lastEnd = gFrom - 1;
-          for (const r of committedRanges) {
-            if (r.end < gFrom || r.start > gEnd) continue;
+          for (const r of overlaps) {
             const overlapSpan = Math.min(r.end, gEnd) - Math.max(r.start, gFrom) + 1;
-            deducted += Number.isFinite(r.events) && r.events > 0 ? Math.min(r.events, overlapSpan) : overlapSpan;
-            lastEnd = Math.max(lastEnd, Math.min(r.end, gEnd));
+            deducted += Math.min(r.events, overlapSpan);
           }
           const oldEvents = Number(gap.events) || (gEnd - gFrom + 1);
-          const newEvents = Math.max(0, oldEvents - deducted);
-          if (newEvents <= 0 || lastEnd >= gEnd) { delete next[key]; continue; }
-          if (lastEnd + 1 > gFrom) next[key] = { ...gap, from: lastEnd + 1, events: newEvents };
+          const newEvents = Math.max(0, oldEvents - Math.min(deducted, oldEvents));
+          // ★ inline 复审（Minor，第十一轮）：截断段已被既有重做区间覆盖（含包含关系）时不再登记。
+          // ★ 架构复审（minor，镜像 PR #39）：删除只看计数余额——覆盖只抵达缺口**末端**的回执
+          //   不能删掉整条缺口：前部坐标没有提交证据，advanceGap 的后端扣减语义就是保留前部，
+          //   后续补折也不会从普通尾部回扫折痕边界之前的坐标。from 只在从缺口起点起被**连续**
+          //   覆盖时推进（保留中/尾部空洞之后的未提交部分）。
+          if (newEvents <= 0) { delete next[key]; continue; }
+          let cursor = gFrom;
+          for (const r of overlaps) {
+            if (r.end < cursor) continue;
+            if (r.start > cursor) break;
+            cursor = r.end + 1;
+          }
+          if (cursor > gFrom && cursor <= gEnd) next[key] = { ...gap, from: cursor, events: newEvents };
         }
       }
     }

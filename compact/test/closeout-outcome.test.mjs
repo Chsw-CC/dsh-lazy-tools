@@ -290,3 +290,21 @@ tests["缺口只提交首段且截断时，未提交后缀原样保留（不因�
   t.eq(redos[0].end, 20, "重做终点");
   t.eq(res.partial, true, "截断段保留 partial");
 };
+
+tests["覆盖只抵达缺口末端时不删前部：计数与坐标分别保留"] = (t) => {
+  // 计划段只落在显式缺口 [1,100] 的末端（[80,100] 提交 20 条），前部 [1,79] 不在本轮范围。
+  // advanceGap 的后端扣减语义是保留前部——结算器不得因覆盖抵达缺口终点就删整条缺口。
+  const res = applyCloseoutOutcome(
+    { source: "archive", offlineUncoveredHead: { from: 1, end: 100, events: 50 } },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [
+      { start: 80, end: 100, events: 20, truncated: false },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const gap = res.offlineUncoveredHead;
+  t.eq(gap?.events > 0, true, "前部未提交坐标保留在缺口（后端扣减，不删整条）");
+  t.eq(gap.from, 1, "缺口起点不动");
+  t.eq(gap.end, 79, "缺口终点收窄到已提交段之前");
+  t.eq(gap.events, 30, "事件数按实际扣减（50-20）");
+  t.eq(res.partial, true, "缺口仍有 30 条未折余额，保持 partial");
+};

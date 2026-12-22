@@ -1714,10 +1714,14 @@ export async function runOfflineFold({
             usagePending = true;
             lateUsage = lateUsageReceipt(attempt, billed, firstCalls).catch(() => null);
           } else {
-            billedCalls = firstCalls + attemptCount(receipt.calls);
+            const retryCalls = attemptCount(receipt.calls);
+            billedCalls = firstCalls + retryCalls;
             // 重试已结束也可能只有调用次数。保留首轮账单，不用空回执冲掉已知用量。
             const retryUsage = verifiedRetryUsage(receipt.usage);
-            usagePending = retryUsage === null;
+            // ★ inline 复审（Minor，Low value，镜像 PR #39）：区分「未派发」与「已派发但用量未知」——
+            //   零调用重试（billedCalls: 0 / usage: null）没有任何调用在途、不会产生迟到回执，
+            //   不新增也不清除待确认标记；已派发但拿不到用量才置 usagePending。
+            if (retryCalls > 0) usagePending = retryUsage === null;
             if (retryUsage) billed = sumFoldUsage(billed, retryUsage);
             if (retryUsage || receipt.response) hasAggregate = true;
             const bigger = receipt.response;
