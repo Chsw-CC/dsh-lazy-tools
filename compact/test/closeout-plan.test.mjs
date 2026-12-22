@@ -51,14 +51,15 @@ tests["大缺口按预算截断，真实终点和整段未规划的尾债都要�
   t.ok(plan.chunks.every(c => c.end - c.start + 1 === 10 && c.estTokens === 20_000));
   t.eq(plan.remaining, [{ from: 61, end: 1000, events: 940 }, { from: 1101, end: 1150, events: 50 }]);
   g.closeout = finishPlan(g, plan);
-  t.eq(g.closeout.offlineUncoveredHead, plan.remaining[0]);
+  // ★ resuming（分段推进痕迹）随 advanceGap 写回，是下一轮衔接判定的计划前缀证据。
+  t.eq(g.closeout.offlineUncoveredHead, { ...plan.remaining[0], resuming: true });
   t.eq(g.closeout.partial, true);
   t.eq(planChunkedCloseout(g, { maxTokens: 20_000 }).chunks[0].start, 61);
 
   const sparse = graphWithDebt({ offlineUncoveredHead: { from: 1, end: 99, events: 11 } }, 100, 100, 2000);
   const small = planChunkedCloseout(sparse, { maxTokens: 20_000, maxChunks: 1 });
   t.eq(small.remaining, [{ from: 91, end: 99, events: 1 }]);
-  t.eq(finishPlan(sparse, small).offlineUncoveredHead, small.remaining[0]);
+  t.eq(finishPlan(sparse, small).offlineUncoveredHead, { ...small.remaining[0], resuming: true });
   const none = planChunkedCloseout(sparse, { maxTokens: 1000 });
   t.eq(none.chunks, [], "单个事件已超预算，不强制发起请求");
   t.eq(none.remaining, [sparse.closeout.offlineUncoveredHead]);

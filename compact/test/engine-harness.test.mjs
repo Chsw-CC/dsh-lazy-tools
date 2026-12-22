@@ -2426,8 +2426,9 @@ tests["R2 单段收尾按新增折痕推进旧的尾缺口，保留未覆盖部�
   const { Engine, graphDir } = await load();
   const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
   for (const [start, end, expected] of [
-    [101, 140, undefined], [101, 120, { from: 121, end: 140, events: 20 }],
-    [121, 140, { from: 101, end: 120, events: 20 }], [141, 150, { from: 101, end: 140, events: 40 }],
+    // ★ resuming（分段推进痕迹）随 advanceGap 写回，是下一轮衔接判定的计划前缀证据。
+    [101, 140, undefined], [101, 120, { from: 121, end: 140, events: 20, resuming: true }],
+    [121, 140, { from: 101, end: 120, events: 20, resuming: true }], [141, 150, { from: 101, end: 140, events: 40 }],
   ]) {
     const dir = nodePath.join(graphDir, `r2-gap-${start}-${end}`);
     const ctx = makeCtx();

@@ -631,6 +631,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     // ★ inline 复审（Minor，镜像 PR #39）：每次外部折叠的**专属归属记录**（键=会话+区间）。
     //   共享的 lastExternalFold 槽在 await 恢复的微任务间隙可能被其他会话覆盖，专属键不会。
     this.externalFoldClaims = new Map();
+    // ★ inline 复审（Minor + 架构，镜像 PR #40 第十五轮）：claim 只为**正在等待凭据的分段调用**
+    //   登记——waiting 集合是「确有接收者」的登记；pressure/tier-2/宿主直调不登记，
+    //   regionWork 结束（含异常）即清理，避免凭据随引擎运行时间跨会话累积。
+    this.externalFoldClaimsWaiting = new Set();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -3834,9 +3838,19 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         boundary: foldBoundaryOf(g, range),
         quality: summaryText === "" ? null : safeMeasureFoldQuality({ graph: g, range, summaryText, modelText }),
       };
-      // ★ inline 复审（Minor，镜像 PR #39）：同键覆盖（每次同区间折叠刷新），regionWork
-      //   读取后删除——共享槽的微任务间隙覆盖问题在这里被键隔离解决。
-      this.externalFoldClaims?.set(`${session.id}:${start}:${end}`, { at: budget.lastExternalFold.at, finishReason });
+      // ★ inline 复审（Minor + 架构，镜像 PR #40 第十五轮）：只有**正在等待凭据的分段调用**
+      //   （waiting 里有键）才登记 claim；pressure/tier-2/宿主直接折叠没有接收者，不写。
+      //   超容量时清最老的键，防御长期运行累积。
+      {
+        const claimKey = `${session.id}:${start}:${end}`;
+        if (this.externalFoldClaimsWaiting?.has(claimKey)) {
+          if (this.externalFoldClaims.size >= 64) {
+            const oldest = this.externalFoldClaims.keys().next().value;
+            if (oldest !== undefined) this.externalFoldClaims.delete(oldest);
+          }
+          this.externalFoldClaims.set(claimKey, { at: budget.lastExternalFold.at, finishReason });
+        }
+      }
       this.#persistLedgerBudget();
     } catch (error) {
       if (process.env.GOKIFU_DEBUG_C198 === "1") console.error("[C198] record failed:", error);
@@ -3963,6 +3977,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 );
               };
               const beforeStamp = ourStamp();
+              const claimKey = `${foldSession?.id ?? ""}:${start}:${end}`;
+              this.externalFoldClaimsWaiting?.add(claimKey);
               const regionWork = (async () => {
                 try {
                   const value = await this.compactRegion(start, end, this.#asAgent(target), controller.signal);
@@ -3973,7 +3989,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   // ★ inline 复审（Minor，镜像 PR #39）：归属判定读**本次调用的专属 claim**（会话+区间键），
                   //   不读共享的 lastExternalFold——await 恢复的微任务间隙里共享槽可能已被其他会话覆盖，
                   //   把完整提交误判成截断、多记 redo 并重折该段。读后删除，防止陈旧累积。
-                  const claimKey = `${foldSession?.id ?? ""}:${start}:${end}`;
+                  this.externalFoldClaimsWaiting?.delete(claimKey);
                   const claim = this.externalFoldClaims?.get(claimKey) ?? null;
                   this.externalFoldClaims?.delete(claimKey);
                   // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
@@ -3984,6 +4000,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                     : ourStamp();
                   return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason) };
                 } catch (error) {
+                  // 异常路径同样清理等待登记与残留 claim（正常路径在读后/写时已清）。
+                  this.externalFoldClaimsWaiting?.delete(claimKey);
+                  this.externalFoldClaims?.delete(claimKey);
                   return { ok: false, error };
                 }
               })();

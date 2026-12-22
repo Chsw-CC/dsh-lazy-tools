@@ -300,12 +300,13 @@ export function advanceGap(next, key, covered, complete) {
   // 仅当覆盖区间自带真实 events 计数时才启用该推断：无 events 的普通覆盖不允许把单个尾段当整段前缀
   // （unverified finding：{from:10,end:60,events:6} 只覆盖 [50,60] 时不得清空整个缺口）。
   const sparseGap = events < end - from + 1;
-  // ★ inline 复审（架构，镜像 PR #39）：前缀推断只从**与缺口起点衔接**的段启用——
-  //   孤立落在缺口中部/末端的段（如 redo/尾债目标）不是计划前缀，当前缀扣会让 cursor
-  //   越过缺口终点而误删整条缺口（events 余额丢失）。末端对齐的段由后端扣减分支处理
-  //   （保留前部），与 r3-00 的清账语义一致。
+  // ★ inline 复审（架构，镜像 PR #39）：前缀推断需要**计划前缀证据**——gap.resuming 标记
+  //   （分段推进痕迹）或段与 cursor 坐标衔接。孤立落在缺口中部/末端的段（如 redo/尾债目标，
+  //   原始缺口无 resuming）不是计划前缀，当前缀扣会让 cursor 越过缺口终点而误删整条缺口；
+  //   而稀疏缺口的合法计划段（按真实节点坐标切分，段间坐标可跳）靠 resuming 证据继续衔接，
+  //   不会因起点晚于 from 被误拒。
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
-    && Number(chunks[0].start) <= from;
+    && (Number(chunks[0].start) <= from || gap?.resuming === true);
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;
@@ -341,7 +342,7 @@ export function advanceGap(next, key, covered, complete) {
   }
   if (touched || cursor > from || end < originalEnd) {
     if (events <= 0 || cursor > end) delete next[key];
-    else next[key] = { from: cursor, end, events: Math.max(1, events) };
+    else next[key] = { from: cursor, end, events: Math.max(1, events), resuming: true };
   }
 }
 
@@ -457,11 +458,17 @@ function cutRedoByCoordinates(ranges, from, to) {
     };
     if (a < from) {
       const seqs = keepSeqs(a, from - 1);
-      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}) });
+      // ★ inline 复审（Major，镜像 PR #40 第十五轮）：原范围带精确 seqs 且过滤后为空 ⇒
+      //   该碎片没有待重做事件，必须丢弃——比例回退会凭空造出无法清账的假债务。
+      if (!(Array.isArray(r.seqs) && seqs !== undefined && seqs.length === 0)) {
+        out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}) });
+      }
     }
     if (b > to) {
       const seqs = keepSeqs(to + 1, b);
-      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(to + 1, b)), ...(seqs ? { seqs } : {}) });
+      if (!(Array.isArray(r.seqs) && seqs !== undefined && seqs.length === 0)) {
+        out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(to + 1, b)), ...(seqs ? { seqs } : {}) });
+      }
     }
   }
   return out;
@@ -558,7 +565,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             if (r.start > cursor) break;
             cursor = r.end + 1;
           }
-          if (cursor > gFrom && cursor <= gEnd) next[key] = { ...gap, from: cursor, events: newEvents };
+          // ★ inline 复审（Minor，镜像 PR #40 第十五轮）：游标未推进（覆盖只在中/尾部）时
+          //   也要保存已扣减的计数——否则已提交部分继续计入缺口欠账。游标推进时用推进后
+          //   起点；推进本身是分段接管证据，打 resuming 供下一轮衔接判定。
+          if (cursor > gFrom && cursor <= gEnd) next[key] = { ...gap, from: cursor, events: newEvents, resuming: true };
+          else next[key] = { ...gap, events: newEvents };
         }
       }
     }
