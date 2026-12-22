@@ -204,23 +204,27 @@ export function planChunkedCloseout(graph, { maxTokens = CLOSEOUT_MAX_FOLD_TOKEN
  */
 export async function runChunkedCloseout({ chunks = [], deadline = 0, fold, now = Date.now } = {}) {
   let folded = 0;
+  // ★ inline 复审（Major）：把每段截断状态带进 covered，供 applyCloseoutOutcome 只用
+  //   “真正完整折成”的段去扣重做区间 / 推进缺口；截断段保留重做责任。
+  const covered = [];
   for (const chunk of chunks) {
     const remaining = deadline - now();
-    if (remaining <= 0) return { folded, stopped: "deadline", error: null };
+    if (remaining <= 0) return { folded, stopped: "deadline", error: null, covered };
     try {
       // ★ C531：**"调用了"不等于"折了"**。宿主 `compactRegion` 可能安静地什么都不做
       //   （真机 1286ce28：closeout.folded=1，而 ledgerBudget 为 null、foldMarks 一条没多）。
       //   `fold` 返回 `{folded:false}` 就说明这一段是空转 ⇒ 不计入，并且停下来说明原因。
       const r = await fold(chunk.start, chunk.end, remaining);
       if (r !== null && r !== undefined && typeof r === "object" && r.folded === false) {
-        return { folded, stopped: "no-op", error: null };
+        return { folded, stopped: "no-op", error: null, covered };
       }
       folded += 1;
+      covered.push({ start: chunk.start, end: chunk.end, events: chunk.events, truncated: r?.chunkTruncated === true });
     } catch (error) {
-      return { folded, stopped: "error", error };
+      return { folded, stopped: "error", error, covered };
     }
   }
-  return { folded, stopped: "done", error: null };
+  return { folded, stopped: "done", error: null, covered };
 }
 
 /**
@@ -446,11 +450,16 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     next.chunkedChunks = chunks;
     // 计划可能被 maxChunks 截断。旧结果没有 remaining，不能借此清掉已有的 partial。
     const covered = Array.isArray(result.covered) ? result.covered.slice(0, folded) : [];
-    const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0;
-    advanceGap(next, "offlineUncoveredHead", covered, complete);
-    advanceGap(next, "offlineUncoveredTail", covered, complete);
+    // ★ inline 复审（Major）：以 max-tokens 截断的在线段不是“完成”，不能用来扣重做区间 /
+    //   推进头尾缺口，否则截断摘要被记成完整、重做责任被错误清除。只用未截断段扣减；
+    //   截断区间保留重做责任，等下一轮真正折完。无截断标记时（旧回执/测试）全部参与，向后兼容。
+    const foldableCovered = covered.filter((chunk) => !chunk || chunk.truncated !== true);
+    const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0
+      && foldableCovered.length === covered.length;
+    advanceGap(next, "offlineUncoveredHead", foldableCovered, complete);
+    advanceGap(next, "offlineUncoveredTail", foldableCovered, complete);
     // 在线分段成功也可能是为重做截断区间而来：按 covered 扣除已完成部分，保留失败/未完成碎片。
-    const remainingRedo = deductRedoRanges(base.redoRanges, covered);
+    const remainingRedo = deductRedoRanges(base.redoRanges, foldableCovered);
     delete next.redoRanges;
     delete next.truncatedRedo;
     if (remainingRedo.length > 0) next.redoRanges = remainingRedo;

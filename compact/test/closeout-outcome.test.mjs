@@ -92,3 +92,25 @@ tests["在线分段成功扣除已完成重做区间：完整覆盖则清空，�
   t.eq(redos[0].events, 1, "碎片事件数是真实可折条数 1，不是跨度 30");
   t.eq(part.partial, true, "仍有重做碎片时保留 partial");
 };
+
+tests["在线分段截断段不扣重做区间：max-tokens 段保留重做责任，未截断段完整覆盖才清空"] = (t) => {
+  // 重做区间 [40,60]（可折 seq 40/60）；在线分段 covered 含一个截断段 ⇒ 不扣减，重做保留。
+  const trunc = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 40, end: 60, events: 2, seqs: [40, 60] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 40, end: 60, events: 2, truncated: true }], remaining: [] },
+    null, 1000,
+  );
+  const redos = trunc.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段不扣减，重做区间保留");
+  t.eq(redos[0].from, 40, "重做区间起点不变");
+  t.eq(redos[0].end, 60, "重做区间终点不变");
+  t.eq(trunc.partial, true, "有截断段时保留 partial");
+  // 未截断段 [40,60] 完整覆盖 ⇒ 重做清空、partial 清除。
+  const ok = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 40, end: 60, events: 2, seqs: [40, 60] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 40, end: 60, events: 2, truncated: false }], remaining: [] },
+    null, 1000,
+  );
+  t.eq(ok.redoRanges, undefined, "未截断段完整覆盖后重做清空");
+  t.eq(ok.partial, undefined, "完整覆盖且无缺口时清除 partial");
+};

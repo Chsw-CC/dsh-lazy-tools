@@ -1483,8 +1483,12 @@ async function callAmplified(callModel, prompt, options) {
 }
 
 function attemptCount(calls) {
+  // 显式 0 = 本轮确实没有派发任何模型调用（如默认关闭续写时的拒绝分支返回 billedCalls:0），
+  // 必须按实记 0，不能当缺失算成 1，否则离线账本会把被拒绝的放大重试多记一次调用
+  // （架构意见：本地审计要靠调用计数核对付费控制）。仅缺失/非法值才回退 1 兼容旧回执。
+  if (calls === null || calls === undefined || calls === "") return 1;
   const count = Math.floor(Number(calls));
-  return Number.isSafeInteger(count) && count > 0 ? count : 1;
+  return Number.isSafeInteger(count) && count >= 0 ? count : 1;
 }
 
 function verifiedRetryUsage(usage) {

@@ -3969,10 +3969,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 throw settled.error;
               }
               const out = settled.value;
+              // ★ inline 复审（Major）：以 max-tokens 截断结束的在线段不能当“完成”去扣重做区间 / 推进头尾缺口。
+              //   这里按段记录截断状态（与离线 isTruncatedFinish 同源正则，读本段 lastExternalFold 指纹），
+              //   runChunkedCloseout 把它带进 covered，applyCloseoutOutcome 只用未截断段扣减。
+              const chunkTruncated = /^(?:max[-_]?tokens?|length)$/i.test(String(this.ledgerBudget?.lastExternalFold?.finishReason ?? ""));
+              const withTrunc = out !== null && typeof out === "object" ? { ...out, chunkTruncated } : out;
               if (raced === "timeout") {
                 // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。
                 chunkOfflineFallbackAllowed = out?.folded === false;
-                if (out?.folded === true || (out?.shadowedRange?.start === start && out.shadowedRange.end === end)) return out;
+                if (out?.folded === true || (out?.shadowedRange?.start === start && out.shadowedRange.end === end)) return withTrunc;
               }
               const g1 = (() => {
                 try {
@@ -3992,7 +3997,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 }
                 return { folded: false, skipped: "no-op" };
               }
-              return out;
+              return withTrunc;
             } finally {
               if (timer !== null) clearTimeout(timer);
             }
@@ -4006,7 +4011,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           );
         }
         // 说清"这次折到哪儿、还剩多少" —— 大到 6 段装不下的尾巴需要**再调一次**才能折完
-        const covered = chunks.slice(0, folded);
+        // ★ inline 复审（Major）：用 runChunkedCloseout 带回截断状态的 covered（每段 {start,end,events,truncated}）。
+        const covered = Array.isArray(outcome.covered) ? outcome.covered : chunks.slice(0, folded);
         const remaining = planned.remaining;
         const unplanned = remaining?.reduce((sum, range) => sum + range.events, 0) ?? "未知";
         this.ctx.logger?.info?.(
@@ -5141,7 +5147,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
       // 无普通缺口且非续折时，窗口终点也必须夹到首个目标（如重做区间 [1,50]），
       // 否则会一直扩到 maxSeq 并把已折后缀重复送去摘要；小缺口合并仍走下方 gapWorthFolding 分支。
-      const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
+      // ★ 架构复审（minor）：首个目标是重做区间（手动补折选中较早的截断区间）且其后另有显式尾缺口时，
+      //   gapEnd>0 会走 Infinity 分支把窗口拉到 maxSeq，将重做区间与尾缺口之间已折的历史重复送模型、
+      //   写出重叠折痕。首目标被某重做区间包含时同样夹到它；尾缺口推迟到下一轮（架构意见接受此代价）。
+      //   自动路径（ignoreRedo）的 redoRanges 为空，firstTargetIsRedo 恒 false，不受影响。
+      const firstTargetIsRedo = Array.isArray(debt.redoRanges) && debt.redoRanges.some(
+        (r) => Number(r?.from) <= Number(targets[0].from) && Number(r?.end) >= Number(targets[0].end),
+      );
+      const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
       // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
       //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
       //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
