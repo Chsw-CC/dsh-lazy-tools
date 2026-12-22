@@ -164,3 +164,21 @@ tests["截断子段被既有重做区间覆盖时不重复登记（含包含关�
   t.eq(redos[0].events, 100, "保留稀疏区间真实事件计数（不是 140）");
   t.eq(res.partial, true, "未折完保留 partial");
 };
+
+tests["新截断段完整包含旧重做区间时先扣除再追加：并集不重复累计"] = (t) => {
+  // 旧重做 [1,40]；本轮首段 [1,60] 截断后 deadline 停止。重做并集是 [1,60]=60 条，
+  // 不得累计成 40+60=100（debtOfGraph 的 redoEvents 会放大费用估计与补折排序权重）。
+  const res = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 1, end: 40, events: 40 }] },
+    { tier: "chunked", folded: 1, chunks: 2, covered: [
+      { start: 1, end: 60, events: 60, truncated: true },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "旧区间被新段完整包含：扣除后只剩并集一条");
+  t.eq(redos[0].from, 1, "并集起点");
+  t.eq(redos[0].end, 60, "并集终点");
+  t.eq(redos[0].events, 60, "并集事件数 60，不是 100");
+  t.eq(res.partial, true, "截断段保留 partial");
+};

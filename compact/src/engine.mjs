@@ -2827,7 +2827,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             if (index < 0) return;
             const next = applyCloseoutOutcome(graph.closeout, {
               tier: "chunked", folded: 1, chunks: planned.chunks.length - index,
-              covered: [planned.chunks[index]], remaining: planned.remaining,
+              // ★ inline 复审（Major）：迟到提交也要带截断状态——宿主以 max-tokens 结束的段
+              //   不能被结算器当完整段核销（否则清除正常路径保留的重做责任）。
+              covered: [{ ...planned.chunks[index], truncated: host.chunkTruncated === true }], remaining: planned.remaining,
               tailThrough: planned.tailThrough, stopped: index + 1 < planned.chunks.length ? "deadline" : "done",
             });
             next.folded = next.chunkedFolded = index + 1;
@@ -3957,7 +3959,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               const beforeStamp = ourStamp();
               const regionWork = (async () => {
                 try {
-                  return { ok: true, value: await this.compactRegion(start, end, this.#asAgent(target), controller.signal) };
+                  const value = await this.compactRegion(start, end, this.#asAgent(target), controller.signal);
+                  // ★ inline 复审（Major）：宿主提交可能在超时宽限期（waitForCancellation 1500ms）之后才返回，
+                  //   走 release 迟到补账路径——那里按 planned.chunks 构造 covered，没有截断状态，会把
+                  //   迟到的截断提交当完整段核销、清除重做责任。这里在 compactRegion 返回后**就地**按同一
+                  //   归属条件（ourStamp：session+区间+时间）记录截断状态，随结果带回给 release。
+                  //   归属不匹配时保守视为截断（宁可重折，不可漏折）。
+                  const lefLate = this.ledgerBudget?.lastExternalFold ?? null;
+                  const ownedLate = ourStamp();
+                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(lefLate?.finishReason) };
                 } catch (error) {
                   return { ok: false, error };
                 }

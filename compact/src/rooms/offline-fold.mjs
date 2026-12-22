@@ -1486,13 +1486,10 @@ function attemptCount(calls) {
   // 显式 0 = 本轮确实没有派发任何模型调用（如默认关闭续写时的拒绝分支返回 billedCalls:0），
   // 必须按实记 0，不能当缺失算成 1，否则离线账本会把被拒绝的放大重试多记一次调用
   // （架构意见：本地审计要靠调用计数核对付费控制）。仅缺失/非法值才回退 1 兼容旧回执。
-  // ★ inline 复审（Minor）：false、空白/空串、无效小数等无效回执必须按无效值回退 1，
-  //   不能被 Number() 转成 0 而计为零次调用；仅当输入是合法数字（或可解析的数字串）时才接受显式 0。
+  // ★ inline 复审（Minor）：callModel 契约中 billedCalls 是数字——数字 0 按实记 0，
+  //   其余（"0" 等字符串、false、空白、小数）都是契约外的无效回执，一律回退 1，
+  //   不被 Number() 转成 0 而把重试计成零次调用。
   if (typeof calls === "number") return Number.isInteger(calls) && calls >= 0 ? calls : 1;
-  if (typeof calls === "string" && calls.trim() !== "") {
-    const num = Number(calls);
-    return Number.isInteger(num) && num >= 0 ? num : 1;
-  }
   return 1;
 }
 

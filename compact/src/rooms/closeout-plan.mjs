@@ -479,7 +479,14 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       // ★ inline 复审（Minor）：截断段已被既有重做区间覆盖（含包含关系）时不再登记，
       //   否则 debtOfGraph 会把重叠部分重复计数、放大费用估计与补折排序权重。
       if (remainingRedo.some((r) => Number(r?.from) <= from && Number(r?.end) >= to)) continue;
-      remainingRedo = [...remainingRedo, { from, end: to, events: Number(chunk.events) || (to - from + 1) }];
+      // ★ inline 复审（Minor）：反过来，新截断段完整包含（或部分相交）旧重做区间时，
+      //   先按坐标扣除相交部分再追加本段——否则旧 [1,40] + 新段 [1,60] 会累计出 100 条
+      //   重做事件（实际并集只有 60）。deductRedoRanges 按坐标切割并保留稀疏真实计数。
+      const chunkEvents = Number(chunk.events) || (to - from + 1);
+      remainingRedo = [
+        ...deductRedoRanges(remainingRedo, [{ start: from, end: to, events: chunkEvents }]),
+        { from, end: to, events: chunkEvents },
+      ];
     }
     delete next.redoRanges;
     delete next.truncatedRedo;

@@ -2723,6 +2723,11 @@ tests["独立归档在手动分段超时后接续，迟到提交只结算实际�
     calls.push([start, end]);
     if (calls.length === 1) await new Promise(resolve => setTimeout(resolve, 1750));
     else { second.resolve(); await release.promise; }
+    // 宿主成功提交的证据链：真宿主 compactRegion 会写 lastExternalFold 指纹（C587 空转判定靠它），
+    // 桩必须同步补上——否则迟到记账的归属校验拿不到证据，保守判截断、追加 redo，归档接续会重折本段。
+    engine.ledgerBudget.lastExternalFold = {
+      at: Date.now(), session: session.id, seqStart: start, seqEnd: end, finishReason: null,
+    };
     return { shadowedRange: { start, end }, shadowedSeqs: [start, end] };
   };
   const first = await engine.closeoutNow({ session });
