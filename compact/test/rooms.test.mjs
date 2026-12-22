@@ -572,18 +572,20 @@ export const tests = {
     // 动态 import 房间，直接比对块内容 —— 这是「一个字节都不许变」的机器判据。
     return import(pathToFileURL(nodePath.join(SRC, "rooms", "preset-format.mjs")).href).then((room) => {
       const block = room.engineBlock();
-      t.eq(block.length, 30, "engineBlock 行数（C524 +autoBackfill；Q1-UI +queryRecall；C698 +autoArchiveBackfill；C709 +foreignPresets）");
+      t.eq(block.length, 31, "engineBlock 行数（C524 +autoBackfill；Q1-UI +queryRecall；C698 +autoArchiveBackfill；C709 +foreignPresets；自动续写开关 +1）");
       t.eq(block[0], "# ★ 压缩后端：棋谱式增量 fold（失败记忆 + 手割 + 置换检测）。", "首行注释");
       t.eq(block[3], "- id: gokifu-compact", "id 行");
       t.eq(block[4], "  name: 'dsh-gokifu-compact/engine'", "name 行（单引号）");
       t.eq(block[8], "    firstFoldRatio: 0.30      # 首折阈值：只作用于本会话第一次 fold（0 = 关闭）", "S8 首折行（紧跟在 thresholdRatio 之后）");
-      t.eq(block[22], "    queryRecall: false         # 按当前问题里的文件/符号补已有证据（默认关，零模型调用）", "Q1-UI 召回开关行（面板可开关，默认关）");
-      t.eq(block[24], "    tier2After: 8", "tier2After 行（Q1-UI 之后整体下移一位）");
-      t.eq(block[27], "    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续", "C210 的收尾行");
-      t.eq(block[28], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "C316 收尾上限行");
-      t.ok(block[29].startsWith("    foreignPresets: '' "), "末行是 C709 的第三方接管开关（默认空 = 不碰别人的预设）");
+      t.eq(block[16], "    autoContinueSummary: false # 摘要/补折撞输出上限时自动续写一次（默认关，可能额外付费）", "自动续写开关行（默认关，位于 summaryMode 之后）");
+      t.eq(block[23], "    queryRecall: false         # 按当前问题里的文件/符号补已有证据（默认关，零模型调用）", "Q1-UI 召回开关行（面板可开关，默认关）");
+      t.eq(block[25], "    tier2After: 8", "tier2After 行（Q1-UI 之后整体下移一位）");
+      t.eq(block[28], "    closeoutTimeoutMs: 90000 # 收尾折叠硬超时；超时只记日志，归档继续", "C210 的收尾行");
+      t.eq(block[29], "    closeoutMaxFoldTokens: 150000 # 分段收尾的单段输入上限（宿主窗口大时可调大，减少补账轮次）", "C316 收尾上限行");
+      t.ok(block[30].startsWith("    foreignPresets: '' "), "末行是 C709 的第三方接管开关（默认空 = 不碰别人的预设）");
       const parsed = room.parseEngineBlock(block.join("\n"));
-      t.eq(Object.keys(parsed.config).length, 24, "配置键数（C524 +1；Q1-UI +1；C698 +1；C709 +1）");
+      t.eq(Object.keys(parsed.config).length, 25, "配置键数（C524 +1；Q1-UI +1；C698 +1；C709 +1；自动续写 +1）");
+      t.eq(parsed.config.autoContinueSummary, false, "autoContinueSummary 默认解析为布尔 false");
       t.eq(parsed.config.queryRecall, false, "queryRecall 解析成布尔 false（不是字符串）");
       t.eq(parsed.config.thresholdRatio, 0.45, "thresholdRatio 数值型");
       t.eq(parsed.config.firstFoldRatio, 0.3, "firstFoldRatio 数值型（0.30 → 0.3）");

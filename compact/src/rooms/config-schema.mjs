@@ -89,6 +89,14 @@ export const SCHEMA = Object.freeze([
   { key: "autoArchiveBackfill", type: "boolean", default: false, where: "preset", label: "自动补账（付费，默认关）", desc: "后台自动补折已归档会话的尾巴。★ 打开会**产生摘要模型费用**（真机实测历史花费 $11.05、真实使用 0 次，故默认关闭）；关闭时仍可用面板的补账按钮手动补一次" },
   { key: "summaryMode", type: "enum", values: ["hybrid", "rules", "llm"], default: "hybrid", where: "preset", label: "摘要方式", desc: "hybrid=规则事实+模型润色；rules=零模型调用；llm=完全交给模型" },
   {
+    key: "autoContinueSummary",
+    type: "boolean",
+    default: false,
+    where: "preset",
+    label: "摘要/补折自动续写（付费，默认关）",
+    desc: "输出撞上限时保留首段正文，并自动追加一次续写请求；在线摘要、归档收尾离线回退、手动补折子代理均生效（单次补折最多 3 次子代理调用，含可能的放大重试），可能增加模型费用。默认关闭；关闭后仍保留首段正文，只是不再追加请求。写入 preset 的 autoContinueSummary: true 开启，false 或不写即关闭。",
+  },
+  {
     key: "growthFloorTokens",
     type: "number",
     default: 40000,
@@ -181,6 +189,7 @@ export const PRESET_KEYS = Object.freeze([
   "autoBackfill",
   "autoArchiveBackfill",
   "summaryMode",
+  "autoContinueSummary",
   "maxTokens",
   "summarizationProvider",
   "summarizationModel",
@@ -238,6 +247,7 @@ const LABEL_ORDER = Object.freeze([
   // ★ C698：付费总闸进面板 —— 标签顺序里紧跟它替代的那个旧键，读者一眼能看出"新开关在哪"。
   "autoArchiveBackfill",
   "summaryMode",
+  "autoContinueSummary",
   "maxTokens",
   "hotLedger",
   "hotLedgerMaxTokens",
@@ -298,6 +308,8 @@ export function resolveConfig(raw = {}) {
   const c = raw ?? {};
   const out = {
     summaryMode: describe("summaryMode").values.includes(c.summaryMode) ? c.summaryMode : describe("summaryMode").default,
+    // 新增付费续写：只认字面 true，默认关；关闭时仍保留首段正文，仅不追加额外模型请求。
+    autoContinueSummary: c.autoContinueSummary === true,
     thresholdRatio: num(c.thresholdRatio, describe("thresholdRatio").default),
     firstFoldRatio: num(c.firstFoldRatio, describe("firstFoldRatio").default),
     headroomTokens: num(c.headroomTokens, describe("headroomTokens").default),
@@ -425,7 +437,7 @@ export function describeConfig(presetConfig = {}) {
  * 配置面版本号（对外契约）。加键 = +1，删键/重排 = +1 并同步发布说明。
  * C709：2 → 3（新增 `foreignPresets`，追加在末尾 —— 不改动既有键序）。
  */
-export const CONFIG_SCHEMA_VERSION = 3;
+export const CONFIG_SCHEMA_VERSION = 4; // 新增 autoContinueSummary（自动续写开关，默认关）
 
 export function validatePatch(patch = {}) {
   const editable = new Set(Object.keys(configDefaults()));

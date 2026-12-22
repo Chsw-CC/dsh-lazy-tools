@@ -2263,6 +2263,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
   const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
   const base = { ...(graphRef.closeout ?? {}) };
+  delete base.truncatedRedo;
   delete base.foldNote;
   delete base.foldError;
   delete base.chunkStopped;
@@ -2317,8 +2318,22 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         }
       : {}),
   };
+  // 截断的最后一段虽然已写折痕，但内容未完成：把它重新登记为尾部欠账，保留重做责任。
+  // 自动补账会跳过 truncatedRedo 标记，避免同预算无限重跑；手动补折/重试仍可重新选中该区间。
+  const lastWroteChunk = chunks[chunks.length - 1];
+  // 只对上游明确报告截断 finish（max-tokens / length）的折痕保留重做责任；
+  // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
+  const lastWroteTruncated = isTruncatedFinish(lastWroteChunk?.finish);
+  if (lastWroteTruncated && uncoveredTail === 0 && uncoveredHead === 0 && remainingGap <= 0) {
+    const redoEnd = Number(lastWroteChunk.end);
+    const redoFrom = Number(lastWroteChunk.start);
+    const redoEvents = Math.max(1, Number(lastWroteChunk.messages) || (Number.isFinite(redoEnd - redoFrom) ? redoEnd - redoFrom + 1 : 1));
+    graphRef.closeout.offlineUncoveredTail = { from: redoFrom, end: redoEnd, events: redoEvents };
+    graphRef.closeout.partial = true;
+    graphRef.closeout.truncatedRedo = true;
+  }
   return {
-    marksAdded: chunks.length, partial,
+    marksAdded: chunks.length, partial: partial || lastWroteTruncated,
     ...(pending.length ? { pendingUsage: Promise.all(pending).then(receipts => receipts.filter(Boolean)) } : {}),
   };
 }

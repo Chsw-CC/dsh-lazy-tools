@@ -3419,7 +3419,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       purpose: "compaction",
       ...(signal === undefined ? {} : { signal }),
     });
-    const summaryTextOf = (into) => into.blocks()
+    const summaryTextOfBlocks = (blocks) => blocks
       .filter((block) => block?.type === "text")
       .map((block) => String(block.text ?? ""))
       .join("");
@@ -3439,18 +3439,19 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     };
     const SUMMARY_CONTINUE_PROMPT = "上一条摘要回答因输出 token 上限被截断。请紧接着上面停下的位置继续写完：不要重复已写出的内容，不要重新开头，不要解释截断，保持原有 Markdown 结构和语言，直接续写剩余部分。";
     const SUMMARY_EMPTY_CONTINUE_PROMPT = "上一轮达到输出 token 上限时还没有写出摘要正文。请直接输出最终摘要正文，不要重新复述冗长的思考过程，保持所需 Markdown 结构。";
+    const allowSummaryContinuation = this.chess.autoContinueSummary === true;
     const runStream = async (t, into) => {
       let current = into;
       let text = "";
       let usage;
       let finish;
       let nextMessages = messages;
-      // One automatic continuation after a provider cut (finish=max-tokens): the
-      // partial answer is kept as the assistant turn and the model is asked to
-      // continue from the breakpoint. A continuation that is still cut is kept
-      // as partial output for the caller's normal truncated accounting, not lost.
+      // 保留每轮原始块（含图片/推理）：contentHasImage 必须在投影成纯文本之前检查原始输出，
+      // 否则正常结束但夹带图片的响应会被合成文本块掩盖成“合法文本摘要”。
+      const rawBlocks = [];
       for (let round = 0; round < 2; round += 1) {
         if (round === 1) {
+          if (!allowSummaryContinuation) break;
           if (signal?.aborted) break;
           nextMessages = text.trim() === ""
             ? [...messages, { role: "user", content: [{ type: "text", text: SUMMARY_EMPTY_CONTINUE_PROMPT }] }]
@@ -3465,6 +3466,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           for await (const chunk of this.ctx.llm.stream(buildOptions(t, nextMessages))) current.push(chunk);
         } catch (error) {
           if (round === 0 || text.trim() === "" || signal?.aborted) throw error;
+          // 非取消异常：第二轮已经收到的正文和 usage 仍要并入最终结果，再按截断收尾。
+          const partialBlocks = typeof current?.blocks === "function" ? current.blocks() : [];
+          rawBlocks.push(...partialBlocks);
+          usage = sumUsage(usage, current?.usage);
+          text += summaryTextOfBlocks(partialBlocks);
           this.ctx.logger?.warn?.(`chess-context: 摘要续写请求失败，保留已输出正文（${String(error?.message ?? error)}）`);
           finish = { kind: "max-tokens" };
           break;
@@ -3473,7 +3479,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const finishKind = typeof finish === "string" ? finish : finish?.kind ?? finish?.reason?.kind ?? null;
         const finishFailure = typeof finish === "object" ? finish?.failure : undefined;
         usage = sumUsage(usage, current.usage);
-        const addition = summaryTextOf(current);
+        const roundBlocks = typeof current?.blocks === "function" ? current.blocks() : [];
+        rawBlocks.push(...roundBlocks);
+        const addition = summaryTextOfBlocks(roundBlocks);
         text += addition;
         if (finishKind === "error" || finishKind === "aborted") {
           if (round === 0 || text.trim() === "" || signal?.aborted) {
@@ -3488,6 +3496,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (round === 1 && addition.trim() === "" && text.trim() !== "") finish = { kind: "max-tokens" };
           break;
         }
+        if (round === 0 && !allowSummaryContinuation) break;
       }
       const lastKind = typeof finish === "string" ? finish : finish?.kind ?? finish?.reason?.kind ?? null;
       if (lastKind === "max-tokens" && text.trim() === "") {
@@ -3495,11 +3504,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         error.code = "MAX_TOKENS";
         throw error;
       }
-      return {
-        blocks: () => text === "" ? [] : [{ type: "text", text }],
-        usage,
-        finish,
-      };
+      return { blocks: () => rawBlocks, usage, finish };
     };
 
     // ★ 2026-10-29 实机暴露：preset 把摘要模型配成 `magpie/ima/deepseek-v4.1-flash`，
@@ -4204,9 +4209,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // then retry with a doubled budget, so cap all activations for one manual
       // backfill attempt while still allowing the normal initial + continuation.
       const MAX_BACKFILL_CHILD_RUNS = 3;
-      const callModel = async (prompt, { maxTokens, signal: foldSignal }) => {
+      const callModel = async (prompt, { maxTokens, signal: foldSignal, deadline = null }) => {
         modelSettled = new Promise((resolve) => { settleModel = resolve; });
         const childSignal = foldSignal ?? signal;
+        const allowContinuation = this.chess.autoContinueSummary === true;
         let runs = 0;
         let partial = "";
         let lastStopReason = null;
@@ -4226,6 +4232,28 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             let activation = null;
             let disposal = null;
             let detachAbort = null;
+            let contAbort = null;
+            let contTimer = null;
+            let roundSignal = childSignal;
+            // 续写轮必须早于外层 deadline 收手：给 runOfflineFold 的首段筛选/写回预留时间，
+            // 超时只中止本轮续写并交回首段，不触发外层 race 的空 chunks（Major deadline finding）。
+            if (round === 1 && Number.isFinite(Number(deadline))) {
+              const remainingMs = Number(deadline) - Date.now();
+              const reserveMs = Math.min(30_000, Math.max(2_000, Math.round(remainingMs * 0.2)));
+              const limitMs = remainingMs - reserveMs;
+              if (!(limitMs > 0)) {
+                childError ??= "补折续写未启动：剩余时间不足";
+                break;
+              }
+              contAbort = new AbortController();
+              contTimer = setTimeout(() => {
+                if (!contAbort.signal.aborted) contAbort.abort(new Error("backfill continuation deadline"));
+              }, Math.max(1, Math.floor(limitMs)));
+              contTimer?.unref?.();
+              roundSignal = childSignal && typeof AbortSignal.any === "function"
+                ? AbortSignal.any([childSignal, contAbort.signal])
+                : contAbort.signal;
+            }
             const disposeChild = () => {
               if (disposal === null && activation !== null) {
                 disposal = (async () => {
@@ -4248,7 +4276,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 provider: backend,
                 label: "归档补折",
                 delivery: "caller",
-                signal: childSignal,
+                signal: roundSignal,
                 parent,
                 agentPreset: offlinePreset,
                 prompt: [{
@@ -4266,13 +4294,51 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               });
               childId = activation.childId;
               const abortChild = () => { void disposeChild(); };
-              if (childSignal?.aborted === true) await disposeChild();
-              else if (typeof childSignal?.addEventListener === "function") {
-                childSignal.addEventListener("abort", abortChild, { once: true });
-                detachAbort = () => childSignal.removeEventListener("abort", abortChild);
+              if (roundSignal?.aborted === true) await disposeChild();
+              else if (typeof roundSignal?.addEventListener === "function") {
+                roundSignal.addEventListener("abort", abortChild, { once: true });
+                detachAbort = () => roundSignal.removeEventListener("abort", abortChild);
               }
               progress({ stage: "dispatched", childId, provider: route.provider, model: route.model });
-              const result = await activation.result;
+              let result;
+              if (round === 1 && contAbort !== null) {
+                // 只等 activations 的结果或本轮内部截止；不把外层 foldAbort 当成续写超时，
+                // 这样首段正文能在 foldDeadline 之前交回并写回。
+                const TIMED_OUT = Symbol("backfill-continuation-timeout");
+                result = await new Promise((resolve, reject) => {
+                  let settled = false;
+                  const onAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(TIMED_OUT);
+                  };
+                  if (roundSignal?.aborted) onAbort();
+                  else {
+                    roundSignal?.addEventListener("abort", onAbort, { once: true });
+                    Promise.resolve(activation.result).then((value) => {
+                      if (settled) return;
+                      settled = true;
+                      roundSignal?.removeEventListener("abort", onAbort);
+                      resolve(value);
+                    }, (error) => {
+                      if (settled) return;
+                      settled = true;
+                      roundSignal?.removeEventListener("abort", onAbort);
+                      reject(error);
+                    });
+                  }
+                });
+                if (result === TIMED_OUT) {
+                  void disposeChild();
+                  childError ??= childSignal?.aborted === true ? "补折已取消" : "补折续写达到内部截止时间，保留已输出正文";
+                  return {
+                    text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
+                    finish: partial.trim() !== "" ? "max-tokens" : "stop",
+                  };
+                }
+              } else {
+                result = await activation.result;
+              }
               if (disposal !== null) await disposal;
               const outcome = backfillSubagentOutcome(result);
               if (childSignal?.aborted === true) {
@@ -4286,9 +4352,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 return { text: outcome.text, usage: null, billedUsage: null, billedCalls: runs, model: route.model, finish: "stop" };
               }
               const prior = backfillSubagentPartialText(result);
-              if (prior.trim() !== "") partial = prior;
+              // 第二轮子代理只输出续写片段；累计而不是覆盖首段（unverified finding）。
+              if (prior.trim() !== "") partial += prior;
               lastStopReason = String(result?.stopReason ?? "unknown");
-              if (result?.stopReason === "max-tokens" && round === 0) {
+              if (result?.stopReason === "max-tokens" && round === 0 && allowContinuation) {
                 this.ctx.logger?.warn?.(
                   `chess-context: 补折子代理达到输出 token 上限${prior.trim() === "" ? "（无正文）" : `，保留 ${prior.length} 字符正文`}，自动继续一次`,
                 );
@@ -4299,7 +4366,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               childError = outcome.error;
               return {
                 text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
-                finish: result?.stopReason === "max-tokens" ? "max-tokens" : "stop",
+                // 只有 outcome.ok 的成功路径才清除截断状态；第二轮 completed 但没有有效正文时仍是未完成。
+                finish: partial.trim() !== "" ? "max-tokens" : "stop",
               };
             } catch (error) {
               childError = String(error?.message ?? error).slice(0, 300);
@@ -4308,13 +4376,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 finish: partial.trim() === "" ? "stop" : "max-tokens",
               };
             } finally {
+              if (contTimer !== null) clearTimeout(contTimer);
               detachAbort?.();
               if (foldSignal?.aborted === true) await disposeChild();
             }
           }
           return {
             text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
-            finish: lastStopReason === "max-tokens" ? "max-tokens" : "stop",
+            finish: partial.trim() !== "" ? "max-tokens" : "stop",
           };
         } finally {
           settleModel?.();
@@ -4357,6 +4426,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if (!persisted && commitConfirmed) persisted = true;
       const flushError = typeof report?.results?.[0]?.persistError === "string" ? report.results[0].persistError : null;
       const scanMessage = scanUnconfirmed && Number(report?.due ?? 0) === 0 ? (typeof report?.scanError === "string" && report.scanError !== "" ? report.scanError : "无法确认补折范围，请恢复目录访问后重试") : null;
+      // 回执与离线账本以实际被采纳的折痕为准：若落盘折痕仍 truncated / finish=max-tokens，
+      // 即使子代理某一轮报 completed，也不能清掉错误宣称成功；该区间已标记 redo 保留重做责任。
+      const resultTruncated = wrote && (firstResult?.truncated === true || (resultId !== "" && (() => {
+        try {
+          const mark = this.graphs.get(resultId)?.foldMarks?.at(-1);
+          return mark?.truncated === true || /^(?:max[-_]?tokens?|length)$/i.test(String(mark?.finishReason ?? ""));
+        } catch { return false; }
+      })()));
+      const redoPending = resultTruncated && (firstResult?.redo === true || (resultId !== "" && this.graphs.get(resultId)?.closeout?.truncatedRedo === true));
+      if (resultTruncated) childError ??= "补折摘要达到输出上限或未写完：已保留部分折痕并标记为待重做";
       const ok = !reportMissing && childError === null && flushError === null && scanMessage === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
       const stopped = report?.results?.[0]?.stopped;
       const error = childError ?? report?.error ?? flushError ?? scanMessage ?? (report?.cancelled === true ? "补折已取消" : null) ??
@@ -4376,8 +4455,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         ...(scanUnconfirmed ? { scanIncomplete: true } : {}),
         results: Array.isArray(report?.results) ? report.results : [],
         ...(report?.busy === true ? { busy: true } : {}),
+        ...(resultTruncated ? { truncated: true } : {}),
+        ...(redoPending ? { redo: true } : {}),
         ...(error === null ? {} : { error }),
-        report: noDebt ? "没有待补折会话" : scanMessage !== null ? "无法确认补折范围" : flushError !== null ? "折痕落盘失败" : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
+        report: noDebt ? "没有待补折会话" : scanMessage !== null ? "无法确认补折范围" : flushError !== null ? "折痕落盘失败" : resultTruncated && persisted ? "已写回 1 段部分折痕（截断，已保留重做标记）" : wrote && persisted ? "已写回 1 段折痕" : "本次没有新增折痕",
       };
     } catch (error) {
       return { ok: false, subagent: true, dispatched: false, error: String(error?.message ?? error).slice(0, 300) };
@@ -4543,6 +4624,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   而机器越忙、尾巴越大的会话越容易被排到前面 —— 这是"永远补不动"的结构性原因。
       //   现在：先按「有日志 + 日志 >5 分钟没动」过滤，再排序取前 max 个。
       const liveSkipIds = [];
+      const redoDeferredIds = [];
       // 会话目录名精确映射（与历史接管索引同一规则）：旧实现用路径子串匹配，
       // 当 A 的 session id 恰巧出现在 B 的路径/目录名里时会误认成 A 还有日志并补到错文件。
       // I2/I12：按目录保留全部候选并按与读取一致的优先级排序（标准日志优先），
@@ -4566,6 +4648,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       };
       const exactLogFor = (id) => exactLogCandidatesFor(id)[0] ?? null;
       const withLog = (listed.items ?? []).filter((item) => {
+        // 截断部分折痕保留重做标记：自动 tick 不用同预算反复烧钱，手动补折仍可选它重试。
+        if (options?.manual !== true && item.truncatedRedo === true) {
+          redoDeferredIds.push(String(item.sessionId ?? ""));
+          return false;
+        }
         const want = String(item.sessionId ?? "").replace(/^session-/, "");
         if (want === "") return false;
         const logPath = exactLogFor(item.sessionId ?? want);
@@ -4768,6 +4855,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ C599：0 产出（取不到模型 / 撞 deadline / no-range）就别在同一会话上连打，
           //   让补位去试下一个 —— 真机那轮 5 次失败全是同一个原因，连打只多花时间
           if (foldedNow === 0) break;
+          // 截断折痕标记了重做责任：同一自动 tick 内不要用同预算反复重折（手动补折会再选它）。
+          if (outcome?.redo === true) break;
           if (!stillDue) break;
           if (Date.now() - tickStart > budgetMs) break;
           if (autoBackfillSegmentBlocker(this._backfillSegMs || spent, budgetMs - (Date.now() - tickStart)) !== null) break;
@@ -4786,6 +4875,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           ...(lastOutcome?.committed === true ? { committed: true } : {}),
           ...(lastOutcome?.verifiedEmpty === true ? { verifiedEmpty: true } : {}),
           ...(lastOutcome?.baselineReplaced === true ? { baselineReplaced: true } : {}),
+          ...(lastOutcome?.truncated === true ? { truncated: true } : {}),
+          ...(lastOutcome?.redo === true ? { redo: true } : {}),
         });
         try {
           this._backfillLastPicked.set(id, Date.now());
@@ -5190,19 +5281,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         signal.addEventListener("abort", abortFromCaller, { once: true });
         detachCallerAbort = () => signal.removeEventListener("abort", abortFromCaller);
       }
-      const callModel = async (prompt, { maxTokens, signal: callSignal = null } = {}) => {
+      const callModel = async (prompt, { maxTokens, signal: callSignal = null, deadline = null } = {}) => {
         // C559/C578/C600：无头 + 关思考；用活跃回合捕获的 llm 句柄，不直连网关。
         const assembler = new BlockAssembler();
         const llmHandle = this._llmHandle ?? this.ctx.llm;
         // usage=被采用的 assembler；billedUsage/billedCalls=本轮全部 attempt（含失败）。
         let billedUsage = null;
         let billedCalls = 0;
-        const streamOnce = async (extra, inputMessages = [{ role: "user", content: [{ type: "text", text: prompt }] }]) => {
+        const streamOnce = async (extra, inputMessages = [{ role: "user", content: [{ type: "text", text: prompt }] }], extraSignal = null) => {
           const a = new BlockAssembler();
           billedCalls += 1;
-          const effectiveSignal = callSignal && typeof AbortSignal.any === "function"
-            ? AbortSignal.any([foldAbort.signal, callSignal])
-            : foldAbort.signal;
+          const signals = [foldAbort.signal, callSignal, extraSignal].filter((value) => value !== null && value !== undefined);
+          const effectiveSignal = signals.length > 1 && typeof AbortSignal.any === "function"
+            ? AbortSignal.any(signals)
+            : (signals.length === 1 ? signals[0] : foldAbort.signal);
           try {
             for await (const chunk of llmHandle.stream({
               provider: target0.provider,
@@ -5247,43 +5339,69 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           return { tier: "offline", folded: 0, chunks: 0, stopped: "inactive-context", partial: true, error: message.slice(0, 200) };
         }
         let { responseText, finishOut } = offlineAssemblerResult(usedAssembler);
-        // 撞输出上限时保留已经输出的正文并自动续写一次（等价于在对话里
-        // 发送「继续」）；不再原样重开一次把首段丢掉。续写仍截断则如实返回
-        // combined partial + finish=max-tokens，交给 runOfflineFold 的既有账。
-        if (!transportRetry && (finishOut === "max-tokens" || finishOut === "max_tokens" || finishOut === "length")) {
-          const firstText = visibleTextOf(usedAssembler);
-          let combinedText = firstText;
-          let combinedUsage = usedAssembler.usage ?? null;
-          let finalFinish = finishOut;
-          const continuationMessages = firstText.trim() === ""
-            ? [
-                ...baseMessages,
-                { role: "user", content: [{ type: "text", text: "上一轮达到输出 token 上限时还没有写出摘要正文。请直接输出最终摘要正文，不要重新复述冗长的思考过程，保持所需 Markdown 结构。" }] },
-              ]
-            : [
-                ...baseMessages,
-                { role: "assistant", content: [{ type: "text", text: firstText }] },
-                { role: "user", content: [{ type: "text", text: "上一条摘要回答因输出 token 上限被截断。请紧接着上面停下的位置继续写完：不要重复已写出的内容，不要重新开头，不要解释截断，直接续写剩余部分并保持原有 Markdown 结构。" }] },
-              ];
-          try {
-            const continued = await streamOnce(
-              { purpose: "compaction", thinking: { type: "disabled" }, reasoning_effort: "none" },
-              continuationMessages,
-            );
-            const parsed = offlineAssemblerResult(continued);
-            const addition = visibleTextOf(continued);
-            combinedText += addition;
-            combinedUsage = sumFoldUsage(combinedUsage, continued.usage ?? null);
-            finalFinish = parsed.finishOut;
-            if (finalFinish !== "max-tokens" && addition.trim() === "" && combinedText.trim() !== "") finalFinish = "max-tokens";
-          } catch (error) {
-            if (foldAbort.signal.aborted || callSignal?.aborted === true) throw error;
-            this.ctx.logger?.warn?.(`chess-context: 离线摘要续写请求失败，保留已输出正文（${String(error?.message ?? error).slice(0, 160)}）`);
-            finalFinish = "max-tokens";
+        // 撞输出上限时保留已经输出的正文；只有开启 autoContinueSummary（默认关）才追加续写请求。
+        // 续写有早于外层 deadline 的内部截止，为首段筛选/写回预留时间；用户/外层主动取消仍立即抛回。
+        const allowContinuation = this.chess.autoContinueSummary === true;
+        if (allowContinuation && !transportRetry && (finishOut === "max-tokens" || finishOut === "max_tokens" || finishOut === "length")) {
+          const effectiveDeadline = Number.isFinite(Number(deadline)) ? Number(deadline) : foldDeadline;
+          const remainingMs = Number.isFinite(effectiveDeadline) ? effectiveDeadline - Date.now() : Infinity;
+          const reserveMs = Number.isFinite(remainingMs) ? Math.min(30_000, Math.max(2_000, Math.round(remainingMs * 0.2))) : 0;
+          const limitMs = Number.isFinite(remainingMs) ? remainingMs - reserveMs : Infinity;
+          if (limitMs > 0) {
+            const firstText = visibleTextOf(usedAssembler);
+            let combinedText = firstText;
+            let combinedUsage = usedAssembler.usage ?? null;
+            let finalFinish = finishOut;
+            const continuationMessages = firstText.trim() === ""
+              ? [
+                  ...baseMessages,
+                  { role: "user", content: [{ type: "text", text: "上一轮达到输出 token 上限时还没有写出摘要正文。请直接输出最终摘要正文，不要重新复述冗长的思考过程，保持所需 Markdown 结构。" }] },
+                ]
+              : [
+                  ...baseMessages,
+                  { role: "assistant", content: [{ type: "text", text: firstText }] },
+                  { role: "user", content: [{ type: "text", text: "上一条摘要回答因输出 token 上限被截断。请紧接着上面停下的位置继续写完：不要重复已写出的内容，不要重新开头，不要解释截断，直接续写剩余部分。" }] },
+                ];
+            let contTimer = null;
+            const contAbort = Number.isFinite(limitMs) ? new AbortController() : null;
+            if (contAbort !== null) {
+              contTimer = setTimeout(() => {
+                if (!contAbort.signal.aborted) contAbort.abort(new Error("chess-context: summary continuation deadline"));
+              }, Math.max(1, Math.floor(limitMs)));
+              contTimer?.unref?.();
+            }
+            try {
+              const continued = await streamOnce(
+                { purpose: "compaction", thinking: { type: "disabled" }, reasoning_effort: "none" },
+                continuationMessages,
+                contAbort?.signal ?? null,
+              );
+              const parsed = offlineAssemblerResult(continued);
+              const addition = visibleTextOf(continued);
+              combinedText += addition;
+              combinedUsage = sumFoldUsage(combinedUsage, continued.usage ?? null);
+              finalFinish = parsed.finishOut;
+              if (finalFinish !== "max-tokens" && addition.trim() === "" && combinedText.trim() !== "") finalFinish = "max-tokens";
+            } catch (error) {
+              if (foldAbort.signal.aborted || callSignal?.aborted === true) {
+                // inline 3：取消异常也附上本轮已经花掉的账单，callAmplified 才能补记。
+                try {
+                  error.offlineSummaryBilledUsage = billedUsage;
+                  error.offlineSummaryBilledCalls = billedCalls;
+                } catch { /* 原始异常不可扩展时保留原异常 */ }
+                throw error;
+              }
+              // 非取消错误（含内部续写截止）：保留首段以及第二轮已经收到的 usage。
+              combinedUsage = billedUsage ?? combinedUsage;
+              this.ctx.logger?.warn?.(`chess-context: 离线摘要续写请求失败/超时，保留已输出正文（${String(error?.message ?? error).slice(0, 160)}）`);
+              finalFinish = "max-tokens";
+            } finally {
+              if (contTimer !== null) clearTimeout(contTimer);
+            }
+            responseText = combinedText;
+            finishOut = finalFinish;
+            usedAssembler = { usage: combinedUsage, finish: finalFinish };
           }
-          responseText = combinedText;
-          finishOut = finalFinish;
-          usedAssembler = { usage: combinedUsage, finish: finalFinish };
         }
         return { text: responseText, usage: usedAssembler.usage ?? null, billedUsage, billedCalls, model: target0.model, finish: finishOut };
       };
@@ -5295,7 +5413,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             const combined = outerSignal && typeof AbortSignal.any === "function"
               ? AbortSignal.any([foldAbort.signal, outerSignal])
               : foldAbort.signal;
-            return providedCallModel(prompt, { ...callOptions, signal: combined });
+            return providedCallModel(prompt, { ...callOptions, signal: combined, deadline: foldDeadline });
           };
       // ★ C572：**必须声明在 runOfflineFold 之前**。原来它在调用之后 ⇒
       //   `measureQuality` 闭包在调用期间读它 ⇒ `ReferenceError: Cannot access before initialization`
@@ -5558,6 +5676,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         `chess-context: 离线补折完成 ${applied.marksAdded} 段（段 ${lastChunk.start}-${lastChunk.end}，` +
           `摘要 ${String(lastChunk.text ?? "").length} 字符${outcome.partial ? "，仍有缺口" : ""}）`,
       );
+      // 实际被采纳的折痕是否仍是截断/未写完的结果：调用方回执必须与落盘一致，不能凭子代理
+      // 某一轮的 completed 就宣称完整成功（architecture finding）。
+      const committedMark = candidate.foldMarks?.at(-1);
+      const committedTruncated = committedMark?.truncated === true || /^(?:max[-_]?tokens?|length)$/i.test(String(committedMark?.finishReason ?? ""));
+      outcome.truncated = committedTruncated;
+      outcome.redo = candidate.closeout?.truncatedRedo === true;
       // maxChunks=1：最后一条 foldMark 就是这一段的实际账单；交给按钮进度逐段累加。
       // committed/baselineReplaced：持久层已确认基线 rename 提交的凭据，按钮回读失败时不得反推翻。
       return {
@@ -6412,7 +6536,7 @@ const ENGINE_BY_CTX = new WeakMap();
 
 /** resolveChess 的键序（与 A2-4 之前逐键同序；`onLedgerBudget` 是 engine 的注入位，不进 SCHEMA）。 */
 const RESOLVE_ORDER = [
-  "summaryMode", "thresholdRatio", "firstFoldRatio", "headroomTokens", "retainRatio", "retainTokens",
+  "summaryMode", "autoContinueSummary", "thresholdRatio", "firstFoldRatio", "headroomTokens", "retainRatio", "retainTokens",
   "summarizationProvider", "summarizationModel", "maxTokens", "growthFloorTokens", "minFoldTokens",
   "hotLedger", "hotLedgerMaxTokens", "hotLedgerMinEvents", "hotLedgerMinFailureDelta", "hotLedgerMarkers", "hotLedgerTraceRoot", "hotLedgerReplace",
   "onLedgerBudget", "transposition", "tier2After", "closeoutFold", "closeoutMinEvents", "closeoutTimeoutMs", "closeoutMaxFoldTokens", "graphDir", "worldHashMaxFiles",
