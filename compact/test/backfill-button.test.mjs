@@ -1082,3 +1082,19 @@ tests["#28 取消后继续启动被拒：异常路径不得提交首段部分折
     t.eq(diskMarks(home, "debt").length, 0, "图上不得新增折痕");
   }, { debtEvents: 8, config: { autoContinueSummary: true } });
 };
+
+tests["#30 子代理非触顶原因失败但带正文：不得改标截断写回部分折痕"] = async (t) => {
+  await withFixture("gokifu-backfill-error-text-", async ({ home, engine }) => {
+    // 子代理以 error（非输出触顶）结束，但 output 里带了可见正文。
+    // 基线口径：未正常完成的正文一律丢弃；引擎不得把它改标 max-tokens 落盘（架构意见）。
+    const runtime = runtimeFixture([], {
+      stopReason: "error",
+      output: [{ type: "text", text: "## 目标\n- 异常结束带出的正文（非触顶原因）" }],
+    });
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(report.ok, false, "异常结束不得报成功");
+    t.eq(report.persisted ?? false, false, "非触顶失败的正文不得落盘");
+    t.eq(report.segments ?? 0, 0, "没有写回任何部分折痕");
+    t.eq(diskMarks(home, "debt").length, 0, "磁盘不得出现新折痕");
+  }, { debtEvents: 60 });
+};
