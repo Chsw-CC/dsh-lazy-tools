@@ -4236,6 +4236,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         modelSettled = new Promise((resolve) => { settleModel = resolve; });
         let runs = 0;
         let partial = "";
+        // 只有确由输出触顶截断产生的正文才计入；续轮/其他失败轮次的正文不算（架构意见：
+        // 按每轮实际终止原因决定可写回内容，而非用最后一轮的结束原因否定首轮截断）。
+        let truncatedPartial = "";
         let lastStopReason = null;
         try {
           for (let round = 0; round < 2; round += 1) {
@@ -4382,8 +4385,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 return { text: outcome.text, usage: null, billedUsage: null, billedCalls: runs, model: route.model, finish: "stop" };
               }
               const prior = backfillSubagentPartialText(result);
+              const roundTruncated = /^(?:max[-_]?tokens?|length)$/i.test(String(result?.stopReason ?? ""));
               // 第二轮子代理只输出续写片段；累计而不是覆盖首段（unverified finding）。
-              if (prior.trim() !== "") partial += prior;
+              if (prior.trim() !== "") {
+                partial += prior;
+                if (roundTruncated) truncatedPartial += prior;
+              }
               lastStopReason = String(result?.stopReason ?? "unknown");
               if (result?.stopReason === "max-tokens" && round === 0 && allowContinuation) {
                 this.ctx.logger?.warn?.(
@@ -4395,12 +4402,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               }
               childError = outcome.error;
               // 只有真正因输出触顶截断的正文才作为部分折痕保留写回；其他失败原因
-              // （error/refusal/unknown）的正文不可写回，恢复基线“未正常完成即丢弃”的口径
-              // （架构意见：按实际终止原因决定哪些结果可写入，而非一律改标 max-tokens）。
-              const reallyTruncated = /^(?:max[-_]?tokens?|length)$/i.test(lastStopReason);
-              const keepPartial = partial.trim() !== "" && reallyTruncated;
+              // （error/refusal/unknown）的正文不可写回，恢复基线“未正常完成即丢弃”的口径。
+              // 用 truncatedPartial（各轮确由触顶产生的正文）判定，而不是最后一轮的结束原因：
+              // 续轮 completed 但无有效摘要时，仍保留首轮合格的截断正文；丢弃其他失败轮次正文。
+              const keepPartial = truncatedPartial.trim() !== "";
               return {
-                text: keepPartial ? partial : "", usage: null, billedUsage: null, billedCalls: runs, model: route.model,
+                text: keepPartial ? truncatedPartial : "", usage: null, billedUsage: null, billedCalls: runs, model: route.model,
                 // 只有 outcome.ok 的成功路径才清除截断状态；第二轮 completed 但没有有效正文时仍是未完成。
                 finish: keepPartial ? "max-tokens" : "stop",
               };
