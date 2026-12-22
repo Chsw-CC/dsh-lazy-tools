@@ -71,6 +71,7 @@ export const STOPPED_REASONS = Object.freeze({
   "unsupported-zstd": "当前 Node 不支持 zstd 解压（无法读取会话日志）",
   "active-generation-changed": "等待模型期间会话恢复并完成折叠（活动代次已变，拒绝旧结果）",
   "range-covered": "等待模型期间目标区间已被在线折叠覆盖（拒绝重复折痕）",
+  "cancelled": "调用方在模型等待 / 放大重试期间取消（放弃部分折痕并保留欠账）",
   // 离线编排（本文件）
   "empty-response": "模型交了空回答（不许写半截账）",
   empty: "区间为空 / 一条消息都没装下（零欠账时的正常结局）",

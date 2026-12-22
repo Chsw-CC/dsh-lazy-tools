@@ -4394,10 +4394,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 continue;
               }
               childError = outcome.error;
+              // 只有真正因输出触顶截断的正文才作为部分折痕保留写回；其他失败原因
+              // （error/refusal/unknown）的正文不可写回，恢复基线“未正常完成即丢弃”的口径
+              // （架构意见：按实际终止原因决定哪些结果可写入，而非一律改标 max-tokens）。
+              const reallyTruncated = /^(?:max[-_]?tokens?|length)$/i.test(lastStopReason);
+              const keepPartial = partial.trim() !== "" && reallyTruncated;
               return {
-                text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
+                text: keepPartial ? partial : "", usage: null, billedUsage: null, billedCalls: runs, model: route.model,
                 // 只有 outcome.ok 的成功路径才清除截断状态；第二轮 completed 但没有有效正文时仍是未完成。
-                finish: partial.trim() !== "" ? "max-tokens" : "stop",
+                finish: keepPartial ? "max-tokens" : "stop",
               };
             } catch (error) {
               childError = String(error?.message ?? error).slice(0, 300);
@@ -5552,6 +5557,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       if ((result?.chunks ?? []).length === 0) {
         this.ctx.logger?.warn?.(`chess-context: 离线补折没产出（${result?.failed ?? "empty"}），保持原结局`);
         return outcome;
+      }
+      // 调用方可能在模型等待 / 放大重试期间取消：提交前复核调用方取消信号，
+      // 避免回执报取消、却把已保留的部分折痕写回（架构意见）。
+      if (signal?.aborted === true) {
+        this.ctx.logger?.warn?.(`chess-context: 离线补折在提交前发现调用方已取消（${id}），放弃部分折痕并保留欠账`);
+        return { ...outcome, folded: 0, chunks: 0, coveredStart: null, coveredEnd: null, stopped: "cancelled", partial: true };
       }
       // 等待模型期间所选会话可能恢复活跃，或常驻图身份已被替换：提交前必须复核，
       // 否则会把基于旧状态算出的结果写进已恢复会话/新图。

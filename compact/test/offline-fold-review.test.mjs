@@ -228,3 +228,28 @@ tests["完整折痕只覆盖旧重做区间的一部分时，扣除已完成子�
   t.eq(redos[0].from, 51, "已完成子区间 [1,50] 被扣除，碎片从 51 开始");
   t.eq(redos[0].end, 100, "碎片仍延伸到原重做区间终点 100");
 };
+
+tests["重做区间按真实可折 seq 扣减：步骤事件不算欠账，纯步骤碎片被移除"] = async (t) => {
+  const graph = fixture();
+  // 旧重做区间 [10,60]：只有 seq 10/40/60 三条可折消息（其余是步骤事件，events=3 而非跨度 51）。
+  graph.closeout = { redoRanges: [{ from: 10, end: 60, events: 3, seqs: [10, 40, 60] }] };
+  // 完整重做 [40,60]（覆盖消息 40、60）。
+  const result = await runOfflineFold({
+    graph, events: [message(40), stepEnd(41), message(60)], rangeStart: 40, rangeEnd: 60,
+    callModel: async () => ({ text: "后半段摘要，完整收尾。", finish: "stop" }),
+  });
+  applyOfflineFoldToGraph(graph, result, { rangeStart: 40, rangeEnd: 60 });
+  const redos = graph.closeout?.redoRanges ?? [];
+  t.eq(redos.length, 1, "扣减后只剩未覆盖的 seq10 碎片");
+  t.eq(redos[0].from, 10, "碎片起点是剩余可折消息 seq10");
+  t.eq(redos[0].end, 10, "碎片终点按真实坐标收敛到 10，不是序号跨度 39");
+  t.eq(redos[0].events, 1, "碎片事件数是真实可折条数 1，不是跨度 30");
+  t.eq(JSON.stringify(redos[0].seqs), "[10]", "碎片携带真实可折 seq");
+  // 再把 seq10 重做完整后，重做欠账应彻底清空。
+  const result2 = await runOfflineFold({
+    graph, events: [message(10)], rangeStart: 10, rangeEnd: 10,
+    callModel: async () => ({ text: "首段摘要，完整收尾。", finish: "stop" }),
+  });
+  applyOfflineFoldToGraph(graph, result2, { rangeStart: 10, rangeEnd: 10 });
+  t.eq(graph.closeout?.redoRanges ?? [], [], "全部可折消息完成后重做欠账清空，不留纯步骤死欠账");
+};
