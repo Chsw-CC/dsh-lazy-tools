@@ -87,7 +87,14 @@ export function closeoutSettles(closeout) {
 export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo = false } = {}) {
   const marks = Array.isArray(graph?.foldMarks) ? graph.foldMarks : [];
   const last = marks.filter((mark) => Number.isFinite(Number(mark?.seqEnd))).at(-1);
-  const lastFoldSeq = last === undefined ? null : Number(last.seqEnd);
+  // ★ 架构复审（minor，第九轮）：在线分段的提交游标（chunkedThrough）也是已折边界——
+  //   全部在线段已提交、只剩截断重做的会话，tail 必须按游标算 0，否则自动扫描把它当
+  //   普通尾债入队（占用排序/尝试名额后执行器 no-range 空转），延误真正有欠账的会话。
+  const onlineThrough = Number(graph?.closeout?.chunkedThrough);
+  const markFoldSeq = last === undefined ? null : Number(last.seqEnd);
+  const lastFoldSeq = Number.isFinite(onlineThrough) && onlineThrough > 0
+    ? (markFoldSeq === null ? onlineThrough : Math.max(markFoldSeq, onlineThrough))
+    : markFoldSeq;
   let maxSeq = 0;
   for (const node of Object.values(graph?.nodes ?? {})) {
     const seq = Number(node?.seq);

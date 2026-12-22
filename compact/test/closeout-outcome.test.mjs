@@ -182,3 +182,24 @@ tests["新截断段完整包含旧重做区间时先扣除再追加：并集不�
   t.eq(redos[0].events, 60, "并集事件数 60，不是 100");
   t.eq(res.partial, true, "截断段保留 partial");
 };
+
+tests["合并截断区间时保留旧稀疏区间不相交的坐标责任"] = (t) => {
+  // 旧 {1,100,events:2}（稀疏、无 seqs）；同轮先截断 [1,50]（被包含、跳过）、再截断 [51,150]。
+  // 事件比例估算会把旧记录整条扣光（round(3×50/100)=2 ⇒ events 归零、[1,50] 责任消失）；
+  // 坐标切割必须保留 [1,50] 的责任，最终 redo = [1,50] ∪ [51,150]。
+  const res = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 1, end: 100, events: 2 }] },
+    { tier: "chunked", folded: 2, chunks: 2, covered: [
+      { start: 1, end: 50, events: 1, truncated: true },
+      { start: 51, end: 150, events: 3, truncated: true },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 2, "旧稀疏记录不整条消失：保留 [1,50] + 追加 [51,150]");
+  t.eq(redos[0].from, 1, "不相交责任起点保留");
+  t.eq(redos[0].end, 50, "不相交责任终点保留");
+  t.eq(redos[1].from, 51, "新段起点");
+  t.eq(redos[1].end, 150, "新段终点");
+  t.eq(res.partial, true, "截断段保留 partial");
+};

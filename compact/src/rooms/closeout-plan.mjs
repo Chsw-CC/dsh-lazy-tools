@@ -422,6 +422,32 @@ function deductRedoRanges(redoRanges, covered) {
  * @param {number} [at]
  * @returns {object}
  */
+/** ★ inline 复审（Minor，第九轮）：截断段不是已完成覆盖——不能用 deductRedoRanges 的
+ *  事件比例估算去切旧重做区间（稀疏旧记录会被按比例扣光、不相交部分的坐标责任整条消失）。
+ *  这里按纯坐标切割：保留旧区间在新段之外的坐标责任（带 seqs 时按剩余坐标过滤），
+ *  新段与旧区间的并集只登记一次。
+ */
+function cutRedoByCoordinates(ranges, from, to) {
+  const out = [];
+  for (const r of Array.isArray(ranges) ? ranges : []) {
+    const a = Number(r?.from);
+    const b = Number(r?.end);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a || b < from || a > to) { out.push(r); continue; }
+    const keepSeqs = (lo, hi) => (Array.isArray(r.seqs)
+      ? r.seqs.map(Number).filter((sq) => Number.isFinite(sq) && sq >= lo && sq <= hi)
+      : undefined);
+    if (a < from) {
+      const seqs = keepSeqs(a, from - 1);
+      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : from - a), ...(seqs ? { seqs } : {}) });
+    }
+    if (b > to) {
+      const seqs = keepSeqs(to + 1, b);
+      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : b - to), ...(seqs ? { seqs } : {}) });
+    }
+  }
+  return out;
+}
+
 export function applyCloseoutOutcome(closeout, result, error = null, at = Date.now()) {
   const base = closeout !== null && typeof closeout === "object" ? closeout : {};
   const next = { ...base, foldAttempted: true, foldAt: at };
@@ -479,12 +505,13 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       // ★ inline 复审（Minor）：截断段已被既有重做区间覆盖（含包含关系）时不再登记，
       //   否则 debtOfGraph 会把重叠部分重复计数、放大费用估计与补折排序权重。
       if (remainingRedo.some((r) => Number(r?.from) <= from && Number(r?.end) >= to)) continue;
-      // ★ inline 复审（Minor）：反过来，新截断段完整包含（或部分相交）旧重做区间时，
-      //   先按坐标扣除相交部分再追加本段——否则旧 [1,40] + 新段 [1,60] 会累计出 100 条
-      //   重做事件（实际并集只有 60）。deductRedoRanges 按坐标切割并保留稀疏真实计数。
+      // ★ inline 复审（Minor，第九轮）：新截断段完整包含（或部分相交）旧重做区间时，
+      //   先按坐标切掉相交部分再追加本段——否则旧 [1,40] + 新段 [1,60] 会累计出 100 条
+      //   重做事件（实际并集只有 60）。用坐标切割而非 deductRedoRanges：截断段不是
+      //   已完成覆盖，事件比例估算会把不相交部分的稀疏责任整条吞掉。
       const chunkEvents = Number(chunk.events) || (to - from + 1);
       remainingRedo = [
-        ...deductRedoRanges(remainingRedo, [{ start: from, end: to, events: chunkEvents }]),
+        ...cutRedoByCoordinates(remainingRedo, from, to),
         { from, end: to, events: chunkEvents },
       ];
     }

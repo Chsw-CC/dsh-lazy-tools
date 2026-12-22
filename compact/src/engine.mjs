@@ -5179,8 +5179,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   gapEnd>0 会走 Infinity 分支把窗口拉到 maxSeq，将重做区间与尾缺口之间已折的历史重复送模型、
       //   写出重叠折痕。首目标被某重做区间包含时同样夹到它；尾缺口推迟到下一轮（架构意见接受此代价）。
       //   自动路径（ignoreRedo）的 redoRanges 为空，firstTargetIsRedo 恒 false，不受影响。
+      // ★ inline 复审（Minor，第九轮）：closeoutTargets 会把重做区间与小缺口合并成首目标
+      //   （如 redo[1,10] + gap[5,30] ⇒ [1,30]），此时没有单个重做区间完整包含首目标，
+      //   旧的包含判据失效、窗口扩到 maxSeq 重折已折后缀。首目标起点与某重做区间起点相同
+      //   （合并目标以 redo 起点开头）即视为重做主导，窗口同样截止于 targets[0].end。
       const firstTargetIsRedo = Array.isArray(debt.redoRanges) && debt.redoRanges.some(
-        (r) => Number(r?.from) <= Number(targets[0].from) && Number(r?.end) >= Number(targets[0].end),
+        (r) => Number(r?.from) === Number(targets[0].from),
       );
       const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
       // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
@@ -5665,7 +5669,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
       outcome.partial = retainOfflineTargets(candidate.closeout, targets, through);
       // 补独立前段时，新折痕的终点可能比原来的更早。续折不得重新读取中间已折过的区间。
-      const verified = Math.max(through, debt.lastFoldSeq ?? 0, candidate.closeout.offlineVerifiedThrough ?? 0);
+      // ★ 架构复审（minor，第九轮）：写回前的在线提交游标（chunkedThrough）也是已验证边界——
+      //   离线补完重做区间结清后 chunkedThrough/partial 可能被清掉，若 verified 不纳入它，
+      //   提交边界会丢、后续规划从更早折痕重建尾部、重发已提交后缀。
+      const verified = Math.max(
+        through, debt.lastFoldSeq ?? 0, candidate.closeout.offlineVerifiedThrough ?? 0,
+        Number(candidate.closeout.chunkedThrough) || 0,
+      );
       if (verified > result.coveredEnd) candidate.closeout.offlineVerifiedThrough = verified;
       else delete candidate.closeout.offlineVerifiedThrough;
       const lastChunk = result.chunks[result.chunks.length - 1];
