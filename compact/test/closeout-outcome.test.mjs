@@ -205,3 +205,40 @@ tests["合并截断区间时保留旧稀疏区间不相交的坐标责任"] = (t
   t.eq(redos[1].events, 3, "新段 events 用其自带计数");
   t.eq(res.partial, true, "截断段保留 partial");
 };
+
+tests["切割密集重做区间时用剩余跨度计数：redoEvents 不超过并集"] = (t) => {
+  // 密集 redo[1,100] events=100；同轮截断 [1,75]（被包含跳过）与 [76,150]。
+  // 保留段 [1,75] 必须用剩余跨度 75，而不是复制原全量 100 ⇒ redoEvents=75+75=150=并集，
+  // 不得累计成 100+75=175（费用估计与补折排序会被放大）。
+  const res = applyCloseoutOutcome(
+    { source: "archive", redoRanges: [{ from: 1, end: 100, events: 100 }] },
+    { tier: "chunked", folded: 2, chunks: 2, covered: [
+      { start: 1, end: 75, events: 75, truncated: true },
+      { start: 76, end: 150, events: 75, truncated: true },
+    ], remaining: [] },
+    null, 1000,
+  );
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 2, "保留 [1,75] + 追加 [76,150]");
+  t.eq(redos[0].from, 1, "保留段起点");
+  t.eq(redos[0].end, 75, "保留段终点");
+  t.eq(redos[0].events, 75, "密集区间用剩余跨度 75，不是原全量 100");
+  t.eq(redos[1].events, 75, "新段 events 75");
+  t.eq(redos.reduce((sum, r) => sum + r.events, 0), 150, "redoEvents 等于并集 150");
+};
+
+tests["在线结清转存边界包含本轮 covered 的结束坐标"] = (t) => {
+  // 上一轮 partial、chunkedThrough=10；本轮 [11,20]、[21,30] 全部折完（无截断、无剩余）。
+  // 结清转存的 offlineVerifiedThrough 必须是 30（本轮已提交终点），不是旧游标 10。
+  const res = applyCloseoutOutcome(
+    { source: "archive", partial: true, chunkedThrough: 10 },
+    { tier: "chunked", folded: 2, chunks: 2, covered: [
+      { start: 11, end: 20, events: 10, truncated: false },
+      { start: 21, end: 30, events: 10, truncated: false },
+    ], remaining: [] },
+    null, 1000,
+  );
+  t.eq(res.partial, undefined, "全部折完结清");
+  t.eq(res.chunkedThrough, undefined, "游标删除");
+  t.eq(res.offlineVerifiedThrough, 30, "边界转存为本轮已提交终点 30");
+};

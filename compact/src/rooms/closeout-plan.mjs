@@ -436,15 +436,19 @@ function cutRedoByCoordinates(ranges, from, to) {
     const keepSeqs = (lo, hi) => (Array.isArray(r.seqs)
       ? r.seqs.map(Number).filter((sq) => Number.isFinite(sq) && sq >= lo && sq <= hi)
       : undefined);
+    // ★ inline 复审（Minor，第十一轮）：剩余事件数依据已有证据计算——密集区间
+    //   （events === 坐标跨度）用剩余跨度，否则会把已被新段接管的事件重复计入
+    //   （redo[1,100,100] 切剩 [1,75] 仍记 100 ⇒ redoEvents=175 > 并集 150）；
+    //   稀疏区间（events < 跨度，无 seqs）保留原计数与坐标责任，不用跨度放大。
+    const dense = Number(r.events) === b - a + 1;
+    const remainEvents = (lo, hi) => Math.max(1, dense ? hi - lo + 1 : Number(r.events) || (hi - lo + 1));
     if (a < from) {
       const seqs = keepSeqs(a, from - 1);
-      // ★ inline 复审（Minor，第十轮）：没有 seqs 时用原区间的已知事件计数（稀疏计数是
-      //   已有证据，不得被坐标跨度放大），仅在缺失时回退到跨度。
-      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : Number(r.events) || (from - a)), ...(seqs ? { seqs } : {}) });
+      out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}) });
     }
     if (b > to) {
       const seqs = keepSeqs(to + 1, b);
-      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : Number(r.events) || (b - to)), ...(seqs ? { seqs } : {}) });
+      out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(to + 1, b)), ...(seqs ? { seqs } : {}) });
     }
   }
   return out;
@@ -526,7 +530,13 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       // ★ 架构复审（trivial，第十轮）：在线结清也会删除 chunkedThrough——先把它转存为
       //   offlineVerifiedThrough（与离线写回同一证据通道），保住已提交边界；否则后续手动
       //   收尾会从更早折痕重建尾部、重发已提交的后缀。
-      const settledThrough = Math.max(Number(base.chunkedThrough) || 0, Number(next.offlineVerifiedThrough) || 0);
+      // ★ inline 复审（Minor，第十一轮）：转存边界必须包含**本轮** covered 的结束坐标——
+      //   base.chunkedThrough 是上一轮的游标，本轮新提交的段（partial 分支才推进游标，
+      //   complete 分支不执行）不在其中，结清后会从旧边界重发本轮已提交的段。
+      const committedThrough = covered.reduce((mx, c) => Math.max(mx, Number(c?.end) || 0), 0);
+      const settledThrough = Math.max(
+        committedThrough, Number(base.chunkedThrough) || 0, Number(next.offlineVerifiedThrough) || 0,
+      );
       delete next.chunkedThrough;
       delete next.foldError;
       delete next.foldNote;
