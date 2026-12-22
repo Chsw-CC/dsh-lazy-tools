@@ -712,6 +712,9 @@ const h = React.createElement;
         if (typeof json.pendingRecoveryVersion === "string") error.pendingRecoveryVersion = json.pendingRecoveryVersion;
         if (Array.isArray(json.skipped)) error.skipped = json.skipped;
         error.status = res.status;
+        // 补折的业务失败报告（HTTP 200 + ok:false + error）仍须带回完整字段：persisted/segments/
+        // truncated/redo 决定面板能否如实显示“已落地部分折痕、仍欠重做”。HTTP 失败照常抛错。
+        if (action === "backfill-subagent" && res.ok && json && typeof json === "object" && json.subagent === true) error.report = json;
         throw error;
       }
       return json;
@@ -1634,7 +1637,7 @@ const h = React.createElement;
           });
           setBackfill(result);
         } catch (e) {
-          setBackfill({ error: String(e?.message ?? e) });
+          setBackfill(e?.report && typeof e.report === "object" ? e.report : { error: String(e?.message ?? e) });
         } finally {
           setBackfillBusy(false);
         }

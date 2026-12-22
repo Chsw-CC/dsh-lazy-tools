@@ -3446,6 +3446,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       let usage;
       let finish;
       let nextMessages = messages;
+      let continuedRound = false;
       // 保留每轮原始块（含图片/推理）：contentHasImage 必须在投影成纯文本之前检查原始输出，
       // 否则正常结束但夹带图片的响应会被合成文本块掩盖成“合法文本摘要”。
       const rawBlocks = [];
@@ -3461,6 +3462,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
                 { role: "user", content: [{ type: "text", text: SUMMARY_CONTINUE_PROMPT }] },
               ];
           current = new BlockAssembler();
+          continuedRound = true;
         }
         try {
           for await (const chunk of this.ctx.llm.stream(buildOptions(t, nextMessages))) current.push(chunk);
@@ -3504,7 +3506,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         error.code = "MAX_TOKENS";
         throw error;
       }
-      return { blocks: () => rawBlocks, usage, finish };
+      // 原始块用于图片检查；续写跨轮必须直接拼接正文（中间不能插换行，否则断在 JSON 字符串里时
+      // factGuard 解析会 BAD_JSON）。未发生续写时保持原有多文本块以换行连接的语义。
+      return { blocks: () => rawBlocks, usage, finish, ...(continuedRound ? { continuousText: text } : {}) };
     };
 
     // ★ 2026-10-29 实机暴露：preset 把摘要模型配成 `magpie/ima/deepseek-v4.1-flash`，
@@ -3555,7 +3559,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     // 最终产物里约束必然齐，但那不是模型的功劳。modelConstraintRecall 回答的是
     // 「如果去掉机械兜底，模型会丢多少约束」—— 它是决定「机械兜底值不值得维护」的唯一观测。
     // 必须在下面 push 机械段**之前**取，否则它就不是「模型自己的输出」了。
-    const modelText = summary.map((block) => String(block.text ?? "")).join(String.fromCharCode(10));
+    const modelText = typeof assembler.continuousText === "string"
+      ? assembler.continuousText
+      : summary.map((block) => String(block.text ?? "")).join(String.fromCharCode(10));
     // ★ AX-06（2026-11-07）：`factGuard` 开启时，hybrid 产物先过**冷代码**守卫再渲染。
     //   约束（任务卡）：
     //     · 同一次模型调用 —— 这里只读已经拿到的 `blocks()`，**不**为裁决再发请求；
@@ -4210,9 +4216,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // backfill attempt while still allowing the normal initial + continuation.
       const MAX_BACKFILL_CHILD_RUNS = 3;
       const callModel = async (prompt, { maxTokens, signal: foldSignal, deadline = null }) => {
-        modelSettled = new Promise((resolve) => { settleModel = resolve; });
         const childSignal = foldSignal ?? signal;
         const allowContinuation = this.chess.autoContinueSummary === true;
+        // 默认关闭续写时恢复“每次手动补折至多派发一个子代理”：runOfflineFold 的截断放大重试
+        // 会再次调用本回调，这里不再启动第二个 activation，避免未确认的额外费用（arch finding）。
+        if (!allowContinuation && activationCount >= 1) {
+          return { text: "", usage: null, billedUsage: null, billedCalls: 0, model: route.model, finish: "stop" };
+        }
+        modelSettled = new Promise((resolve) => { settleModel = resolve; });
         let runs = 0;
         let partial = "";
         let lastStopReason = null;
@@ -4237,8 +4248,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             let roundSignal = childSignal;
             // 续写轮必须早于外层 deadline 收手：给 runOfflineFold 的首段筛选/写回预留时间，
             // 超时只中止本轮续写并交回首段，不触发外层 race 的空 chunks（Major deadline finding）。
-            if (round === 1 && Number.isFinite(Number(deadline))) {
-              const remainingMs = Number(deadline) - Date.now();
+            const suppliedDeadline = deadline === null || deadline === undefined || deadline === "" ? NaN : Number(deadline);
+            if (round === 1 && Number.isFinite(suppliedDeadline)) {
+              const remainingMs = suppliedDeadline - Date.now();
               const reserveMs = Math.min(30_000, Math.max(2_000, Math.round(remainingMs * 0.2)));
               const limitMs = remainingMs - reserveMs;
               if (!(limitMs > 0)) {
@@ -4330,7 +4342,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 });
                 if (result === TIMED_OUT) {
                   void disposeChild();
-                  childError ??= childSignal?.aborted === true ? "补折已取消" : "补折续写达到内部截止时间，保留已输出正文";
+                  if (childSignal?.aborted === true) {
+                    childError ??= "补折已取消";
+                    // 用户/外层取消：不得把已保留的首段当成可提交结果继续落折。
+                    return { text: "", usage: null, billedUsage: null, billedCalls: runs, model: route.model, finish: "stop" };
+                  }
+                  childError ??= "补折续写达到内部截止时间，保留已输出正文";
                   return {
                     text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
                     finish: partial.trim() !== "" ? "max-tokens" : "stop",
@@ -4344,7 +4361,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               if (childSignal?.aborted === true) {
                 await disposeChild();
                 childError ??= "补折已取消";
-                break;
+                // 取消后即使前面已有正文也不继续提交，保留原欠账等用户下一次手动重试。
+                return { text: "", usage: null, billedUsage: null, billedCalls: runs, model: route.model, finish: "stop" };
               }
               if (outcome.ok) {
                 childError = null;
@@ -4381,9 +4399,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               if (foldSignal?.aborted === true) await disposeChild();
             }
           }
+          const cancelled = childSignal?.aborted === true;
           return {
-            text: partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
-            finish: partial.trim() !== "" ? "max-tokens" : "stop",
+            text: cancelled ? "" : partial, usage: null, billedUsage: null, billedCalls: runs, model: route.model,
+            finish: cancelled || partial.trim() === "" ? "stop" : "max-tokens",
           };
         } finally {
           settleModel?.();
@@ -4434,7 +4453,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           return mark?.truncated === true || /^(?:max[-_]?tokens?|length)$/i.test(String(mark?.finishReason ?? ""));
         } catch { return false; }
       })()));
-      const redoPending = resultTruncated && (firstResult?.redo === true || (resultId !== "" && this.graphs.get(resultId)?.closeout?.truncatedRedo === true));
+      const redoPending = resultTruncated && (firstResult?.redo === true || (resultId !== "" && Array.isArray(this.graphs.get(resultId)?.closeout?.redoRanges) && this.graphs.get(resultId).closeout.redoRanges.length > 0));
       if (resultTruncated) childError ??= "补折摘要达到输出上限或未写完：已保留部分折痕并标记为待重做";
       const ok = !reportMissing && childError === null && flushError === null && scanMessage === null && report?.busy !== true && report?.cancelled !== true && (noDebt || ((wrote || firstResult?.verifiedEmpty === true) && persisted));
       const stopped = report?.results?.[0]?.stopped;
@@ -4585,6 +4604,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         sessionIds,
         minEvents: Number(this.chess.closeoutMinEvents) || 40,
         limit: 50,
+        // 自动路径必须在排序/限量前排除待重做的截断区间，否则它们可能占满前 50 名导致自动补账停摆；
+        // 手动补折仍可选它们重做（review inline 2）。
+        includeRedo: options?.manual === true,
         loadGraph: (id) => {
           try {
             const loaded = this.persist.load({ id, cwd: "" });
@@ -4624,7 +4646,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   而机器越忙、尾巴越大的会话越容易被排到前面 —— 这是"永远补不动"的结构性原因。
       //   现在：先按「有日志 + 日志 >5 分钟没动」过滤，再排序取前 max 个。
       const liveSkipIds = [];
-      const redoDeferredIds = [];
       // 会话目录名精确映射（与历史接管索引同一规则）：旧实现用路径子串匹配，
       // 当 A 的 session id 恰巧出现在 B 的路径/目录名里时会误认成 A 还有日志并补到错文件。
       // I2/I12：按目录保留全部候选并按与读取一致的优先级排序（标准日志优先），
@@ -4648,11 +4669,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       };
       const exactLogFor = (id) => exactLogCandidatesFor(id)[0] ?? null;
       const withLog = (listed.items ?? []).filter((item) => {
-        // 截断部分折痕保留重做标记：自动 tick 不用同预算反复烧钱，手动补折仍可选它重试。
-        if (options?.manual !== true && item.truncatedRedo === true) {
-          redoDeferredIds.push(String(item.sessionId ?? ""));
-          return false;
-        }
         const want = String(item.sessionId ?? "").replace(/^session-/, "");
         if (want === "") return false;
         const logPath = exactLogFor(item.sessionId ?? want);
@@ -5343,7 +5359,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // 续写有早于外层 deadline 的内部截止，为首段筛选/写回预留时间；用户/外层主动取消仍立即抛回。
         const allowContinuation = this.chess.autoContinueSummary === true;
         if (allowContinuation && !transportRetry && (finishOut === "max-tokens" || finishOut === "max_tokens" || finishOut === "length")) {
-          const effectiveDeadline = Number.isFinite(Number(deadline)) ? Number(deadline) : foldDeadline;
+          // 常规回退回调用没有传 deadline（null/undefined）；必须先判缺省再转数字，否则 Number(null)=0
+          // 会被误判为“已无剩余时间”而跳过续写（review inline 3）。
+          const hasSuppliedDeadline = deadline !== null && deadline !== undefined && deadline !== "";
+          const effectiveDeadline = hasSuppliedDeadline ? Number(deadline) : foldDeadline;
           const remainingMs = Number.isFinite(effectiveDeadline) ? effectiveDeadline - Date.now() : Infinity;
           const reserveMs = Number.isFinite(remainingMs) ? Math.min(30_000, Math.max(2_000, Math.round(remainingMs * 0.2))) : 0;
           const limitMs = Number.isFinite(remainingMs) ? remainingMs - reserveMs : Infinity;
@@ -5681,7 +5700,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const committedMark = candidate.foldMarks?.at(-1);
       const committedTruncated = committedMark?.truncated === true || /^(?:max[-_]?tokens?|length)$/i.test(String(committedMark?.finishReason ?? ""));
       outcome.truncated = committedTruncated;
-      outcome.redo = candidate.closeout?.truncatedRedo === true;
+      outcome.redo = Array.isArray(candidate.closeout?.redoRanges) && candidate.closeout.redoRanges.length > 0;
       // maxChunks=1：最后一条 foldMark 就是这一段的实际账单；交给按钮进度逐段累加。
       // committed/baselineReplaced：持久层已确认基线 rename 提交的凭据，按钮回读失败时不得反推翻。
       return {

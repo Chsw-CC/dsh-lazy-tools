@@ -934,8 +934,7 @@ tests["#28 默认关闭：补折不追加续写，保留截断正文并标记待
       },
     };
     const first = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
-    t.eq(calls.length, 2, "默认关闭时只保留原有的首调与放大重试，不追加续写子代理");
-    t.eq(calls[1].agentOptions.maxTokens > calls[0].agentOptions.maxTokens, true, "第二次是原有预算放大重试而非同预算续写");
+    t.eq(calls.length, 1, "默认关闭时只派发首个子代理：既不追加续写，也不允许离线器再以放大预算重派");
     t.eq(first.ok, false, "截断未完成不得回执成功");
     t.eq(first.persisted, true, "部分折痕已落盘");
     t.eq(first.segments, 1, "实际写回 1 段");
@@ -946,15 +945,15 @@ tests["#28 默认关闭：补折不追加续写，保留截断正文并标记待
     t.eq(marks[0].truncated, true, "折痕诚实记 truncated");
     let graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
     t.includes(String(graph.lastOfflineSummary?.text ?? ""), "部分首段仍保留", "部分正文已落盘而非丢弃");
-    t.eq(graph.closeout?.truncatedRedo, true, "落盘 closeout 保留重做标记");
-    t.eq(calls.every((c) => !c.prompt[0].text.includes("上一轮已输出部分")), true, "默认关闭时两次调用都不得是续写请求");
+    t.eq(graph.closeout?.redoRanges?.length, 1, "落盘 closeout 保留截断区间的重做目标");
+    t.eq(calls.every((c) => !c.prompt[0].text.includes("上一轮已输出部分")), true, "默认关闭时不得出现续写请求");
     mode = "complete";
     const second = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
     t.eq(second.ok, true, "手动重试可重新选中带 redo 标记的区间并成功");
     t.eq(second.truncated, undefined, "成功重做后不再标截断");
     t.eq(second.redo, undefined, "成功重做后清除重做标记");
     graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
-    t.eq(graph.closeout?.truncatedRedo, undefined, "closeout 中的重做标记已清除");
+    t.eq(graph.closeout?.redoRanges ?? [], [], "成功重做后 closeout 中的重做区间已清除");
   }, { config: {}, debtEvents: 8 });
 };
 
@@ -987,4 +986,64 @@ tests["#28 续写仍截断：累计两轮正文，第二轮 completed 但无正�
     t.eq(calls.length >= 2, true, "确实派发了续写子代理");
     t.includes(calls[1].prompt[0].text, "上一轮已输出部分", "续写提示包含首段正文");
   }, { config: { autoContinueSummary: true }, debtEvents: 8 });
+};
+
+
+tests["#28 截断前缀与其他缺口并存：保留独立重做目标且不丢未覆盖尾部"] = async (t) => {
+  await withFixture("gokifu-backfill-redo-coexist-", async ({ home, engine }) => {
+    const calls = [];
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        return { childId: "child-prefix", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 前缀摘要未完成" }] }), dispose: async () => {} };
+      },
+    };
+    const report = await engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime });
+    t.eq(calls.length, 1, "默认关闭时不追加子代理");
+    t.eq(report.ok, false, "前缀截断不得报成功");
+    t.eq(report.redo, true, "截断前缀保留重做责任");
+    const graph = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "chess-context", "sessions", "debt", "graph.json"), "utf8"));
+    const redos = graph.closeout?.redoRanges ?? [];
+    const tail = graph.closeout?.offlineUncoveredTail;
+    t.eq(redos.length, 1, "截断的已写前缀单独登记为重做区间");
+    t.eq(redos[0].from <= redos[0].end, true, "重做区间坐标有效");
+    t.eq(tail && tail.events > 0, true, "原有未覆盖尾部仍然保留");
+    t.eq(redos[0].end < tail.from, true, "截断前缀与未覆盖尾部是两个独立区间");
+  }, { debtEvents: 60 });
+};
+
+tests["#28 手动续写期间取消：不提交部分折痕并释放子代理"] = async (t) => {
+  await withFixture("gokifu-backfill-cancel-cont-", async ({ home, engine }) => {
+    const calls = [];
+    let disposed = 0;
+    let releaseStarted;
+    const started = new Promise((resolve) => { releaseStarted = resolve; });
+    const providers = new Map([["spawn", { name: "spawn", continuable: false }]]);
+    const runtime = {
+      providers,
+      getProvider(name) { return providers.get(name); },
+      async startActivation(spec) {
+        calls.push(spec);
+        if (calls.length === 1) {
+          return { childId: "child-first", result: Promise.resolve({ stopReason: "max-tokens", output: [{ type: "text", text: "## 目标\n- 首段正文" }] }), dispose: async () => {} };
+        }
+        releaseStarted(calls.length);
+        return { childId: "child-cont", result: new Promise(() => {}), dispose: async () => { disposed += 1; } };
+      },
+    };
+    const controller = new AbortController();
+    const pending = engine.runBackfillSubagentOnce({ parent: parentFixture(), subagents: runtime, signal: controller.signal });
+    const count = await started;
+    t.eq(count, 2, "续写子代理已启动");
+    controller.abort(new Error("operator cancelled"));
+    const report = await pending;
+    t.eq(report.ok, false, "取消后不得报成功");
+    t.eq(report.segments ?? 0, 0, "取消后不得写回任何折痕");
+    t.eq(report.persisted ?? false, false, "没有部分折痕落盘");
+    t.eq(diskMarks(home, "debt").length, 0, "图上不得新增折痕");
+    t.eq(disposed >= 1, true, "正在等待的续写子代理被 dispose");
+  }, { debtEvents: 8, config: { autoContinueSummary: true } });
 };

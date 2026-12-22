@@ -160,6 +160,11 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
   const gapEvents = headGapEvents + tailGapExtra;
+  // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
+  const redoRanges = (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
+    .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
+    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+  const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
   const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
@@ -168,7 +173,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     ? Number(gapHead.end ?? gapHead.to)
     : explicitTailGap ? tailEnd : NaN;
   const hasGap = headGapEvents > 0 || explicitTailGap;
-  const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents) * tokensPerEvent);
+  const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
    *   —— 只要有一个洞，**整条尾巴就不参与判定**了。
@@ -189,7 +194,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
   // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
   const through = Number(graph?.closeout?.chunkedThrough);
   const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
-  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || (!closedOut && tail >= minEvents);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -205,7 +210,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
     ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
-    ...(graph?.closeout?.truncatedRedo === true ? { truncatedRedo: true } : {}),
+    ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };
 }
 
@@ -223,7 +228,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS } = {}) {
  * @param {number} [options.limit] 最多返回几条（默认 {@link DEFAULT_LIMIT}）
  * @returns {{scanned:number, due:number, items:Array<{sessionId:string, tail:number}>}}
  */
-export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_EVENTS, limit = DEFAULT_LIMIT } = {}) {
+export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_EVENTS, limit = DEFAULT_LIMIT, includeRedo = true } = {}) {
   const items = [];
   let scanned = 0;
   for (const raw of sessionIds) {
@@ -239,6 +244,8 @@ export function listDebts({ sessionIds = [], loadGraph, minEvents = DEFAULT_MIN_
     if (!graph || typeof graph !== "object") continue;
     const debt = debtOfGraph(graph, { minEvents });
     if (!debt.due) continue;
+    // redo 会话的过滤必须发生在排序与 limit 之前，否则它们占满前 limit 名会让自动补账拿不到正常欠账。
+    if (!includeRedo && debt.truncatedRedo === true) continue;
     items.push({ sessionId, ...debt });
   }
   const ranked = rankDebts(items, { limit });
@@ -256,7 +263,7 @@ export function rankDebts(items, { limit = DEFAULT_LIMIT } = {}) {
   // ★ C520：排序要算上**前段缺口**。C519 之后 `tail` 可能已经是 0，而 `gapEvents` 还有上万 ——
   //   只按 tail 排，这些会话会永远排在最后，永远轮不到（等于没修）。
   // 与 debtOfGraph 同一去重口径：gapEvents 已是独立于 tail 的额外缺口，不再与 tail 重复计。
-  const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0);
+  const weight = (x) => (Number(x?.tail) || 0) + (Number(x?.gapEvents) || 0) + (Number(x?.redoEvents) || 0);
   list.sort((a, b) => weight(b) - weight(a));
   const capped = Math.max(0, Number(limit) || 0);
   return list.slice(0, capped);

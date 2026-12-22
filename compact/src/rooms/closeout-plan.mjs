@@ -75,6 +75,8 @@ export function closeoutTargets(debt, closeout) {
     if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) ranges.push({ from, end, events });
   };
   addGap(debt.gap);
+  // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。
+  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
@@ -104,7 +106,9 @@ export function closeoutTargets(debt, closeout) {
 // 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
 export function retainOfflineTargets(next, targets, coveredEnd) {
   const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
+  const keptRedo = Array.isArray(next.redoRanges) ? next.redoRanges : [];
   for (const target of targets) {
+    if (keptRedo.some((r) => Number(r.from) <= Number(target.from) && Number(r.end) >= Number(target.end))) continue;
     if (target.end <= accountedEnd) continue;
     const from = Math.max(target.from, accountedEnd + 1);
     const events = Math.min(target.events, target.end - from + 1);

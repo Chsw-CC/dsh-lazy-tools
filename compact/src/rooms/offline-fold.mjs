@@ -2263,6 +2263,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
   const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
   const base = { ...(graphRef.closeout ?? {}) };
+  // 先取出旧的重做区间；稍后与本次实际写出的 chunk 比较（只有被完整、未截断的新折痕覆盖才清除）。
+  const priorRedoRanges = (Array.isArray(base.redoRanges) ? base.redoRanges : [])
+    .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
+    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+  delete base.redoRanges;
   delete base.truncatedRedo;
   delete base.foldNote;
   delete base.foldError;
@@ -2318,22 +2323,35 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         }
       : {}),
   };
-  // 截断的最后一段虽然已写折痕，但内容未完成：把它重新登记为尾部欠账，保留重做责任。
-  // 自动补账会跳过 truncatedRedo 标记，避免同预算无限重跑；手动补折/重试仍可重新选中该区间。
+  // 截断区间与未覆盖头/尾可能是不同区间：用独立的 redoRanges 保留每个截断区间的重做责任，
+  // 不再借用 offlineUncoveredTail（否则 uncoveredTail>0 时截断前缀永远失去重做目标）。
+  const chunkSpans = chunks.map((c) => ({
+    start: Number(c?.start),
+    end: Number(c?.end),
+    complete: !(c?.truncated === true || isTruncatedFinish(c?.finish)),
+  }));
+  let redoRanges = priorRedoRanges.filter((r) =>
+    !chunkSpans.some((c) => c.complete && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start <= r.from && c.end >= r.end));
   const lastWroteChunk = chunks[chunks.length - 1];
-  // 只对上游明确报告截断 finish（max-tokens / length）的折痕保留重做责任；
+  // 只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
   // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
   const lastWroteTruncated = isTruncatedFinish(lastWroteChunk?.finish);
-  if (lastWroteTruncated && uncoveredTail === 0 && uncoveredHead === 0 && remainingGap <= 0) {
+  if (lastWroteTruncated) {
     const redoEnd = Number(lastWroteChunk.end);
     const redoFrom = Number(lastWroteChunk.start);
-    const redoEvents = Math.max(1, Number(lastWroteChunk.messages) || (Number.isFinite(redoEnd - redoFrom) ? redoEnd - redoFrom + 1 : 1));
-    graphRef.closeout.offlineUncoveredTail = { from: redoFrom, end: redoEnd, events: redoEvents };
+    if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
+      const redoEvents = Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
+      // 本次截断折痕若覆盖了旧重做区间，用新的更宽区间替代旧区间（仍保留重做责任）。
+      redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
+      redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents });
+    }
+  }
+  if (redoRanges.length > 0) {
+    graphRef.closeout.redoRanges = redoRanges;
     graphRef.closeout.partial = true;
-    graphRef.closeout.truncatedRedo = true;
   }
   return {
-    marksAdded: chunks.length, partial: partial || lastWroteTruncated,
+    marksAdded: chunks.length, partial: partial || redoRanges.length > 0,
     ...(pending.length ? { pendingUsage: Promise.all(pending).then(receipts => receipts.filter(Boolean)) } : {}),
   };
 }
