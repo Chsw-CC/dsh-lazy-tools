@@ -308,3 +308,60 @@ tests["覆盖只抵达缺口末端时不删前部：计数与坐标分别保留"
   t.eq(gap.events, 30, "事件数按实际扣减（50-20）");
   t.eq(res.partial, true, "缺口仍有 30 条未折余额，保持 partial");
 };
+
+tests["稀疏续折缺口首段起点晚于缺口起点时仍按前缀推进（不重折已提交段）"] = (t) => {
+  // offline-fold 续折写回的缺口带 resuming 计划前缀证据。稀疏缺口按真实节点切段时，
+  // 首段 [30,40] 起点晚于缺口起点 21（缺口起点是日志消息坐标、首段是节点坐标）。
+  // 必须识别为前缀推进到 41；否则下一轮节点数(4)≠事件数(2)走稀疏插值、重折已提交的 [30,40]。
+  const res = applyCloseoutOutcome(
+    { offlineUncoveredHead: { from: 21, end: 60, events: 4, resuming: true } },
+    { tier: "chunked", folded: 1, chunks: 2, covered: [{ start: 30, end: 40, events: 2 }], remaining: [{ start: 50, end: 60, events: 2 }] },
+    null, 1000,
+  );
+  const gap = res.offlineUncoveredHead;
+  t.eq(gap?.from, 41, "前缀推进到已提交段之后");
+  t.eq(gap?.end, 60, "缺口终点不变");
+  t.eq(gap?.events, 2, "事件数扣减 [30,40] 的 2 条");
+  t.eq(gap?.resuming, true, "推进后仍带 resuming 供下一轮衔接");
+};
+
+tests["截断段只覆盖稀疏缺口末端时不删前部：前部消息坐标保留"] = (t) => {
+  // 稀疏缺口 [10,60] 有 2 条待折消息（位于 10 和 60），图节点在 59 和 60，计划只提交
+  // [59,60] 且截断。redo 只承接 [59,60]；缺口前部坐标 10 没有任何提交/重做证据——
+  // 节点条数(2)与缺口消息条数(2)相等不证明消息相同，不得据此把整条缺口扣光删除。
+  const res = applyCloseoutOutcome(
+    { offlineUncoveredHead: { from: 10, end: 60, events: 2 } },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 59, end: 60, events: 2, truncated: true }], remaining: [] },
+    null, 1000,
+  );
+  const gap = res.offlineUncoveredHead;
+  t.eq(gap?.events > 0, true, "前部消息保留在缺口（不被截断段扣光）");
+  t.eq(gap?.from, 10, "缺口起点不动");
+  t.eq(gap?.end, 60, "缺口终点不变");
+  t.eq(gap?.events, 2, "事件数不变（前部未覆盖，不扣减）");
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段 [59,60] 登记为重做");
+  t.eq(redos[0].from, 59, "重做起点");
+  t.eq(redos[0].end, 60, "重做终点");
+};
+
+tests["截断段之后已完整提交的后续段从普通缺口排除（不交回下一轮补折）"] = (t) => {
+  // 稀疏缺口 [10,60] 规划 [10,20]/[30,40]/[50,60]：首段 [10,20] 截断（转 redo），
+  // 第二段 [30,40] 完整提交，第三段 [50,60] 未执行。已提交的 [30,40] 必须从普通缺口
+  // 排除（游标推进到 41），否则下一轮按仍含 [30,40] 的坐标范围重折已提交段。
+  const res = applyCloseoutOutcome(
+    { offlineUncoveredHead: { from: 10, end: 60, events: 6 } },
+    { tier: "chunked", folded: 2, chunks: 3, covered: [
+      { start: 10, end: 20, events: 2, truncated: true },
+      { start: 30, end: 40, events: 2, truncated: false },
+    ], remaining: [{ start: 50, end: 60, events: 2 }] },
+    null, 1000,
+  );
+  const gap = res.offlineUncoveredHead;
+  t.eq(gap?.from, 41, "已提交后缀 [30,40] 从缺口排除，游标推进到 41");
+  t.eq(gap?.end, 60, "缺口终点不变");
+  t.eq(gap?.events, 2, "剩余 [50,60] 的 2 条");
+  const redos = res.redoRanges ?? [];
+  t.eq(redos.length, 1, "截断段 [10,20] 登记为重做");
+  t.eq(redos[0].from, 10, "重做起点");
+};

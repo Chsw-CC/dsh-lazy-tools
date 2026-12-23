@@ -3998,7 +3998,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   const ownedLate = claim !== null
                     ? Number(claim.at ?? 0) >= foldStartedAt
                     : ourStamp();
-                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason) };
+                  // ★ inline 复审（Minor，镜像 PR #39 第十六轮）：把本次调用的归属判定（ownedLate）
+                  //   随结果带回，普通成功路径据此判定提交凭据，不再重读共享槽。
+                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason), owned: ownedLate };
                 } catch (error) {
                   // 异常路径同样清理等待登记与残留 claim（正常路径在读后/写时已清）。
                   this.externalFoldClaimsWaiting?.delete(claimKey);
@@ -4039,10 +4041,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 }
               })();
               const afterFolds = Number(g1?.foldCount ?? 0);
-              const afterStamp = ourStamp();
-              // 成功证据只有两种：① 我们这一段被登记进 lastExternalFold（带新鲜度）；
-              // ② 图的 foldCount 涨了（单段路径）。**不再看全局计数差**。
-              const stamped = afterStamp === true && beforeStamp === false;
+              // 成功证据只有两种：① 我们这一段被登记（带新鲜度）；② 图的 foldCount 涨了
+              // （单段路径）。**不再看全局计数差**。
+              // ★ inline 复审（Minor，镜像 PR #39 第十六轮）：① 的凭据改用 regionWork 就地记录
+              //   的专属 claim 归属（settled.owned），不再重读共享 lastExternalFold——await 恢复后
+              //   的微任务间隙里共享槽可能被另一会话覆盖，把已提交段误判为 no-op。beforeStamp
+              //   仍保留，排除折叠开始前就已存在的陈旧指纹。
+              const stamped = settled.owned === true && beforeStamp === false;
               if (afterFolds === beforeFolds && stamped === false) {
                 if (Number(this.ledgerBudget?.externalFolds ?? 0) > beforeExternal) {
                   this.ctx.logger?.debug?.(`chess-context: 外部折叠计数变化，但未找到本段 ${start}-${end} 的提交凭据`);

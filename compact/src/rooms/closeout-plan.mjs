@@ -533,7 +533,7 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
         // 只认有事件计数证据的段：无 events 的覆盖段实际消费多少事件未知，
         // 按坐标跨度兜底会把稀疏缺口超扣删掉（r03：单尾段 [50,60] 不得清空 [10,60]×6）。
         const committedRanges = covered
-          .map((c) => ({ start: Number(c?.start), end: Number(c?.end), events: Number(c?.events) }))
+          .map((c) => ({ start: Number(c?.start), end: Number(c?.end), events: Number(c?.events), truncated: c?.truncated === true }))
           .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end >= r.start
             && Number.isFinite(r.events) && r.events > 0);
         for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
@@ -546,6 +546,12 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             .filter((r) => r.end >= gFrom && r.start <= gEnd)
             .sort((a, b) => a.start - b.start);
           if (overlaps.length === 0) continue;
+          // ★ 架构复审（major，镜像 PR #39 第十六轮）：重叠段必须从缺口**起点**起就有着落才
+          //   扣减。首个重叠段起点晚于 gFrom ⇒ 缺口前部 [gFrom, 首段起点) 没有任何提交/重做
+          //   证据；规划器按棋谱节点选段、离线缺口按日志可折消息计数，两边条数相等不证明消息
+          //   相同——此时按整段计划事件数扣减会误删前部消息（截断段的 redo 只承接其自身坐标，
+          //   普通尾窗不回扫折痕之前的坐标）。前部未覆盖时整段跳过，交给 redo/后端扣减。
+          if (Number(overlaps[0].start) > gFrom) continue;
           let deducted = 0;
           for (const r of overlaps) {
             const overlapSpan = Math.min(r.end, gEnd) - Math.max(r.start, gFrom) + 1;
@@ -560,9 +566,15 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   覆盖时推进（保留中/尾部空洞之后的未提交部分）。
           if (newEvents <= 0) { delete next[key]; continue; }
           let cursor = gFrom;
+          let seenTruncated = false;
           for (const r of overlaps) {
             if (r.end < cursor) continue;
-            if (r.start > cursor) break;
+            if (r.truncated) seenTruncated = true;
+            // ★ 架构复审（minor，镜像 PR #39 第十六轮）：首个截断段之后的已提交段即使坐标
+            //   不连续也已完整提交（截断段坐标由 redo 承载、其后完整段已落盘），必须从普通
+            //   缺口排除，否则下一轮按仍含该段的坐标范围重折已提交段。未遇截断段时保持连续
+            //   性——孤立中段不推进游标（前部未覆盖证据不变）。
+            if (r.start > cursor && !seenTruncated) break;
             cursor = r.end + 1;
           }
           // ★ inline 复审（Minor，镜像 PR #40 第十五轮）：游标未推进（覆盖只在中/尾部）时

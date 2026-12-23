@@ -229,6 +229,9 @@ tests["部分覆盖扣账：coveredEvents 按条数，下一 gap.from/end 用真
     provider: "fake",
     model: "fake",
   });
-  t.eq(graph.closeout.offlineUncoveredHead, { from: 5, end: 5, events: 1 }, "剩余缺口必须同时记录真实坐标与条数");
+  // ★ inline 复审（Major，镜像 PR #39 第十六轮）：offline-fold 续折缺口带 resuming 计划前缀
+  //   证据（稀疏缺口首段起点晚于缺口起点时 advanceGap 据此继续前缀推进）。本例 dense 缺口
+  //   （events===跨度）下 resuming 对前缀推断无副作用，仅作为续折留痕。
+  t.eq(graph.closeout.offlineUncoveredHead, { from: 5, end: 5, events: 1, resuming: true }, "剩余缺口必须同时记录真实坐标与条数");
   t.eq(graph.closeout.partial, true, "还剩 seq5 时不得提前结清");
 };

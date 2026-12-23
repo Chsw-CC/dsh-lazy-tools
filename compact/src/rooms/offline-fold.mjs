@@ -2326,11 +2326,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       // 尾部优先折叠留下新的前缀缺口时，必须写实际事件坐标 headFrom..headTo，
       // 不能用请求区间起点和事件条数推算，否则下次预选窗口不含任何欠账消息。
       if (uncoveredHead > 0 && Number.isFinite(actualHeadFrom) && Number.isFinite(actualHeadTo)) {
-        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining) } };
+        // ★ inline 复审（Major，镜像 PR #39 第十六轮）：离线折叠是**续折**——写回的头部缺口
+        //   带 resuming 计划前缀证据。稀疏缺口按真实节点切段时首段起点可晚于缺口起点
+        //   （缺口起点是日志消息坐标、首段是节点坐标），没有该证据 advanceGap 会拒绝前缀
+        //   推进，下一轮重折已提交区间。
+        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true } };
       }
       const fallbackFrom = Number.isFinite(prevGap) && prevGap > 0 ? Math.max(gapFrom, Number(result?.coveredEnd ?? gapFrom) + 1) : gapFrom;
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
-      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
+      // ★ inline 复审（Major，镜像 PR #39 第十六轮）：同上，续折缺口带 resuming 前缀证据。
+      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true } };
     })(),
     ...(uncoveredTail > 0
       ? {
