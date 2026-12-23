@@ -5,7 +5,7 @@
  * 缺口型会话 `tail=0` ⇒ `closeoutExceedsLimit` 返回 null ⇒ 0 段 ⇒ 永远补不了
  * （真机 session-00b50089：尾巴 0 事件、缺口 1,043k tok、**0 段**）。
  */
-import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome } from "../src/rooms/closeout-plan.mjs";
+import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome, retainOfflineTargets } from "../src/rooms/closeout-plan.mjs";
 import { closeoutSettles, debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 
 export const tests = {};
@@ -141,4 +141,38 @@ tests["C531 「调用了」不等于「折了」：空转的段不许计入 fold
   const partial = await m.runChunkedCloseout({ chunks, deadline: Date.now() + 10_000, fold: async () => (++n === 1 ? { ok: true } : { folded: false }) });
   t.eq(partial.folded, 1, "只算真正折掉的那一段");
   t.eq(partial.stopped, "no-op", "空转就停（继续折后面也是空转）");
+};
+
+tests["retainOfflineTargets 驱逐被重做完整覆盖的槽，第三个显式目标不被丢弃"] = (t) => {
+  // 手动补折把窗口夹在较早的重做区间 [1,10] 后，写回方按本轮结果重建缺口，残余重做 [2,10]
+  // 占住尾槽；redoRanges 承载 [1,10] 的重做责任。此时头槽空闲，显式目标 [20,30] 与 [40,50]
+  // 必须分别进尾/头槽——第三个目标不得因「头尾皆独立」被 continue 丢弃（丢弃后
+  // offlineVerifiedThrough 写回，下一轮无法重建 ⇒ 数据丢失）。
+  const next = {
+    offlineUncoveredTail: { from: 2, end: 10, events: 9 },
+    redoRanges: [{ from: 1, end: 10, events: 10 }],
+  };
+  const targets = [
+    { from: 1, end: 10, events: 10 },
+    { from: 20, end: 30, events: 11 },
+    { from: 40, end: 50, events: 11 },
+  ];
+  retainOfflineTargets(next, targets, 10);
+  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
+  const spans = kept.map((g) => `${g.from}-${g.end}`).sort();
+  t.eq(spans, ["20-30", "40-50"], "两个显式缺口都保留，残余重做槽被腾出");
+  t.eq(next.partial, true, "有保留目标时 partial");
+};
+
+tests["retainOfflineTargets 部分覆盖的重做槽不驱逐（未覆盖部分仍是欠账）"] = (t) => {
+  // 尾槽 [2,30] 只被重做 [5,10] 部分覆盖：未覆盖的 [2,4]/[11,30] 仍是欠账，不得驱逐。
+  const next = {
+    offlineUncoveredTail: { from: 2, end: 30, events: 20 },
+    redoRanges: [{ from: 5, end: 10, events: 6 }],
+  };
+  retainOfflineTargets(next, [{ from: 40, end: 50, events: 11 }], 10);
+  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
+  const spans = kept.map((g) => `${g.from}-${g.end}`);
+  t.eq(spans.includes("2-30"), true, "部分覆盖的尾槽 [2,30] 保留未驱逐（未覆盖部分仍是欠账）");
+  t.eq(spans.includes("40-50"), true, "新目标 [40,50] 也进入另一槽");
 };

@@ -105,8 +105,23 @@ export function closeoutTargets(debt, closeout) {
 // 按实际覆盖终点扣除本段。窗口内已记下的未折消息保留其真实条数和坐标，
 // 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
 export function retainOfflineTargets(next, targets, coveredEnd) {
-  const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
   const keptRedo = Array.isArray(next.redoRanges) ? next.redoRanges : [];
+  // ★ 架构复审（Major，镜像 PR #40 第十七轮）：头/尾槽若被重做区间**完整**覆盖，它就不是独立的
+  //   显式缺口——重做责任已由 redoRanges 承载。手动补折把窗口夹在较早的重做区间时，写回方会按
+  //   本轮结果重建缺口，残余重做于是占住一个槽；此时再有一个显式缺口占另一个槽，第三个显式目标
+  //   就会落入下面 head/tail 皆独立的 continue 被丢弃，而 offlineVerifiedThrough 写回后下一轮又
+  //   无法重建它（数据丢失）。先把被完整覆盖的槽腾出来给后续显式目标；仅驱逐完整覆盖的槽，
+  //   部分覆盖保留（未覆盖部分仍是欠账）。
+  const fullyCoveredByRedo = (gap) => {
+    if (gap === null || gap === undefined) return false;
+    const gFrom = Number(gap.from ?? gap.start);
+    const gEnd = Number(gap.end ?? gap.to);
+    if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) return false;
+    return keptRedo.some((r) => Number(r.from) <= gFrom && Number(r.end) >= gEnd);
+  };
+  if (fullyCoveredByRedo(next.offlineUncoveredHead)) delete next.offlineUncoveredHead;
+  if (fullyCoveredByRedo(next.offlineUncoveredTail)) delete next.offlineUncoveredTail;
+  const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
   for (const target of targets) {
     if (keptRedo.some((r) => Number(r.from) <= Number(target.from) && Number(r.end) >= Number(target.end))) continue;
     if (target.end <= accountedEnd) continue;
