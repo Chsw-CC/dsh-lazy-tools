@@ -207,3 +207,30 @@ tests["retainOfflineTargets 稠密重做完整包含缺口时仍驱逐（第十�
   const spans = kept.map((g) => `${g.from}-${g.end}`).sort();
   t.eq(spans, ["20-30", "40-50"], "稠密重做槽被腾出，两个显式缺口都保留");
 };
+
+tests["retainOfflineTargets 保留扫描跳过的早期缺口（foldStart 之前的目标本次没折）"] = (t) => {
+  // 扫描跳过 redo [1,10] 与头缺口 [20,30]（无输入），改折尾段 [100,110]。写回时 foldStart=100，
+  // 头缺口 [20,30] 早于 foldStart、本次没折，必须独立保留回头缺口槽，不得因 end ≤ coveredEnd
+  // 被当作已覆盖跳过（镜像 PR #40 第十九轮 Major：被跳过的普通头缺口就此退出自动恢复）。
+  const next = {
+    offlineUncoveredTail: { from: 100, end: 110, events: 11 },
+    redoRanges: [{ from: 1, end: 10, events: 2 }],
+  };
+  const targets = [
+    { from: 1, end: 10, events: 2 },
+    { from: 20, end: 30, events: 11 },
+    { from: 100, end: 110, events: 11 },
+  ];
+  retainOfflineTargets(next, targets, 110, 100);
+  t.eq(next.offlineUncoveredHead?.from, 20, "被跳过的头缺口 [20,30] 保留回头槽");
+  t.eq(next.offlineUncoveredHead?.end, 30, "头缺口终点不变");
+  t.eq(next.offlineUncoveredHead?.events, 11, "头缺口事件数不变");
+  t.eq(next.offlineUncoveredTail?.from, 100, "本次折掉的尾段保持不变");
+};
+
+tests["retainOfflineTargets foldStart 缺省为 0 时行为不变（向后兼容）"] = (t) => {
+  // 不传 foldStart（旧调用点）时不得触发新的早期保留分支，沿用 accountedEnd 跳过逻辑。
+  const next = { offlineUncoveredTail: { from: 50, end: 60, events: 5 } };
+  retainOfflineTargets(next, [{ from: 20, end: 30, events: 4 }], 60);
+  t.eq(next.offlineUncoveredHead, undefined, "缺省 foldStart=0 时早目标仍按旧逻辑跳过");
+};

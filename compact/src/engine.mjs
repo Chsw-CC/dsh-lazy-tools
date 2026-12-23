@@ -5705,13 +5705,19 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // ★ inline 复审（Minor）：只有本轮窗口确实 reaching 缺口末端（补齐了对应普通缺口）才传
         //   previousGapEvents；首目标是重做区间、窗口被夹在缺口之前时（arch1 修复），独立尾缺口
         //   应原样留给后续轮次，否则写回方会按本轮终点伪造一个不属于原尾缺口的头缺口。
-        previousGapEvents: !checkingTail && debt.gap != null && rangeEnd >= gapEnd ? Number(debt.gap.events) : undefined,
+        // ★ 架构复审（Major，镜像 PR #40 第十九轮）：只有本次窗口真的覆盖头缺口（起点不晚于缺口
+        //   起点、终点不早于缺口终点）才传 previousGapEvents。目标扫描改折更晚目标时 rangeEnd 也会
+        //   ≥ gapEnd，但头缺口这次根本没被折——仅凭 rangeEnd >= gapEnd 会拿尾段折掉的消息去扣减
+        //   一个没处理过的头缺口，把它误销账。
+        previousGapEvents: !checkingTail && debt.gap != null && rangeStart <= gapFromForEnd && rangeEnd >= gapEnd ? Number(debt.gap.events) : undefined,
         provider: target0.provider,
         model: target0.model,
       });
       // 完整日志确认本段之后只有非消息事件时，这些步骤也已核实；短日志与裁剪输入不能这样推进。
       const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
-      outcome.partial = retainOfflineTargets(candidate.closeout, targets, through);
+      // ★ foldStart=rangeStart：早于本次折叠窗口起点的目标是扫描跳过的（无输入），这次没折，
+      //   retainOfflineTargets 必须独立保留它们，不得因 end ≤ through 当作已覆盖跳过。
+      outcome.partial = retainOfflineTargets(candidate.closeout, targets, through, rangeStart);
       // 补独立前段时，新折痕的终点可能比原来的更早。续折不得重新读取中间已折过的区间。
       // ★ 架构复审（minor，第九轮）：写回前的在线提交游标（chunkedThrough）也是已验证边界——
       //   离线补完重做区间结清后 chunkedThrough/partial 可能被清掉，若 verified 不纳入它，

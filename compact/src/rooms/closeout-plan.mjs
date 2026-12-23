@@ -104,7 +104,7 @@ export function closeoutTargets(debt, closeout) {
 
 // 按实际覆盖终点扣除本段。窗口内已记下的未折消息保留其真实条数和坐标，
 // 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
-export function retainOfflineTargets(next, targets, coveredEnd) {
+export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
   const keptRedo = Array.isArray(next.redoRanges) ? next.redoRanges : [];
   // ★ 架构复审（Major，镜像 PR #40 第十七轮）：头/尾槽若被重做区间**稠密且完整**覆盖，它就不是
   //   独立的显式缺口——重做责任已由 redoRanges 承载。手动补折把窗口夹在较早的重做区间时，写回方
@@ -134,6 +134,25 @@ export function retainOfflineTargets(next, targets, coveredEnd) {
   const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
   for (const target of targets) {
     if (keptRedo.some((r) => Number(r.from) <= Number(target.from) && Number(r.end) >= Number(target.end))) continue;
+    // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
+    //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
+    //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的
+    //   早期缺口独立保留回头缺口槽；头槽已占用且不相邻时不强行合并，留给下一轮按图重建。
+    if (Number(target.end) < foldStart) {
+      const tFrom = Number(target.from);
+      const tEnd = Number(target.end);
+      const tEvents = Number(target.events);
+      if (!Number.isFinite(tFrom) || !Number.isFinite(tEnd) || tEnd < tFrom) continue;
+      const head = next.offlineUncoveredHead;
+      if (!head) {
+        next.offlineUncoveredHead = { from: tFrom, end: tEnd, events: tEvents };
+        next.partial = true;
+      } else if (Number(head.end) + 1 === tFrom) {
+        next.offlineUncoveredHead = { from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents };
+        next.partial = true;
+      }
+      continue;
+    }
     if (target.end <= accountedEnd) continue;
     const from = Math.max(target.from, accountedEnd + 1);
     const events = Math.min(target.events, target.end - from + 1);
