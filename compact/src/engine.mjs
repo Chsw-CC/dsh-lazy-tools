@@ -5208,7 +5208,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       );
       // ★ T63：缺口不够一次调用门槛时不拿它当窗口（合并走 maxSeq、够门槛逐字走 C575 夹取）。
       const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);
-      const scanLimit = firstTargetIsRedo && targets.length > 1 ? targets.length : 1;
+      // ★ 架构复审（Major，镜像 PR #40 第二十八轮）：额外缺口获得独立入队资格后，无输入的早期
+      //   缺口可能排在可恢复目标之前——scanLimit=1 会让引擎本轮零产出、下轮原样重选（饿死）。
+      //   循环本就在找到可折输入时 break，摘要预筛又压住了无输入目标的扫描成本，故放开到全部
+      //   目标：无法恢复的区间保留待办，不阻断同会话可独立恢复的区间。
+      const scanLimit = targets.length;
       let rangeStart = targets[0].from;
       let rangeEnd = 0;
       let checkingTail = false;
@@ -5243,7 +5247,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         chosenCoversRange = false;
         prefixFallback = null;
         hasFullTailSequence = false;
-        sawTailInput = false;
+        // ★ 架构复审（Major，镜像 PR #40 第二十八轮）：sawTailInput 不在这里重置——它是对同一
+        //   尾缺口的**正文反证**，与跨目标保留的空覆盖证据配对授权空尾写回；逐目标重置会让
+        //   「有正文的副本」被后续无输入目标抹掉，空尾写回错删真实欠账。
         sawRangeIncomplete = false;
         sawCorrupt = false;
         sawReadError = false;
@@ -5254,7 +5260,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // 显式尾缺口必须独立核实；首目标窗口终点夹取沿用第九轮/T63 原逻辑。
           checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
             Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
-          const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
+          // ★ inline 复审（Major，镜像 PR #40 第二十八轮）：低于门槛的显式头缺口（explicitHeadGap
+          //   新入队的会话）不得扩窗到 maxSeq——那会把已提交历史重新送进模型。窗口钳在缺口自身
+          //   终点；只有真正连续且未提交的尾债才合并进窗口。
+          const headOnlySubThreshold = !resume && gapEnd === 0 && !firstTargetIsRedo && !gapWorthFolding && headGapEvents > 0;
+          const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
           rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
         } else {
           // 后续目标 = 独立窗口：夹到自身终点与 maxSeq，绝不跨已折历史扩窗。

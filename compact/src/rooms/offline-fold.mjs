@@ -2297,28 +2297,6 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   delete base.partial;
   delete base.offlineUncoveredHead;
   delete base.offlineUncoveredTail;
-  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位被本轮折掉的部分随之结清。
-  // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：**只删除被本次覆盖跨度完整包含的条目**——
-  //   archive-fold 只写回一个窗口、没有 retain 重新登记，整删会让窗口外的未核实区间永久退出
-  //   自动补折。窗口外/部分重叠的条目原样保留（下轮由缺口机制结算，fold marks + resuming
-  //   防止重折已提交部分）；引擎路径的 retain 对精确同区间目标跳过重复登记，不产生双份记账。
-  {
-    const rawExtra = base.offlineUncoveredExtra;
-    if (rawExtra !== undefined) {
-      const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
-      const covStart = Number(result.coveredStart ?? last?.start);
-      const covEnd = Number(result.coveredEnd ?? last?.end);
-      const kept = extraList.filter((entry) => {
-        if (!(entry?.events > 0)) return false;
-        const eFrom = Number(entry.from ?? entry.start);
-        const eEnd = Number(entry.end ?? entry.to);
-        if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd) || eEnd < eFrom) return false;
-        return !(Number.isFinite(covStart) && Number.isFinite(covEnd) && covStart <= eFrom && eEnd <= covEnd);
-      });
-      if (kept.length > 0) base.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
-      else delete base.offlineUncoveredExtra;
-    }
-  }
   graphRef.closeout = {
     ...base,
     at: now,
@@ -2369,6 +2347,48 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         }
       : {}),
   };
+
+  // ★ inline 复审（Major，镜像 PR #40 第二十八轮）：额外槽条目在写回后统一收缩——
+  //   被本次覆盖跨度**完整包含**的条目结清删除；**部分覆盖**的条目推进到覆盖之后（不再保留
+  //   已提交前缀——同预算重试必须能推进，否则 fromHead 永远选同一段）；与本轮新写尾槽同区间
+  //   的条目删除（尾槽已记录该责任，避免双份）；窗口外条目原样保留（archive-fold 单窗写回
+  //   不再抹掉窗口外欠账）。引擎路径的 retain 对精确同区间目标跳过重复登记。
+  {
+    const closeout = graphRef.closeout;
+    const rawExtra = closeout.offlineUncoveredExtra;
+    if (rawExtra !== undefined) {
+      const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
+      const covStart = Number(result.coveredStart ?? last?.start);
+      const covEnd = Number(result.coveredEnd ?? last?.end);
+      const tail = closeout.offlineUncoveredTail;
+      const tailFrom = Number(tail?.from ?? tail?.start);
+      const tailEnd = Number(tail?.end ?? tail?.to);
+      const kept = [];
+      for (const entry of extraList) {
+        if (!(entry?.events > 0)) continue;
+        const origFrom = Number(entry.from ?? entry.start);
+        let eFrom = origFrom;
+        const eEnd = Number(entry.end ?? entry.to);
+        if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd) || eEnd < eFrom) continue;
+        let advanced = false;
+        if (Number.isFinite(covStart) && Number.isFinite(covEnd)) {
+          if (covStart <= eFrom && eEnd <= covEnd) continue;
+          if (covEnd >= eFrom && covEnd < eEnd) {
+            const overlap = Math.min(eEnd, covEnd) - Math.max(eFrom, covStart) + 1;
+            eFrom = covEnd + 1;
+            const remain = Math.max(0, Number(entry.events) - overlap);
+            if (remain <= 0 || eFrom > eEnd) continue;
+            entry.events = remain;
+            advanced = true;
+          }
+        }
+        if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd) && eFrom === tailFrom && eEnd === tailEnd) continue;
+        kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) });
+      }
+      if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
+      else delete closeout.offlineUncoveredExtra;
+    }
+  }
   // 截断区间与未覆盖头/尾可能是不同区间：用独立的 redoRanges 保留每个截断区间的重做责任，
   // 不再借用 offlineUncoveredTail（否则 uncoveredTail>0 时截断前缀永远失去重做目标）。
   const chunkSpans = chunks.map((c) => ({
