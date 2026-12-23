@@ -163,10 +163,18 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     Number.isFinite(tailEnd) &&
     tailStart > 0 &&
     tailEnd >= tailStart;
+  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样计入欠账——
+  //   只因头/尾两槽被占而落入第三槽位的缺口，若不计入则既不触发补账也不会再被推导。
+  const extraInfo = graph?.closeout?.offlineUncoveredExtra ?? {};
+  const extraGapEvents = Math.max(0, Number(extraInfo.events ?? 0));
+  const extraStart = Number(extraInfo.from ?? extraInfo.start);
+  const extraEnd = Number(extraInfo.end ?? extraInfo.to);
+  const explicitExtraGap = extraGapEvents > 0 && Number.isFinite(extraStart)
+    && Number.isFinite(extraEnd) && extraStart > 0 && extraEnd >= extraStart;
   // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
-  const gapEvents = headGapEvents + tailGapExtra;
+  const gapEvents = headGapEvents + tailGapExtra + (explicitExtraGap ? extraGapEvents : 0);
   // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
   // ignoreRedo（自动补账选队列）：完全忽略重做区间——只有重做欠账的会话不占名额，
   // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
@@ -181,7 +189,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   const gapEnd = headGapEvents > 0
     ? Number(gapHead.end ?? gapHead.to)
     : explicitTailGap ? tailEnd : NaN;
-  const hasGap = headGapEvents > 0 || explicitTailGap;
+  const hasGap = headGapEvents > 0 || explicitTailGap || explicitExtraGap;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`

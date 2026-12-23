@@ -2297,6 +2297,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   delete base.partial;
   delete base.offlineUncoveredHead;
   delete base.offlineUncoveredTail;
+  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位同样先清再按本轮重算——被本轮折掉的
+  //   部分随之结清；本轮没碰的（扫描跳过的早期缺口）由 retainOfflineTargets 重新登记。
+  delete base.offlineUncoveredExtra;
   graphRef.closeout = {
     ...base,
     at: now,

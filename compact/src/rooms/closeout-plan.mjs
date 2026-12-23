@@ -90,6 +90,9 @@ export function closeoutTargets(debt, closeout) {
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
+  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样进入目标并集——
+  //   它早于最近窗口起点，只有显式列出才能被后续轮次折掉。
+  if (closeout?.offlineUncoveredExtra?.events > 0) addGap(closeout.offlineUncoveredExtra);
   // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
   const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;
   // 完整日志核实的纯步骤尾段不会新增折痕，续折也应越过它。
@@ -178,6 +181,19 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
         //   另行记录，成功提交后永久漏记（尾槽此时仍为空）。
         next.offlineUncoveredTail = { from: tFrom, end: tEnd, events: tEvents };
         next.partial = true;
+      } else {
+        // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：头/尾槽都被占用且都不相邻时不得静默丢弃。
+        //   该缺口早于本轮窗口起点，lastFoldSeq 不早于窗口终点，下一轮 closeoutTargets 不会再推导
+        //   出它（debtOfGraph 也只读头/尾两槽），丢弃即永久退出自动恢复。写入第三槽位。
+        const extra = next.offlineUncoveredExtra;
+        if (!extra) {
+          next.offlineUncoveredExtra = { from: tFrom, end: tEnd, events: tEvents };
+          next.partial = true;
+        } else if (Number(extra.end) + 1 === tFrom) {
+          next.offlineUncoveredExtra = { from: Number(extra.from), end: tEnd, events: Number(extra.events) + tEvents };
+          next.partial = true;
+        }
+        // 第三槽位也被不相邻缺口占满（≥4 个独立早期缺口）仍属有界模型的极端边界，注释留痕。
       }
       continue;
     }
@@ -584,18 +600,33 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   推进头尾缺口，否则截断摘要被记成完整、重做责任被错误清除。只用未截断段扣减；
     //   截断区间保留重做责任，等下一轮真正折完。无截断标记时（旧回执/测试）全部参与，向后兼容。
     const foldableCovered = covered.filter((chunk) => !chunk || chunk.truncated !== true);
-    // ★ inline 复审（Major）：advanceGap 依赖“连续前缀”假设，而 foldableCovered 过滤后不再保证连续。
-    //   只把首个截断段之前的连续成功前缀交给 advanceGap（头尾缺口都按前向前缀推进），
-    //   防止截断段之后的完整段跨过截断位置把整个缺口错误清除。deductRedoRanges 按坐标扣减，仍用全部未截断段。
-    const prefixCovered = [];
-    for (const chunk of covered) {
-      if (chunk && chunk.truncated === true) break;
-      prefixCovered.push(chunk);
-    }
+    // ★ inline 复审（Major）：advanceGap 的前缀推进不能吃到未完成的截断段，否则截断摘要被记成
+    //   完整、重做责任被错误清除。deductRedoRanges 按坐标扣减，仍用全部未截断段。
+    // ★ inline 复审（Minor，镜像 PR #40 第二十四轮）：按**每个缺口**筛选与其相交的成功段——无关的
+    //   截断 redo（不与该缺口相交）不得阻止后方独立缺口用已完整提交的段结清；缺口**内部**遇到
+    //   截断段时仍停止推进（截断段未完成，其后的段不得跨过它推进游标），不恢复全局无条件推进。
+    const gapCovered = (key) => {
+      const gap = next[key];
+      if (!(gap?.events > 0)) return [];
+      const gFrom = Number(gap.from ?? gap.start);
+      const gEnd = Number(gap.end ?? gap.to);
+      if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) return [];
+      const selected = [];
+      for (const chunk of covered) {
+        const cStart = Number(chunk?.start);
+        const cEnd = Number(chunk?.end);
+        if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd < cStart) continue;
+        if (cEnd < gFrom || cStart > gEnd) continue;
+        if (chunk && chunk.truncated === true) break;
+        selected.push(chunk);
+      }
+      return selected;
+    };
     const complete = folded > 0 && folded === chunks && Array.isArray(result.remaining) && result.remaining.length === 0
       && foldableCovered.length === covered.length;
-    advanceGap(next, "offlineUncoveredHead", prefixCovered, complete);
-    advanceGap(next, "offlineUncoveredTail", prefixCovered, complete);
+    advanceGap(next, "offlineUncoveredHead", gapCovered("offlineUncoveredHead"), complete);
+    advanceGap(next, "offlineUncoveredTail", gapCovered("offlineUncoveredTail"), complete);
+    advanceGap(next, "offlineUncoveredExtra", gapCovered("offlineUncoveredExtra"), complete);
     // ★ inline 复审（Minor，第十二轮）：首个截断段之后的连续完整段已完整提交——从剩余
     //   缺口末端排除（只收窄 end，不推进起点，不跨过截断段），否则下一轮 closeoutTargets
     //   把缺口与截断 redo 合并后会重发已提交的后缀。头缺口与尾缺口都处理。
@@ -614,7 +645,7 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           .map((c) => ({ start: Number(c?.start), end: Number(c?.end), events: Number(c?.events), truncated: c?.truncated === true }))
           .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end >= r.start
             && Number.isFinite(r.events) && r.events > 0);
-        for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
+        for (const key of ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) {
           const gap = next[key];
           if (!(gap?.events > 0)) continue;
           const gFrom = Number(gap.from ?? gap.start);

@@ -2952,13 +2952,15 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (newMark) {
           const covered = [{ start: newMark.seqStart, end: newMark.seqEnd }];
           advanceGap(carried, "offlineUncoveredTail", covered, false);
+          advanceGap(carried, "offlineUncoveredExtra", covered, false);
         }
         const debt = debtOfGraph({ ...g, closeout: carried });
-        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账。
-        if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0 || (carried.partial && debt.tail > 0)) {
+        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账；第三槽位同理。
+        if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0
+          || Number(carried.offlineUncoveredExtra?.events) > 0 || (carried.partial && debt.tail > 0)) {
           carried.partial = true;
         } else {
-          for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail"]) delete carried[key];
+          for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) delete carried[key];
         }
       }
     }
@@ -5223,6 +5225,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   用候选路径做缓存，同一份日志在一次补折里只解析一次，避免重复同步解析拖延共享引擎处理
       //   其他会话。单次补折内日志不变（活文件由上方 5 分钟 mtime 守卫拦截），缓存安全。
       const offlineLogEventCache = new Map();
+      const offlineLogRejectCache = new Map();
       for (let ti = 0; ti < scanLimit; ti += 1) {
         const target = targets[ti];
         logFile = null;
@@ -5268,9 +5271,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ 架构复审（minor，镜像 PR #39 第二十三轮）：解析结果**先不进缓存**——读取错误、
           //   他时会话、损坏候选会在下方校验被拒，它们的整份解析事件不得为复用而保留（峰值内存
           //   回到基线的逐份处理水平）。通过全部校验后才入缓存，并按容量淘汰最旧条目。
+          // ★ 架构复审（minor，镜像 PR #40 第二十四轮）：被拒候选改为**缓存拒绝状态**（仅 stats、
+          //   无事件数组）——多 redo 目标扫描会反复遇到同一组无正文日志，逐目标重复读取、解压、
+          //   解析的成本随目标数增长；缓存状态后后续目标直接按已知结局跳过。
           let attemptEvents;
           let stats;
           let cacheHit = offlineLogEventCache.get(candidate);
+          let rejectHit = offlineLogRejectCache.get(candidate);
+          if (rejectHit !== undefined) {
+            stats = rejectHit.stats;
+            if (rejectHit.reason === "read-error") sawReadError = true;
+            else if (rejectHit.reason === "corrupt") sawCorrupt = true;
+            logStats = stats;
+            continue;
+          }
           if (cacheHit !== undefined) {
             attemptEvents = cacheHit.attemptEvents;
             stats = cacheHit.stats;
@@ -5285,17 +5299,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
           }
           if (stats.readError === true) {
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "read-error", stats });
             sawReadError = true;
             logStats = stats;
             continue;
           }
           if (stats.foreignSessionHeader === true || !sessionLogMatchesId(attemptEvents, id)) {
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "foreign", stats });
             logStats = stats;
             continue;
           }
           const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
           if (corrupt) {
             // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "corrupt", stats });
             sawCorrupt = true;
             logStats = stats;
             continue;

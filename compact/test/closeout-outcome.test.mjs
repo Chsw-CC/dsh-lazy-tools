@@ -365,3 +365,35 @@ tests["截断段之后已完整提交的后续段从普通缺口排除（不交�
   t.eq(redos.length, 1, "截断段 [10,20] 登记为重做");
   t.eq(redos[0].from, 10, "重做起点");
 };
+
+tests["applyCloseoutOutcome 无关截断 redo 不阻止后方缺口按完整提交段结清"] = (t) => {
+  // 镜像 PR #40 第二十四轮 Minor：redo [1,5] 截断，普通缺口 [21,60]×4（resuming）的两段
+  // [30,40]、[50,60] 完整提交——旧的全局前缀在无关截断处停止，缺口收不到任何成功段而原样
+  // 保留、下轮重折；新逻辑按缺口筛相交成功段，缺口被完整结清。
+  const next = { offlineUncoveredHead: { from: 21, end: 60, events: 4, resuming: true } };
+  const out = applyCloseoutOutcome(next, {
+    tier: "chunked", folded: 3, chunks: 3, remaining: [],
+    covered: [
+      { start: 1, end: 5, events: 2, truncated: true },
+      { start: 30, end: 40, events: 2 },
+      { start: 50, end: 60, events: 2 },
+    ],
+  }, null, 1000);
+  t.eq(out.offlineUncoveredHead, undefined, "已完整提交的普通缺口被结清，不被无关截断 redo 阻挡");
+};
+
+tests["applyCloseoutOutcome 缺口内部截断仍停止推进（保护不回退）"] = (t) => {
+  // 缺口内部 [45,55] 截断：其后的完整段 [58,60] 不得跨过截断点推进游标；只结清 [30,40]。
+  const next = { offlineUncoveredHead: { from: 21, end: 60, events: 4, resuming: true } };
+  const out = applyCloseoutOutcome(next, {
+    tier: "chunked", folded: 3, chunks: 3, remaining: [],
+    covered: [
+      { start: 30, end: 40, events: 2 },
+      { start: 45, end: 55, events: 2, truncated: true },
+      { start: 58, end: 60, events: 2 },
+    ],
+  }, null, 1000);
+  t.eq(out.offlineUncoveredHead?.from, 41, "游标推进到首个成功段之后");
+  t.eq(out.offlineUncoveredHead?.events, 2, "只结清已提交的 2 个事件");
+  t.eq(out.offlineUncoveredHead?.end, 60, "缺口终点保留");
+};

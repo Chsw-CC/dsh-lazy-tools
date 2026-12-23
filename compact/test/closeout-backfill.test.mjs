@@ -705,3 +705,15 @@ tests["C523 缺口字段两种历史写法都要认（from 与 start）"] = asyn
   t.eq(debt.gap.from, 1200, "起点也要认（legacy 用 start）");
   t.eq(debt.due, true, "有缺口就算欠账");
 };
+
+tests["debtOfGraph 第三槽位缺口计入 due"] = (t) => {
+  // 镜像 PR #40 第二十四轮 Major：只因头/尾两槽被占而落入第三槽位的缺口，若不计入欠账，
+  // 既不触发补账也不会再被推导——必须判欠。
+  const g = mkGraph({
+    seqs: [1, 160, 200],
+    marks: [{ seqStart: 1, seqEnd: 200, trigger: "pressure" }],
+    closeout: { offlineUncoveredExtra: { from: 150, end: 190, events: 41 } },
+  });
+  const debt = debtOfGraph(g, { minEvents: 5 });
+  t.eq(debt.due, true, "仅第三槽位缺口也判欠");
+};

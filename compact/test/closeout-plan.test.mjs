@@ -338,3 +338,27 @@ tests["retainOfflineTargets 混合目标只保留普通子区间，不登记整�
   t.eq(next.offlineUncoveredHead?.end, 90, "只保留普通子区间终点");
   t.eq(next.offlineUncoveredTail, undefined, "包络 [1,100] 未被登记");
 };
+
+tests["retainOfflineTargets 头尾都占用时第三个早期缺口进第三槽位，不静默丢弃"] = (t) => {
+  // 镜像 PR #40 第二十四轮 Major：写回先写入本轮尾槽剩余，retain 再处理两个早期普通缺口——
+  // 第一个进头槽，第二个与头槽不相邻且尾槽已占用。该缺口早于本轮窗口起点，lastFoldSeq 不早于
+  // 窗口终点，下一轮不会再推导出它；丢弃即永久退出自动恢复。必须落入第三槽位。
+  const next = { offlineUncoveredTail: { from: 300, end: 340, events: 41 } };
+  const targets = [
+    { from: 40, end: 80, events: 41, pureRedo: false },
+    { from: 150, end: 190, events: 41, pureRedo: false },
+  ];
+  retainOfflineTargets(next, targets, 400, 301);
+  t.eq(next.offlineUncoveredHead?.from, 40, "第一个早期缺口进头槽");
+  t.eq(next.offlineUncoveredExtra?.from, 150, "第二个不相邻早期缺口进第三槽位（不丢弃）");
+  t.eq(next.offlineUncoveredExtra?.end, 190, "第三槽位缺口终点不变");
+  t.eq(next.offlineUncoveredExtra?.events, 41, "第三槽位缺口事件数不变");
+  t.eq(next.partial, true, "有保留目标时 partial");
+};
+
+tests["closeoutTargets 第三槽位缺口进入目标并集"] = (t) => {
+  // 第三槽位的独立普通缺口必须显式列出为目标，否则后续轮次无法折掉它。
+  const debt = { gap: { from: 40, end: 80, events: 41 }, redoRanges: [], maxSeq: 400, lastFoldSeq: 300, tokensPerEvent: null };
+  const targets = closeoutTargets(debt, { offlineUncoveredExtra: { from: 150, end: 190, events: 41 } }).targets;
+  t.eq(targets.some((r) => r.from === 150 && r.end === 190), true, "第三槽位缺口 [150,190] 进入目标");
+};
