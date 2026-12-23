@@ -317,3 +317,24 @@ tests["closeoutTargets 来源追踪：纯 redo 目标带 pureRedo，含普通缺
   const merged = closeoutTargets(mergedDebt, {}).targets.find((r) => r.from === 1 && r.end === 100);
   t.eq(merged?.pureRedo, undefined, "含普通缺口的合并目标不带 pureRedo（不被误判纯 redo）");
 };
+
+tests["closeoutTargets 混合合并记录普通责任子区间 normalParts"] = (t) => {
+  // 第二十二轮 minor：普通缺口 [49,90] 与稀疏 redo [1,100] 合并成 [1,100] 时，记录普通子区间，
+  // 供写回方只保留未处理的普通部分，而不是把整个包络登记成普通缺口。
+  const debt = { gap: { from: 49, end: 90, events: 42 }, redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }], maxSeq: 100, lastFoldSeq: 100, tokensPerEvent: null };
+  const merged = closeoutTargets(debt, {}).targets.find((r) => r.from === 1 && r.end === 100);
+  t.eq(merged?.pureRedo, undefined, "混合合并不带 pureRedo");
+  t.eq(merged?.normalParts?.length, 1, "普通责任子区间已记录");
+  t.eq(merged?.normalParts?.[0]?.from, 49, "子区间起点 = 普通缺口起点");
+  t.eq(merged?.normalParts?.[0]?.end, 90, "子区间终点 = 普通缺口终点");
+};
+
+tests["retainOfflineTargets 混合目标只保留普通子区间，不登记整个包络"] = (t) => {
+  // 扫描跳过混合目标 [1,100]（无输入）、改折更晚区间（foldStart=150）时，写回只保留普通子区间
+  // [49,90]——重做部分已由 redoRanges 承载，登记整包络会让自动补折白折重做内容（额外费用）。
+  const next = {};
+  retainOfflineTargets(next, [{ from: 1, end: 100, events: 42, normalParts: [{ from: 49, end: 90, events: 42 }] }], 200, 150);
+  t.eq(next.offlineUncoveredHead?.from, 49, "只保留普通子区间起点");
+  t.eq(next.offlineUncoveredHead?.end, 90, "只保留普通子区间终点");
+  t.eq(next.offlineUncoveredTail, undefined, "包络 [1,100] 未被登记");
+};

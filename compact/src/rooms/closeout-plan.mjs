@@ -103,12 +103,31 @@ export function closeoutTargets(debt, closeout) {
       targets.push(range);
       continue;
     }
+    // ★ 架构重构（minor，镜像 PR #40 第二十二轮）：混合合并（重做 + 普通缺口）时记录**普通责任的
+    //   子区间**（normalParts，取合并前形状）。写回方据此只保留未处理的普通部分，而不是把整个合并
+    //   包络登记成普通缺口——否则自动补折会把仅属重做责任的会话内容也送进当前模型（额外费用）。
+    const prevRedo = prev.pureRedo === true;
+    const rangeRedo = range.pureRedo === true;
+    let normalParts;
+    if (prevRedo !== rangeRedo) {
+      normalParts = [];
+      if (!prevRedo) {
+        normalParts.push(...(Array.isArray(prev.normalParts) ? prev.normalParts : [{ from: prev.from, end: prev.end, events: prev.events }]));
+      } else if (Array.isArray(prev.normalParts)) {
+        normalParts.push(...prev.normalParts);
+      }
+      if (!rangeRedo) normalParts.push({ from: range.from, end: range.end, events: range.events });
+    } else if (!rangeRedo && Array.isArray(prev.normalParts)) {
+      // 混合目标继续并入普通区间：追加进普通责任子区间。
+      normalParts = [...prev.normalParts, { from: range.from, end: range.end, events: range.events }];
+    }
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
     prev.end = Math.max(prev.end, range.end);
+    if (normalParts) prev.normalParts = normalParts;
     // 合并取「与」：只有全部被并区间都承担纯手动重做责任，合并目标才保留 pureRedo；否则删除，
     // 让普通缺口（含落入稀疏 redo 包络者）回到无标记形状，写回方不会把它当纯 redo 跳过。
-    if (!(prev.pureRedo === true && range.pureRedo === true)) delete prev.pureRedo;
+    if (!(prevRedo && rangeRedo)) delete prev.pureRedo;
   }
   const events = targets.reduce((sum, r) => sum + r.events, 0);
   const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
@@ -125,11 +144,18 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
   //   永久失去对该尾部的恢复。残余重做目标由 pureRedo 来源标记跳过、不占用槽位，第十七轮要防的
   //   「重做挤占槽位、第三个显式目标被丢弃」从源头消失，驱逐随之移除。
   const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
+  // ★ 架构重构（minor，镜像 PR #40 第二十二轮）：混合合并目标只保留普通责任子区间。重做部分已由
+  //   redoRanges 承载；把整个合并包络登记成普通缺口会让自动补折把仅属重做责任的会话内容也送进
+  //   当前模型（额外费用）。普通责任子区间由 closeoutTargets 在混合合并时记录（normalParts）。
+  // 纯 redo 目标（来源标记 pureRedo）整体跳过：重做责任已由 redoRanges 承载，不重复登记为缺口，
+  // 也不占用缺口槽位。普通缺口（含落入重做包络者）一律保留——自动补折忽略 redo，只有缺口槽能
+  // 恢复它们。
+  const expanded = [];
   for (const target of targets) {
-    // 纯 redo 目标（closeoutTargets 来源标记 pureRedo）：重做责任已由 redoRanges 承载，不重复登记
-    // 为缺口，也不占用缺口槽位。普通缺口（含落入重做包络者）一律保留——自动补折忽略 redo，
-    // 只有缺口槽能恢复它们。
     if (target.pureRedo === true) continue;
+    expanded.push(...(Array.isArray(target.normalParts) ? target.normalParts : [target]));
+  }
+  for (const target of expanded) {
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的
