@@ -349,8 +349,14 @@ export function advanceGap(next, key, covered, complete) {
   //   原始缺口无 resuming）不是计划前缀，当前缀扣会让 cursor 越过缺口终点而误删整条缺口；
   //   而稀疏缺口的合法计划段（按真实节点坐标切分，段间坐标可跳）靠 resuming 证据继续衔接，
   //   不会因起点晚于 from 被误拒。
+  // ★ 架构复审（Major，镜像 PR #39 第十九轮）：resuming 只在「段未触及缺口终点」时才作为前缀证据。
+  //   离线写回会给按日志消息坐标重建的头缺口打 resuming；下一轮若只提交缺口**末端**的段
+  //   （chunk.start > from 且 chunk.end >= end），仅凭 resuming 就当前缀扣会让 cursor 越过终点、
+  //   在仍有余额时删掉整条缺口，早于该段起点的消息既没折也没移交给重做。触及终点的尾段应交
+  //   后端扣减分支（保留 [from, chunk.start-1] 的未覆盖前缀），不得走前缀分支。未触及终点的
+  //   续段（第十六轮的稀疏合法分段）仍靠 resuming 衔接，行为不变。
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
-    && (Number(chunks[0].start) <= from || gap?.resuming === true);
+    && (Number(chunks[0].start) <= from || (gap?.resuming === true && Number(chunks[0].end) < end));
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;

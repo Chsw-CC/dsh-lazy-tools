@@ -5,7 +5,7 @@
  * 缺口型会话 `tail=0` ⇒ `closeoutExceedsLimit` 返回 null ⇒ 0 段 ⇒ 永远补不了
  * （真机 session-00b50089：尾巴 0 事件、缺口 1,043k tok、**0 段**）。
  */
-import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome, retainOfflineTargets } from "../src/rooms/closeout-plan.mjs";
+import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome, retainOfflineTargets, advanceGap } from "../src/rooms/closeout-plan.mjs";
 import { closeoutSettles, debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 
 export const tests = {};
@@ -233,4 +233,27 @@ tests["retainOfflineTargets foldStart 缺省为 0 时行为不变（向后兼容
   const next = { offlineUncoveredTail: { from: 50, end: 60, events: 5 } };
   retainOfflineTargets(next, [{ from: 20, end: 30, events: 4 }], 60);
   t.eq(next.offlineUncoveredHead, undefined, "缺省 foldStart=0 时早目标仍按旧逻辑跳过");
+};
+
+tests["advanceGap resuming 尾段不当前缀：触及缺口终点的段保留未覆盖前缀"] = (t) => {
+  // 镜像 PR #39 第十九轮 Arch Major：离线写回给头缺口打 resuming；下一轮只提交缺口**末端**的段
+  // （chunk.start > from 且 chunk.end >= end）。仅凭 resuming 当前缀扣会让 cursor 越过终点、在仍有
+  // 余额时删掉整条缺口，早于该段起点的消息既没折也没移交重做。修复后尾段走后端扣减，
+  // 保留 [from, chunk.start-1] 的未覆盖前缀。
+  const next = { offlineUncoveredHead: { from: 1, end: 100, events: 10, resuming: true } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 50, end: 100, events: 5 }], false);
+  const gap = next.offlineUncoveredHead;
+  t.eq(gap?.from, 1, "前缀起点不变");
+  t.eq(gap?.end, 49, "尾段 [50,100] 走后端扣减，保留未覆盖前缀 [1,49]");
+  t.eq(gap?.events, 5, "剩余事件数 = 10 - 5（不得在仍有余额时删缺口）");
+};
+
+tests["advanceGap resuming 续段未触及终点仍当前缀（第十六轮稀疏合法分段不回退）"] = (t) => {
+  // 稀疏缺口 [1,100] events:10，上一轮分段后 from 停在 30；本轮首段 [31,60] events:4 未触及终点，
+  // 靠 resuming 继续当前缀扣（第十六轮 r3-00 语义），cursor 推进到 61。
+  const next = { offlineUncoveredHead: { from: 30, end: 100, events: 10, resuming: true } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 31, end: 60, events: 4 }], false);
+  const gap = next.offlineUncoveredHead;
+  t.eq(gap?.from, 61, "续段未触及终点，resuming 仍当前缀，cursor 推进到 61");
+  t.eq(gap?.events, 6, "剩余事件数 = 10 - 4");
 };
