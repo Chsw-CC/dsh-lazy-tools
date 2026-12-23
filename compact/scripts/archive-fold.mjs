@@ -372,6 +372,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         chunks: [{ start, end, text, quality, repaired, model: result.model, ms, usage: result.usage }],
         coveredStart: start,
         coveredEnd: end,
+        // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：补齐逐坐标消息证据——额外槽收缩按
+        //   实际折入的消息数扣减，脚本写回也要提供同一份证据（缺少时收缩会保守保留余额）。
+        coveredSeqs: seqs,
         uncoveredHead,
         uncoveredTail,
       },

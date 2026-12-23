@@ -1568,6 +1568,10 @@ export async function runOfflineFold({
   let cursor = rangeStart;
   let coveredStart = null;
   let coveredEnd = null;
+  // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：逐段收集**实际折入的消息 seq**——额外槽的
+  //   events 是可折消息条数，写回收缩必须按消息数扣减，坐标跨度会超扣（{from:1,end:100,events:3}
+  //   覆盖 [1,50] 时按跨度扣 50 会删掉仍欠的 seq 100）。
+  const coveredSeqs = [];
   for (let n = 1; n <= limit; n += 1) {
     if (rangeEnd < cursor) break;
     // ★ C590：到点就收工（已折的段照常写回；outcome 会带 stopped:"deadline"、partial:true）
@@ -1741,7 +1745,7 @@ export async function runOfflineFold({
     }
     let text = String(out?.text ?? "").trim();
     if (text === "") {
-      return { chunks, coveredStart, coveredEnd, uncoveredHead: 0, uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)), failed: "empty-response" };
+      return { chunks, coveredStart, coveredEnd, coveredSeqs, uncoveredHead: 0, uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)), failed: "empty-response" };
     }
     // ★ AX-07：**先过事实守卫，再谈清洗/补回**。顺序有意义 ——
     //   守卫判的是「模型交的这份结构化输出能不能算事实」，补回/清洗是对**已接受**正文的机械修补；
@@ -1761,6 +1765,7 @@ export async function runOfflineFold({
           chunks,
           coveredStart,
           coveredEnd,
+          coveredSeqs,
           uncoveredHead: 0,
           uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)),
           failed: STOPPED_EMPTY_RESPONSE,
@@ -1853,6 +1858,7 @@ export async function runOfflineFold({
     });
     coveredStart = coveredStart === null ? start : Math.min(coveredStart, start);
     coveredEnd = coveredEnd === null ? end : Math.max(coveredEnd, end);
+    coveredSeqs.push(...seqs);
     cursor = end + 1;
     if (end >= rangeEnd) break;
   }
@@ -1863,7 +1869,7 @@ export async function runOfflineFold({
   //   判据与 `collectMessages` **同源**（C481：`tool/result` 不进折叠输入 ⇒ 它也不算可折事件）。
   //   注意 `coverageOf` 的 uncovered 是**死值**（生产只用它的 start/end），所以必须在这里改。
   //   只算一次再复用：每段折完都要跑这两行，重复收集全量消息是纯浪费（子代理实测指出）。
-  return { chunks, coveredStart, coveredEnd, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
+  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
 /** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */
@@ -2358,8 +2364,6 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     const rawExtra = closeout.offlineUncoveredExtra;
     if (rawExtra !== undefined) {
       const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
-      const covStart = Number(result.coveredStart ?? last?.start);
-      const covEnd = Number(result.coveredEnd ?? last?.end);
       const tail = closeout.offlineUncoveredTail;
       const tailFrom = Number(tail?.from ?? tail?.start);
       const tailEnd = Number(tail?.end ?? tail?.to);
@@ -2371,20 +2375,18 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         const eEnd = Number(entry.end ?? entry.to);
         if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd) || eEnd < eFrom) continue;
         let advanced = false;
-        if (Number.isFinite(covStart) && Number.isFinite(covEnd)) {
-          if (covStart <= eFrom && eEnd <= covEnd) continue;
-          // ★ inline 复审（Major，镜像 PR #40 第二十九轮）：部分覆盖按**实际未覆盖余额**统一重建
-          //   ——扫描从窗口起点顺序进行，已覆盖部分是可折内容的前缀；剩余 = 事件数 − 重叠数，
-          //   剩余为零或覆盖抵达条目终点（含后缀覆盖：前缀只有步骤事件、唯一可折消息已被折）
-          //   都结清删除，否则欠账无法收敛。剩余为正时推进到覆盖之后（resuming）。
-          const overlap = Math.min(eEnd, covEnd) - Math.max(eFrom, covStart) + 1;
-          if (overlap > 0) {
-            const remain = Math.max(0, Number(entry.events) - overlap);
-            if (remain <= 0 || covEnd >= eEnd) continue;
-            eFrom = covEnd + 1;
-            entry.events = remain;
-            advanced = true;
-          }
+        // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：按**实际折入的消息数**扣减额外槽余额
+        //   ——entry.events 是可折消息条数，坐标跨度不是（{from:1,end:100,events:3} 的消息在
+        //   1/50/100，覆盖 [1,50] 按跨度扣 50 会删掉仍欠的 seq 100）。有逐坐标证据时按消息数
+        //   扣减并推进到最后一条已折消息之后；无证据时不按跨度扣减，原样保留（第三十一轮）。
+        const foldedHere = coveredSeqs.filter((seq) => seq >= eFrom && seq <= eEnd);
+        if (foldedHere.length > 0) {
+          const remain = Math.max(0, Number(entry.events) - foldedHere.length);
+          if (remain <= 0) continue;
+          eFrom = Math.max(...foldedHere) + 1;
+          if (eFrom > eEnd) continue;
+          entry.events = remain;
+          advanced = true;
         }
         if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd) && eFrom === tailFrom && eEnd === tailEnd) continue;
         kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) });

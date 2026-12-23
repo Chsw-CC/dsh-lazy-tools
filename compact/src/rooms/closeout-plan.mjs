@@ -712,11 +712,17 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           const clipStart = Math.max(cStart, gFrom);
           const clipEnd = Math.min(cEnd, gEnd);
           const clipSpan = clipEnd - clipStart + 1;
+          // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：段只部分落入额外缺口时，min(events,
+          //   clipSpan) 只反映坐标跨度、不反映交集中的真实消息数——稀疏缺口（[40,80]×2 与
+          //   [1,51]×32 交出 12）会被 advanceGap 的前缀分支整段扣掉，缺口失去显式入队属性。
+          //   缺少逐坐标事件证据时跳过该段、保留缺口余额，不做跨度推算。
+          const chunkEvents = Number(chunk.events);
+          if (Number.isFinite(chunkEvents) && chunkEvents > clipSpan) continue;
           selected.push({
             ...chunk,
             start: clipStart,
             end: clipEnd,
-            events: Math.min(Number(chunk.events) || clipSpan, clipSpan),
+            events: Number.isFinite(chunkEvents) ? chunkEvents : clipSpan,
           });
         }
         return selected;

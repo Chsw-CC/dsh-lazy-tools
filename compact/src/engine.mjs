@@ -2951,8 +2951,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (folded && !chunkedEvidence) {
         if (newMark) {
           const covered = [{ start: newMark.seqStart, end: newMark.seqEnd }];
-          advanceGap(carried, "offlineUncoveredTail", covered, false);
-          advanceGap(carried, "offlineUncoveredExtra", covered, false);
+          // ★ inline 复审（Major，镜像 PR #40 第三十一轮）：单段收尾也要先判截断——max-tokens
+          //   截断的折痕不是完成，按完整坐标推进/核销额外缺口与相邻尾缺口会把未完成摘要的责任
+          //   静默清掉（该分支不登记 redoRanges，普通尾债为零时责任直接退出补折队列）。截断时
+          //   保留缺口（不核销、不转移）；正常完成仍按现有逻辑结算。
+          if (!isTruncatedFinish(newMark.finishReason)) {
+            advanceGap(carried, "offlineUncoveredTail", covered, false);
+            advanceGap(carried, "offlineUncoveredExtra", covered, false);
+          }
         }
         const debt = debtOfGraph({ ...g, closeout: carried });
         // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账；第三槽位（多段列表）同理。
@@ -5265,7 +5271,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           //   窗口钳在缺口自身终点：有有效 gapEnd 时按 gapEnd 钳（第二十九轮补上带终点缺口漏网），
           //   无终点旧记录保留现有兼容行为。只有真正连续且未提交的尾债才合并进窗口。
           const headOnlySubThreshold = !resume && !firstTargetIsRedo && !gapWorthFolding && headGapEvents > 0;
-          let rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
+          // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：首窗口按**当前目标**钳制终点——首目标
+          //   可能是排在前面的额外缺口而 debt.gap 指向别处的头缺口，此时扩到 gapEnd 会跨过已折
+          //   历史重送模型。只有当前目标本身等于 debt.gap 的区间（合并结果确认连续）时才允许扩到
+          //   缺口终点；resume / 无 gapEnd / redo 首目标维持原逻辑。
+          const targetIsGap = debt.gap != null && Number(target.from) === Number(debt.gap.from)
+            && Number(target.end) === Number(debt.gap.end);
+          let rangeEndRaw = Math.min(
+            debt.maxSeq,
+            resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : (targetIsGap ? Infinity : target.end),
+            checkingTail ? gapEnd : Infinity,
+          );
           if (headOnlySubThreshold && Number.isFinite(gapEnd) && gapEnd > 0) rangeEndRaw = Math.min(rangeEndRaw, gapEnd);
           rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
         } else {
