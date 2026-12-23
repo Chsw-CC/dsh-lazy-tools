@@ -712,8 +712,20 @@ tests["debtOfGraph 第三槽位缺口计入 due"] = (t) => {
   const g = mkGraph({
     seqs: [1, 160, 200],
     marks: [{ seqStart: 1, seqEnd: 200, trigger: "pressure" }],
-    closeout: { offlineUncoveredExtra: { from: 150, end: 190, events: 41 } },
+    closeout: { offlineUncoveredExtra: [{ from: 150, end: 190, events: 41 }] },
   });
   const debt = debtOfGraph(g, { minEvents: 5 });
   t.eq(debt.due, true, "仅第三槽位缺口也判欠");
+};
+
+tests["debtOfGraph 第三槽位缺口低于门槛仍独立入队"] = (t) => {
+  // 镜像 PR #40 第二十五轮：额外槽与显式尾缺口同口径——任一有效段都是独立入队条件，
+  // 不受 minEvents 门槛限制（低于门槛的未核实缺口仍需补折核销）。
+  const g = mkGraph({
+    seqs: [1, 160, 200],
+    marks: [{ seqStart: 1, seqEnd: 200, trigger: "pressure" }],
+    closeout: { offlineUncoveredExtra: [{ from: 150, end: 152, events: 3 }] },
+  });
+  const debt = debtOfGraph(g, { minEvents: 40 });
+  t.eq(debt.due, true, "低于门槛的额外槽缺口仍判欠（独立入队条件）");
 };

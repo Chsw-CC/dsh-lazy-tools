@@ -165,12 +165,23 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     tailEnd >= tailStart;
   // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样计入欠账——
   //   只因头/尾两槽被占而落入第三槽位的缺口，若不计入则既不触发补账也不会再被推导。
-  const extraInfo = graph?.closeout?.offlineUncoveredExtra ?? {};
-  const extraGapEvents = Math.max(0, Number(extraInfo.events ?? 0));
-  const extraStart = Number(extraInfo.from ?? extraInfo.start);
-  const extraEnd = Number(extraInfo.end ?? extraInfo.to);
-  const explicitExtraGap = extraGapEvents > 0 && Number.isFinite(extraStart)
-    && Number.isFinite(extraEnd) && extraStart > 0 && extraEnd >= extraStart;
+  // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：多段列表逐段累计；任一有效段都构成**独立
+  //   入队条件**（与显式尾缺口同口径，不受入队门槛限制——低于门槛的未核实缺口仍需补折核销）。
+  const extraSlots = Array.isArray(graph?.closeout?.offlineUncoveredExtra)
+    ? graph.closeout.offlineUncoveredExtra
+    : (graph?.closeout?.offlineUncoveredExtra ? [graph.closeout.offlineUncoveredExtra] : []);
+  let extraGapEvents = 0;
+  let explicitExtraGap = false;
+  for (const extraInfo of extraSlots) {
+    const events = Math.max(0, Number(extraInfo?.events ?? 0));
+    if (events <= 0) continue;
+    const start = Number(extraInfo.from ?? extraInfo.start);
+    const end = Number(extraInfo.end ?? extraInfo.to);
+    if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end >= start) {
+      extraGapEvents += events;
+      explicitExtraGap = true;
+    }
+  }
   // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
@@ -211,7 +222,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
   const through = Number(graph?.closeout?.chunkedThrough);
   const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
-  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || explicitExtraGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,

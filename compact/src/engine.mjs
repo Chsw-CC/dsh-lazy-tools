@@ -2955,9 +2955,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           advanceGap(carried, "offlineUncoveredExtra", covered, false);
         }
         const debt = debtOfGraph({ ...g, closeout: carried });
-        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账；第三槽位同理。
+        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账；第三槽位（多段列表）同理。
+        const extraBalance = Array.isArray(carried.offlineUncoveredExtra)
+          ? carried.offlineUncoveredExtra.some((entry) => entry?.events > 0)
+          : carried.offlineUncoveredExtra?.events > 0;
         if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0
-          || Number(carried.offlineUncoveredExtra?.events) > 0 || (carried.partial && debt.tail > 0)) {
+          || extraBalance || (carried.partial && debt.tail > 0)) {
           carried.partial = true;
         } else {
           for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) delete carried[key];
@@ -5226,6 +5229,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   其他会话。单次补折内日志不变（活文件由上方 5 分钟 mtime 守卫拦截），缓存安全。
       const offlineLogEventCache = new Map();
       const offlineLogRejectCache = new Map();
+      const offlineLogSummaryCache = new Map();
       for (let ti = 0; ti < scanLimit; ti += 1) {
         const target = targets[ti];
         logFile = null;
@@ -5324,6 +5328,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             }
             offlineLogEventCache.set(candidate, { attemptEvents, stats });
           }
+          // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：区间无关的紧凑摘要（全部消息 seq）
+          //   单独缓存、不随事件缓存槽淘汰——多目标扫描先用它做否性预筛，无消息落入目标区间的
+          //   候选直接判无输入，省去逐目标重复执行带预算的消息选取。预筛只短路「肯定无输入」，
+          //   语义与逐目标预算选取一致；候选可能为后续目标提供消息（区间不同），故不缓存无输入结论。
+          let summaryHit = offlineLogSummaryCache.get(candidate);
+          if (summaryHit === undefined) {
+            const allMessages = collectMessages(attemptEvents, { maxChars: Number.POSITIVE_INFINITY });
+            summaryHit = { messageSeqs: allMessages.messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq)) };
+            offlineLogSummaryCache.set(candidate, summaryHit);
+          }
           // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
           const foldableEvents = attemptEvents.filter(
             (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
@@ -5338,11 +5352,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
           // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
           // 直接收工，错过另一个真正含该区间消息的候选。
-          const provisional = collectMessages(attemptEvents, {
-            maxChars: Number(this.chess.offlineMaxChars) || 60_000,
-            fromSeq: rangeStart,
-            toSeq: rangeEnd,
-          }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
+          // 先用区间无关摘要做否性预筛：没有任何消息落在欠账区间 ⇒ 预算选取必为空，跳过。
+          const anyMessageInRange = summaryHit.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          const provisional = anyMessageInRange
+            ? collectMessages(attemptEvents, {
+              maxChars: Number(this.chess.offlineMaxChars) || 60_000,
+              fromSeq: rangeStart,
+              toSeq: rangeEnd,
+            }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq))
+            : [];
           // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
           const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
           if (!providesInput) {

@@ -350,15 +350,47 @@ tests["retainOfflineTargets 头尾都占用时第三个早期缺口进第三槽�
   ];
   retainOfflineTargets(next, targets, 400, 301);
   t.eq(next.offlineUncoveredHead?.from, 40, "第一个早期缺口进头槽");
-  t.eq(next.offlineUncoveredExtra?.from, 150, "第二个不相邻早期缺口进第三槽位（不丢弃）");
-  t.eq(next.offlineUncoveredExtra?.end, 190, "第三槽位缺口终点不变");
-  t.eq(next.offlineUncoveredExtra?.events, 41, "第三槽位缺口事件数不变");
+  t.eq(next.offlineUncoveredExtra?.[0]?.from, 150, "第二个不相邻早期缺口进第三槽位（不丢弃）");
+  t.eq(next.offlineUncoveredExtra?.[0]?.end, 190, "第三槽位缺口终点不变");
+  t.eq(next.offlineUncoveredExtra?.[0]?.events, 41, "第三槽位缺口事件数不变");
   t.eq(next.partial, true, "有保留目标时 partial");
+};
+
+tests["retainOfflineTargets 四个早期缺口饱和三槽后仍全部保留（多段列表）"] = (t) => {
+  // 镜像 PR #40 第二十五轮：第三槽位为多段列表——头/尾槽占用后再来三个不相邻早期缺口，
+  // 全部进入列表，不静默丢弃；相邻段就地合并。
+  const next = { offlineUncoveredTail: { from: 300, end: 340, events: 41 } };
+  const targets = [
+    { from: 40, end: 80, events: 41, pureRedo: false },
+    { from: 150, end: 190, events: 41, pureRedo: false },
+    { from: 200, end: 240, events: 41, pureRedo: false },
+    { from: 250, end: 260, events: 11, pureRedo: false },
+  ];
+  retainOfflineTargets(next, targets, 400, 301);
+  t.eq(next.offlineUncoveredHead?.from, 40, "第一个进头槽");
+  t.eq(next.offlineUncoveredExtra?.length, 3, "其余三个进入多段列表");
+  t.eq(next.offlineUncoveredExtra?.[0]?.from, 150, "列表第 1 段起点");
+  t.eq(next.offlineUncoveredExtra?.[1]?.from, 200, "列表第 2 段起点");
+  t.eq(next.offlineUncoveredExtra?.[2]?.from, 250, "与第 2 段相邻的第 4 个缺口并入为一段");
+  t.eq(next.offlineUncoveredExtra?.[2]?.end, 260, "合并段终点");
 };
 
 tests["closeoutTargets 第三槽位缺口进入目标并集"] = (t) => {
   // 第三槽位的独立普通缺口必须显式列出为目标，否则后续轮次无法折掉它。
   const debt = { gap: { from: 40, end: 80, events: 41 }, redoRanges: [], maxSeq: 400, lastFoldSeq: 300, tokensPerEvent: null };
-  const targets = closeoutTargets(debt, { offlineUncoveredExtra: { from: 150, end: 190, events: 41 } }).targets;
+  const targets = closeoutTargets(debt, { offlineUncoveredExtra: [{ from: 150, end: 190, events: 41 }] }).targets;
   t.eq(targets.some((r) => r.from === 150 && r.end === 190), true, "第三槽位缺口 [150,190] 进入目标");
+};
+
+tests["applyCloseoutOutcome 老缺口缺显式终点仍按 from+events 推进"] = (t) => {
+  // 镜像 PR #40 第二十五轮：老记录 {from:1,events:200}（无 end/to）。gapCovered 与排除块沿用
+  // advanceGap 的兼容规则推导终点，成功提交 [1,20] 后缺口推进到 {from:21,...}，不原样保留。
+  const next = { offlineUncoveredHead: { from: 1, events: 200 } };
+  const out = applyCloseoutOutcome(next, {
+    tier: "chunked", folded: 1, chunks: 1, remaining: [],
+    covered: [{ start: 1, end: 20, events: 20 }],
+  }, null, 1000);
+  t.eq(out.offlineUncoveredHead?.from, 21, "游标推进到已提交段之后");
+  t.eq(out.offlineUncoveredHead?.events, 180, "剩余事件数 = 200 - 20");
+  t.eq(out.offlineUncoveredHead?.end, 200, "推导终点保留");
 };

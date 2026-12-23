@@ -91,8 +91,13 @@ export function closeoutTargets(debt, closeout) {
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
   // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样进入目标并集——
-  //   它早于最近窗口起点，只有显式列出才能被后续轮次折掉。
-  if (closeout?.offlineUncoveredExtra?.events > 0) addGap(closeout.offlineUncoveredExtra);
+  //   它早于最近窗口起点，只有显式列出才能被后续轮次折掉。多段列表逐段列出。
+  const extraSlots = Array.isArray(closeout?.offlineUncoveredExtra)
+    ? closeout.offlineUncoveredExtra
+    : (closeout?.offlineUncoveredExtra ? [closeout.offlineUncoveredExtra] : []);
+  for (const extraGap of extraSlots) {
+    if (extraGap?.events > 0) addGap(extraGap);
+  }
   // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
   const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;
   // 完整日志核实的纯步骤尾段不会新增折痕，续折也应越过它。
@@ -184,16 +189,21 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
       } else {
         // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：头/尾槽都被占用且都不相邻时不得静默丢弃。
         //   该缺口早于本轮窗口起点，lastFoldSeq 不早于窗口终点，下一轮 closeoutTargets 不会再推导
-        //   出它（debtOfGraph 也只读头/尾两槽），丢弃即永久退出自动恢复。写入第三槽位。
-        const extra = next.offlineUncoveredExtra;
-        if (!extra) {
-          next.offlineUncoveredExtra = { from: tFrom, end: tEnd, events: tEvents };
-          next.partial = true;
-        } else if (Number(extra.end) + 1 === tFrom) {
-          next.offlineUncoveredExtra = { from: Number(extra.from), end: tEnd, events: Number(extra.events) + tEvents };
-          next.partial = true;
+        //   出它（debtOfGraph 也只读头/尾两槽），丢弃即永久退出自动恢复。
+        // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：第三槽位改为**多段列表**——4 个以上独立
+        //   早期缺口饱和三槽时仍不得静默丢弃，列表容量随需扩展；相邻段就地合并。
+        const list = Array.isArray(next.offlineUncoveredExtra)
+          ? next.offlineUncoveredExtra
+          : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
+        const adjacent = list.find((entry) => Number(entry?.end) + 1 === tFrom);
+        if (adjacent) {
+          adjacent.end = tEnd;
+          adjacent.events = Number(adjacent.events) + tEvents;
+        } else {
+          list.push({ from: tFrom, end: tEnd, events: tEvents });
         }
-        // 第三槽位也被不相邻缺口占满（≥4 个独立早期缺口）仍属有界模型的极端边界，注释留痕。
+        next.offlineUncoveredExtra = list;
+        next.partial = true;
       }
       continue;
     }
@@ -366,6 +376,20 @@ export function recentFoldP90(marks, window = 20) {
 
 // 从缺口两端扣除连续覆盖的成功段，不能越过未折的部分。老尾债没有坐标，只能按全部完成结算。
 export function advanceGap(next, key, covered, complete) {
+  // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：第三槽位是多段列表——逐段按同一覆盖证据
+  //   结算，只保留仍有余额的段；全部结清则删除整个列表。
+  if (Array.isArray(next[key])) {
+    const survivors = [];
+    for (const entry of next[key]) {
+      next[key] = entry;
+      advanceGap(next, key, covered, complete);
+      if (next[key]?.events > 0) survivors.push(next[key]);
+      else delete next[key];
+    }
+    if (survivors.length > 0) next[key] = survivors;
+    else delete next[key];
+    return;
+  }
   const gap = next[key];
   if (!(gap?.events > 0)) return;
   const from = Number(gap.from ?? gap.start ?? (key === "offlineUncoveredHead" ? 1 : NaN));
@@ -606,17 +630,27 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   截断 redo（不与该缺口相交）不得阻止后方独立缺口用已完整提交的段结清；缺口**内部**遇到
     //   截断段时仍停止推进（截断段未完成，其后的段不得跨过它推进游标），不恢复全局无条件推进。
     const gapCovered = (key) => {
-      const gap = next[key];
-      if (!(gap?.events > 0)) return [];
-      const gFrom = Number(gap.from ?? gap.start);
-      const gEnd = Number(gap.end ?? gap.to);
-      if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) return [];
+      // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：第三槽位多段列表取**并集**相交段——
+      //   advanceGap 自身的区间守卫会忽略与该段无关的块，语义不变。
+      const value = next[key];
+      const gaps = Array.isArray(value) ? value : (value ? [value] : []);
+      const ranges = [];
+      for (const gap of gaps) {
+        if (!(gap?.events > 0)) continue;
+        const gFrom = Number(gap.from ?? gap.start);
+        // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：老记录可以只有 {from,events}——沿用
+        //   advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝（否则已提交前缀无法推进）。
+        const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
+        if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+        ranges.push([gFrom, gEnd]);
+      }
+      if (ranges.length === 0) return [];
       const selected = [];
       for (const chunk of covered) {
         const cStart = Number(chunk?.start);
         const cEnd = Number(chunk?.end);
         if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd < cStart) continue;
-        if (cEnd < gFrom || cStart > gEnd) continue;
+        if (!ranges.some(([lo, hi]) => cEnd >= lo && cStart <= hi)) continue;
         if (chunk && chunk.truncated === true) break;
         selected.push(chunk);
       }
@@ -645,11 +679,25 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           .map((c) => ({ start: Number(c?.start), end: Number(c?.end), events: Number(c?.events), truncated: c?.truncated === true }))
           .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end >= r.start
             && Number.isFinite(r.events) && r.events > 0);
-        for (const key of ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) {
-          const gap = next[key];
-          if (!(gap?.events > 0)) continue;
+        const gapSlots = [];
+        for (const key of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
+          if (next[key]?.events > 0) gapSlots.push({ key, gap: next[key] });
+        }
+        // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：第三槽位是多段列表——逐段参与排除，
+        //   倒序处理保证列表内 splice 不打乱未处理段的索引。
+        const extraSlotsNarrow = Array.isArray(next.offlineUncoveredExtra)
+          ? next.offlineUncoveredExtra
+          : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
+        for (const [extraIndex, extraEntry] of extraSlotsNarrow.entries()) {
+          if (extraEntry?.events > 0) gapSlots.push({ key: "offlineUncoveredExtra", index: extraIndex, gap: extraEntry });
+        }
+        for (const slot of gapSlots.slice().reverse()) {
+          const key = slot.key;
+          const gap = slot.gap;
           const gFrom = Number(gap.from ?? gap.start);
-          const gEnd = Number(gap.end ?? gap.to);
+          // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：老记录可以只有 {from,events}——
+          //   沿用 advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝。
+          const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
           if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
           const overlaps = committedRanges
             .filter((r) => r.end >= gFrom && r.start <= gEnd)
@@ -673,7 +721,19 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   不能删掉整条缺口：前部坐标没有提交证据，advanceGap 的后端扣减语义就是保留前部，
           //   后续补折也不会从普通尾部回扫折痕边界之前的坐标。from 只在从缺口起点起被**连续**
           //   覆盖时推进（保留中/尾部空洞之后的未提交部分）。
-          if (newEvents <= 0) { delete next[key]; continue; }
+          const writeBack = (value) => {
+            if (slot.index === undefined) {
+              if (value === undefined) delete next[key];
+              else next[key] = value;
+              return;
+            }
+            const arr = Array.isArray(next[key]) ? next[key] : [next[key]].filter(Boolean);
+            if (value === undefined) arr.splice(slot.index, 1);
+            else arr[slot.index] = value;
+            if (arr.length > 0) next[key] = arr;
+            else delete next[key];
+          };
+          if (newEvents <= 0) { writeBack(undefined); continue; }
           let cursor = gFrom;
           let seenTruncated = false;
           for (const r of overlaps) {
@@ -689,8 +749,8 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           // ★ inline 复审（Minor，镜像 PR #40 第十五轮）：游标未推进（覆盖只在中/尾部）时
           //   也要保存已扣减的计数——否则已提交部分继续计入缺口欠账。游标推进时用推进后
           //   起点；推进本身是分段接管证据，打 resuming 供下一轮衔接判定。
-          if (cursor > gFrom && cursor <= gEnd) next[key] = { ...gap, from: cursor, events: newEvents, resuming: true };
-          else next[key] = { ...gap, events: newEvents };
+          if (cursor > gFrom && cursor <= gEnd) writeBack({ ...gap, from: cursor, events: newEvents, resuming: true });
+          else writeBack({ ...gap, events: newEvents });
         }
       }
     }
@@ -724,7 +784,12 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     delete next.redoRanges;
     delete next.truncatedRedo;
     if (remainingRedo.length > 0) next.redoRanges = remainingRedo;
-    const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0 || remainingRedo.length > 0;
+    // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：额外槽余额计入 hasGap——否则 complete
+    //   结清分支会删掉 partial/chunkedThrough，而额外槽欠账仍未结清，续折入口的 resume 失效。
+    const extraBalance = Array.isArray(next.offlineUncoveredExtra)
+      ? next.offlineUncoveredExtra.some((entry) => entry?.events > 0)
+      : next.offlineUncoveredExtra?.events > 0;
+    const hasGap = next.offlineUncoveredHead?.events > 0 || next.offlineUncoveredTail?.events > 0 || extraBalance || remainingRedo.length > 0;
     if (complete && !hasGap) {
       delete next.partial;
       // ★ 架构复审（trivial，第十轮）：在线结清也会删除 chunkedThrough——先把它转存为
