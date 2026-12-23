@@ -143,24 +143,20 @@ tests["C531 「调用了」不等于「折了」：空转的段不许计入 fold
   t.eq(partial.stopped, "no-op", "空转就停（继续折后面也是空转）");
 };
 
-tests["retainOfflineTargets 驱逐被重做完整覆盖的槽，第三个显式目标不被丢弃"] = (t) => {
-  // 手动补折把窗口夹在较早的重做区间 [1,10] 后，写回方按本轮结果重建缺口，残余重做 [2,10]
-  // 占住尾槽；redoRanges 承载 [1,10] 的重做责任。此时头槽空闲，显式目标 [20,30] 与 [40,50]
-  // 必须分别进尾/头槽——第三个目标不得因「头尾皆独立」被 continue 丢弃（丢弃后
-  // offlineVerifiedThrough 写回，下一轮无法重建 ⇒ 数据丢失）。
-  const next = {
-    offlineUncoveredTail: { from: 2, end: 10, events: 9 },
-    redoRanges: [{ from: 1, end: 10, events: 10 }],
-  };
+tests["retainOfflineTargets 纯 redo 目标跳过后槽位留空，第三个显式目标不被丢弃"] = (t) => {
+  // 第十七轮要防的数据丢失（第三个显式目标被丢弃）如今由责任分离保证：写回层把截断重做只登记进
+  // redoRanges（offline-fold 不再借用缺口槽），closeoutTargets 给纯 redo 目标打 pureRedo 来源标记，
+  // 本函数跳过它、不占用槽位——两个显式缺口分别落进头/尾槽，无需再驱逐任何槽。
+  const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
   const targets = [
-    { from: 1, end: 10, events: 10 },
-    { from: 20, end: 30, events: 11 },
-    { from: 40, end: 50, events: 11 },
+    { from: 1, end: 10, events: 10, pureRedo: true },
+    { from: 20, end: 30, events: 11, pureRedo: false },
+    { from: 40, end: 50, events: 11, pureRedo: false },
   ];
   retainOfflineTargets(next, targets, 10);
   const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
   const spans = kept.map((g) => `${g.from}-${g.end}`).sort();
-  t.eq(spans, ["20-30", "40-50"], "两个显式缺口都保留，残余重做槽被腾出");
+  t.eq(spans, ["20-30", "40-50"], "两个显式缺口都保留（纯 redo 目标未占槽）");
   t.eq(next.partial, true, "有保留目标时 partial");
 };
 
@@ -191,21 +187,17 @@ tests["retainOfflineTargets 稀疏重做不驱逐普通缺口（端点包络不�
   t.eq(next.offlineUncoveredTail?.events, 2, "事件数不变");
 };
 
-tests["retainOfflineTargets 稠密重做完整包含缺口时仍驱逐（第十七轮数据丢失修复不回退）"] = (t) => {
-  // 稠密重做 [1,10] events:10 覆盖区间内每一个坐标；它完整包含残余尾槽 [2,10] ⇒ 该槽不是独立
-  // 显式缺口（重做责任已承载），腾给后续显式目标，第三个目标不被丢弃。
+tests["retainOfflineTargets 真实缺口槽不被重做删除（稠密重做也不行）"] = (t) => {
+  // 第二十二轮 major：写回刚登记的未核实尾缺口 [2,10] 不得因稠密重做 [1,10] 包住它而被删除——
+  // 稠密重做只是手动重做责任，不是日志核验证据；自动补折忽略 redo，删除后该尾部永久退出自动恢复。
   const next = {
     offlineUncoveredTail: { from: 2, end: 10, events: 9 },
     redoRanges: [{ from: 1, end: 10, events: 10 }],
   };
-  retainOfflineTargets(next, [
-    { from: 1, end: 10, events: 10 },
-    { from: 20, end: 30, events: 11 },
-    { from: 40, end: 50, events: 11 },
-  ], 10);
-  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
-  const spans = kept.map((g) => `${g.from}-${g.end}`).sort();
-  t.eq(spans, ["20-30", "40-50"], "稠密重做槽被腾出，两个显式缺口都保留");
+  retainOfflineTargets(next, [{ from: 1, end: 10, events: 10, pureRedo: true }], 10);
+  t.eq(next.offlineUncoveredTail?.from, 2, "真实尾缺口保留");
+  t.eq(next.offlineUncoveredTail?.end, 10, "真实尾缺口完整保留");
+  t.eq(next.offlineUncoveredTail?.events, 9, "事件数不变");
 };
 
 tests["retainOfflineTargets 保留扫描跳过的早期缺口（foldStart 之前的目标本次没折）"] = (t) => {
@@ -268,7 +260,7 @@ tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90
   t.eq(kept.some((g) => Number(g.from) <= 49 && Number(g.end) >= 90), true, "普通缺口 [49,90] 保留为恢复目标，不被稀疏 redo 包络吞掉");
 };
 
-tests["retainOfflineTargets 稠密 redo 仍按包络跳过其覆盖的目标"] = (t) => {
+tests["retainOfflineTargets 纯 redo 目标按来源标记跳过，不占槽位"] = (t) => {
   // 对照：稠密 redo [1,10] events:10 完整覆盖目标 [1,10]，重做责任已承载，跳过成立。
   const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
   retainOfflineTargets(next, [{ from: 1, end: 10, events: 10, pureRedo: true }], 200, 150);
