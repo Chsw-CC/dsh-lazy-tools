@@ -166,6 +166,12 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     expanded.push(...(Array.isArray(target.normalParts) ? target.normalParts : [target]));
   }
   for (const target of expanded) {
+    // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：写回现在只删除被本轮覆盖的额外槽条目、
+    //   保留窗口外条目——若 retain 再按同一目标重新登记就会双份记账。精确同区间的目标跳过。
+    const extrasNow = Array.isArray(next.offlineUncoveredExtra)
+      ? next.offlineUncoveredExtra
+      : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
+    if (extrasNow.some((entry) => Number(entry?.from) === Number(target.from) && Number(entry?.end) === Number(target.end))) continue;
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的
@@ -657,7 +663,9 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       const ranges = [];
       for (const gap of gaps) {
         if (!(gap?.events > 0)) continue;
-        const gFrom = Number(gap.from ?? gap.start);
+        // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：沿用 advanceGap 的头缺口默认起点规则
+        //   （缺显式起点按 1），历史记录 {events:100} 不再被 NaN 过滤掉已提交前缀的扣减。
+        const gFrom = Number(gap.from ?? gap.start ?? (key === "offlineUncoveredHead" ? 1 : NaN));
         // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：老记录可以只有 {from,events}——沿用
         //   advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝（否则已提交前缀无法推进）。
         const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
@@ -714,7 +722,9 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
         for (const slot of gapSlots.slice().reverse()) {
           const key = slot.key;
           const gap = slot.gap;
-          const gFrom = Number(gap.from ?? gap.start);
+          // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：头缺口缺显式起点按 1（advanceGap 同规则），
+          //   历史记录 {events:100} 不再因 NaN 整段跳过扣减。
+          const gFrom = Number(gap.from ?? gap.start ?? (key === "offlineUncoveredHead" ? 1 : NaN));
           // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：老记录可以只有 {from,events}——
           //   沿用 advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝。
           const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));

@@ -2297,9 +2297,28 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   delete base.partial;
   delete base.offlineUncoveredHead;
   delete base.offlineUncoveredTail;
-  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位同样先清再按本轮重算——被本轮折掉的
-  //   部分随之结清；本轮没碰的（扫描跳过的早期缺口）由 retainOfflineTargets 重新登记。
-  delete base.offlineUncoveredExtra;
+  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位被本轮折掉的部分随之结清。
+  // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：**只删除被本次覆盖跨度完整包含的条目**——
+  //   archive-fold 只写回一个窗口、没有 retain 重新登记，整删会让窗口外的未核实区间永久退出
+  //   自动补折。窗口外/部分重叠的条目原样保留（下轮由缺口机制结算，fold marks + resuming
+  //   防止重折已提交部分）；引擎路径的 retain 对精确同区间目标跳过重复登记，不产生双份记账。
+  {
+    const rawExtra = base.offlineUncoveredExtra;
+    if (rawExtra !== undefined) {
+      const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
+      const covStart = Number(result.coveredStart ?? last?.start);
+      const covEnd = Number(result.coveredEnd ?? last?.end);
+      const kept = extraList.filter((entry) => {
+        if (!(entry?.events > 0)) return false;
+        const eFrom = Number(entry.from ?? entry.start);
+        const eEnd = Number(entry.end ?? entry.to);
+        if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd) || eEnd < eFrom) return false;
+        return !(Number.isFinite(covStart) && Number.isFinite(covEnd) && covStart <= eFrom && eEnd <= covEnd);
+      });
+      if (kept.length > 0) base.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
+      else delete base.offlineUncoveredExtra;
+    }
+  }
   graphRef.closeout = {
     ...base,
     at: now,

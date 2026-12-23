@@ -729,3 +729,15 @@ tests["debtOfGraph 第三槽位缺口低于门槛仍独立入队"] = (t) => {
   const debt = debtOfGraph(g, { minEvents: 40 });
   t.eq(debt.due, true, "低于门槛的额外槽缺口仍判欠（独立入队条件）");
 };
+
+tests["debtOfGraph 显式小头缺口独立入队"] = (t) => {
+  // 镜像 PR #40 第二十七轮：额外槽缺口被移入头槽后（写回清空额外槽、retain 放进头槽），
+  // 不能因事件数低于门槛且额外槽已空而失去自动恢复资格。
+  const g = mkGraph({
+    seqs: [1, 160, 200],
+    marks: [{ seqStart: 1, seqEnd: 200, trigger: "pressure" }],
+    closeout: { offlineUncoveredHead: { from: 5, end: 9, events: 5 } },
+  });
+  const debt = debtOfGraph(g, { minEvents: 40 });
+  t.eq(debt.due, true, "显式小头缺口也判欠（独立入队条件）");
+};

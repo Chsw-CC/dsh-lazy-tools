@@ -5230,6 +5230,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const offlineLogEventCache = new Map();
       const offlineLogRejectCache = new Map();
       const offlineLogSummaryCache = new Map();
+      // ★ 架构复审（Major，镜像 PR #40 第二十七轮）：空尾核验证据**跨目标保留**。核验发生在
+      //   checkingTail 目标上，而外层循环会继续扫后续目标并在入口重置逐目标标志——旧实现里
+      //   后续目标无输入时循环结束，已取得的「尾缺口逐序为空」证明被清掉，调用返回未完成，
+      //   原样重试丢掉同一份证明（基线只扫首目标所以没踩中）。记录核验区间，空尾写回用它。
+      let verifiedEmptyTailRange = null;
       for (let ti = 0; ti < scanLimit; ti += 1) {
         const target = targets[ti];
         logFile = null;
@@ -5244,6 +5249,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         sawReadError = false;
         sawHeaderOnly = false;
         rangeStart = target.from;
+        // 注意：verifiedEmptyTailRange 不在这里清——它是**跨目标**保留的核验证据（第二十七轮）。
         if (ti === 0) {
           // 显式尾缺口必须独立核实；首目标窗口终点夹取沿用第九轮/T63 原逻辑。
           checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
@@ -5278,6 +5284,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ 架构复审（minor，镜像 PR #40 第二十四轮）：被拒候选改为**缓存拒绝状态**（仅 stats、
           //   无事件数组）——多 redo 目标扫描会反复遇到同一组无正文日志，逐目标重复读取、解压、
           //   解析的成本随目标数增长；缓存状态后后续目标直接按已知结局跳过。
+          // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：已有摘要且确定无输入的**非尾部核验**
+          //   目标，在重新读取/解压/解析之前直接跳过候选——容量 3 的事件 FIFO 在多候选多目标下
+          //   会循环淘汰，摘要缓存独立于事件槽，正承担这层否性预筛。显式尾缺口的逐序核验需要
+          //   完整事件数组，不走这条捷径。
+          const summaryPeek = offlineLogSummaryCache.get(candidate);
+          if (summaryPeek !== undefined && !(checkingTail && rangeEnd === gapEnd)
+            && !summaryPeek.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd)) {
+            continue;
+          }
           let attemptEvents;
           let stats;
           let cacheHit = offlineLogEventCache.get(candidate);
@@ -5375,8 +5390,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
                 if (Number.isInteger(seq) && event.type) seen.add(seq);
               }
-              if (coversRange && seen.size === rangeEnd - rangeStart + 1) hasFullTailSequence = true;
-              else sawRangeIncomplete = true;
+              if (coversRange && seen.size === rangeEnd - rangeStart + 1) {
+                hasFullTailSequence = true;
+                verifiedEmptyTailRange = { from: rangeStart, end: rangeEnd };
+              } else sawRangeIncomplete = true;
             } else sawHeaderOnly = true;
             logStats = stats;
             continue;
@@ -5411,16 +5428,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         events = prefixFallback.events;
         chosenCoversRange = false;
       }
-      if (logFile === null && hasFullTailSequence && !sawTailInput) {
+      if (logFile === null && verifiedEmptyTailRange !== null && !sawTailInput) {
         const empty = { tier: "offline", folded: 0, chunks: 0, usage: null };
         if (this.activeSessions?.has?.(id)) return { ...empty, stopped: "session-active", partial: true };
         const previous = graph.closeout;
-        const next = { ...previous, offlineVerifiedThrough: rangeEnd, foldNote: "nothing-to-fold:empty" };
+        const next = { ...previous, offlineVerifiedThrough: verifiedEmptyTailRange.end, foldNote: "nothing-to-fold:empty" };
         delete next.offlineUncoveredTail;
         delete next.partial;
         delete next.foldError;
         if (!Number(next.folded)) delete next.folded;
-        const partial = retainOfflineTargets(next, targets, rangeEnd);
+        const partial = retainOfflineTargets(next, targets, verifiedEmptyTailRange.end);
         // 同步写回，失败时恢复欠账。核验不产生折痕、模型用量或新增折叠计数。
         graph.closeout = next;
         let committed = false;

@@ -152,6 +152,14 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   const headGapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
   // ★ C523：兼容两种历史写法（`from` 是新的，`start` 是脚本早期写的）—— 两种都要认，否则游标永远是 1
   const gapHead = graph?.closeout?.offlineUncoveredHead ?? {};
+  // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：带显式区间的头缺口与显式尾缺口/额外槽同口径
+  //   ——构成**独立入队条件**（不受 minEvents 门槛限制）。否则额外槽缺口被移入头槽后（写回清空
+  //   额外槽、retain 把早期缺口放进头槽）会失去自动恢复资格：事件数低于门槛、extra 又已清空，
+  //   会话从此不再被选中。
+  const headStart = Number(gapHead.from ?? gapHead.start);
+  const headEnd = Number(gapHead.end ?? gapHead.to);
+  const explicitHeadGap = headGapEvents > 0 && Number.isFinite(headStart)
+    && Number.isFinite(headEnd) && headStart > 0 && headEnd >= headStart;
   // 前缀日志折叠留下的未核实尾部带明确区间时必须进入筛选；普通尾巴（无区间）仍走 tail 门槛。
   const tailInfo = graph?.closeout?.offlineUncoveredTail ?? {};
   const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
@@ -222,7 +230,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
   const through = Number(graph?.closeout?.chunkedThrough);
   const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
-  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || explicitExtraGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || explicitExtraGap || explicitHeadGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,

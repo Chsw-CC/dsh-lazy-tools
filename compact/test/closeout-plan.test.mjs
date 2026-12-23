@@ -420,3 +420,23 @@ tests["retainOfflineTargets 后方第三个不相邻缺口进多段列表（deri
   t.eq(next2.offlineUncoveredExtra, undefined, "derivedTail 饱和时照旧丢弃（下轮重建）");
   t.eq(next2.offlineUncoveredTail?.end, 250, "尾槽保持第二段");
 };
+
+tests["retainOfflineTargets 目标已被额外槽记录时跳过（不双份记账）"] = (t) => {
+  // 镜像 PR #40 第二十七轮：写回保留窗口外额外槽条目后，retain 对精确同区间目标跳过登记。
+  const next = { offlineUncoveredExtra: [{ from: 200, end: 250, events: 51 }] };
+  retainOfflineTargets(next, [{ from: 200, end: 250, events: 51, pureRedo: false }], 100);
+  t.eq(next.offlineUncoveredExtra?.length, 1, "额外槽不重复登记");
+  t.eq(next.offlineUncoveredTail, undefined, "不进尾槽");
+  t.eq(next.offlineUncoveredHead, undefined, "不进头槽");
+};
+
+tests["applyCloseoutOutcome 历史头缺口缺起点按 1 推进"] = (t) => {
+  // 镜像 PR #40 第二十七轮：{events:100}（无 from/end）沿用 advanceGap 的头缺口默认起点 1。
+  const next = { offlineUncoveredHead: { events: 100 } };
+  const out = applyCloseoutOutcome(next, {
+    tier: "chunked", folded: 1, chunks: 1, remaining: [],
+    covered: [{ start: 1, end: 10, events: 10 }],
+  }, null, 1000);
+  t.eq(out.offlineUncoveredHead?.from, 11, "游标推进到已提交段之后（起点默认 1）");
+  t.eq(out.offlineUncoveredHead?.events, 90, "剩余事件数 = 100 - 10");
+};
