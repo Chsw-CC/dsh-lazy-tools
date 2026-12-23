@@ -2373,11 +2373,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         let advanced = false;
         if (Number.isFinite(covStart) && Number.isFinite(covEnd)) {
           if (covStart <= eFrom && eEnd <= covEnd) continue;
-          if (covEnd >= eFrom && covEnd < eEnd) {
-            const overlap = Math.min(eEnd, covEnd) - Math.max(eFrom, covStart) + 1;
-            eFrom = covEnd + 1;
+          // ★ inline 复审（Major，镜像 PR #40 第二十九轮）：部分覆盖按**实际未覆盖余额**统一重建
+          //   ——扫描从窗口起点顺序进行，已覆盖部分是可折内容的前缀；剩余 = 事件数 − 重叠数，
+          //   剩余为零或覆盖抵达条目终点（含后缀覆盖：前缀只有步骤事件、唯一可折消息已被折）
+          //   都结清删除，否则欠账无法收敛。剩余为正时推进到覆盖之后（resuming）。
+          const overlap = Math.min(eEnd, covEnd) - Math.max(eFrom, covStart) + 1;
+          if (overlap > 0) {
             const remain = Math.max(0, Number(entry.events) - overlap);
-            if (remain <= 0 || eFrom > eEnd) continue;
+            if (remain <= 0 || covEnd >= eEnd) continue;
+            eFrom = covEnd + 1;
             entry.events = remain;
             advanced = true;
           }

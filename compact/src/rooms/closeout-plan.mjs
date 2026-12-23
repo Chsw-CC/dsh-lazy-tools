@@ -171,7 +171,12 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     const extrasNow = Array.isArray(next.offlineUncoveredExtra)
       ? next.offlineUncoveredExtra
       : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
-    if (extrasNow.some((entry) => Number(entry?.from) === Number(target.from) && Number(entry?.end) === Number(target.end))) continue;
+    if (extrasNow.some((entry) => Number(entry?.from) === Number(target.from) && Number(entry?.end) === Number(target.end))) {
+      // ★ inline 复审（Minor，镜像 PR #40 第二十九轮）：跳过重复登记时仍要保住 partial——保留的
+      //   额外槽欠账存在，完成状态不得与欠账相反（否则 chunkedThrough 被清、续折游标丢失）。
+      next.partial = true;
+      continue;
+    }
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的

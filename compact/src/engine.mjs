@@ -5260,11 +5260,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // 显式尾缺口必须独立核实；首目标窗口终点夹取沿用第九轮/T63 原逻辑。
           checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
             Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
-          // ★ inline 复审（Major，镜像 PR #40 第二十八轮）：低于门槛的显式头缺口（explicitHeadGap
-          //   新入队的会话）不得扩窗到 maxSeq——那会把已提交历史重新送进模型。窗口钳在缺口自身
-          //   终点；只有真正连续且未提交的尾债才合并进窗口。
-          const headOnlySubThreshold = !resume && gapEnd === 0 && !firstTargetIsRedo && !gapWorthFolding && headGapEvents > 0;
-          const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
+          // ★ inline 复审（Major，镜像 PR #40 第二十八/二十九轮）：低于门槛的显式头缺口
+          //   （explicitHeadGap 新入队的会话）不得扩窗到 maxSeq——那会把已提交历史重新送进模型。
+          //   窗口钳在缺口自身终点：有有效 gapEnd 时按 gapEnd 钳（第二十九轮补上带终点缺口漏网），
+          //   无终点旧记录保留现有兼容行为。只有真正连续且未提交的尾债才合并进窗口。
+          const headOnlySubThreshold = !resume && !firstTargetIsRedo && !gapWorthFolding && headGapEvents > 0;
+          let rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
+          if (headOnlySubThreshold && Number.isFinite(gapEnd) && gapEnd > 0) rangeEndRaw = Math.min(rangeEndRaw, gapEnd);
           rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
         } else {
           // 后续目标 = 独立窗口：夹到自身终点与 maxSeq，绝不跨已折历史扩窗。
@@ -5802,6 +5804,24 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
       // ★ foldStart=rangeStart：早于本次折叠窗口起点的目标是扫描跳过的（无输入），这次没折，
       //   retainOfflineTargets 必须独立保留它们，不得因 end ≤ through 当作已覆盖跳过。
+      // ★ inline 复审（Minor，镜像 PR #40 第二十九轮）：后续目标成功折叠时也要**消费**已取得的
+      //   空尾核验——被证明逐序为空的尾缺口若留在目标列表/槽里，retain 会把它当跳过的早期目标
+      //   复活到头槽，已核实的区间继续显示欠账并触发后续补折。删除同区间目标与尾槽并推进核实
+      //   边界；保留现有对该证明的核实条件（只在确实取得核验时生效）。
+      if (verifiedEmptyTailRange !== null) {
+        const vIdx = targets.findIndex((target) => Number(target?.from) === verifiedEmptyTailRange.from
+          && Number(target?.end) === verifiedEmptyTailRange.end);
+        if (vIdx >= 0) targets.splice(vIdx, 1);
+        const tailNow = candidate.closeout.offlineUncoveredTail;
+        const tFrom = Number(tailNow?.from ?? tailNow?.start);
+        const tEnd = Number(tailNow?.end ?? tailNow?.to);
+        if (tFrom === verifiedEmptyTailRange.from && tEnd === verifiedEmptyTailRange.end) {
+          delete candidate.closeout.offlineUncoveredTail;
+          candidate.closeout.offlineVerifiedThrough = Math.max(
+            Number(candidate.closeout.offlineVerifiedThrough) || 0, verifiedEmptyTailRange.end,
+          );
+        }
+      }
       outcome.partial = retainOfflineTargets(candidate.closeout, targets, through, rangeStart);
       // 补独立前段时，新折痕的终点可能比原来的更早。续折不得重新读取中间已折过的区间。
       // ★ 架构复审（minor，第九轮）：写回前的在线提交游标（chunkedThrough）也是已验证边界——

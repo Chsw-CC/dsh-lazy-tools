@@ -428,6 +428,7 @@ tests["retainOfflineTargets 目标已被额外槽记录时跳过（不双份记�
   t.eq(next.offlineUncoveredExtra?.length, 1, "额外槽不重复登记");
   t.eq(next.offlineUncoveredTail, undefined, "不进尾槽");
   t.eq(next.offlineUncoveredHead, undefined, "不进头槽");
+  t.eq(next.partial, true, "跳过重复登记仍保住 partial（欠账存在，完成状态不得相反）");
 };
 
 tests["applyCloseoutOutcome 历史头缺口缺起点按 1 推进"] = (t) => {
