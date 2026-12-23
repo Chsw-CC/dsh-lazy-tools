@@ -292,3 +292,21 @@ tests["retainOfflineTargets 头槽占用时第二个不相邻早期缺口进尾�
   t.eq(next.offlineUncoveredTail?.from, 200, "第二个不相邻缺口 [200,250] 进空闲尾槽");
   t.eq(next.offlineUncoveredTail?.end, 250, "尾槽缺口终点不变");
 };
+
+tests["retainOfflineTargets 合并目标端点等于稀疏 redo 但事件数更大时不被误跳过"] = (t) => {
+  // 镜像 PR #39 第二十一轮 Inline Major：普通缺口 [49,90] 与稀疏 redo {from:1,end:100,events:2}
+  // 经 closeoutTargets 合并成 [1,100]，事件数因并入缺口而 > 2。端点虽与 redo 相等，但事件数更大
+  // ⇒ 不是纯 redo，不得跳过——它携带未被稀疏 redo 承接的普通缺口 [49,90]，跳过即永久丢失。
+  const next = { redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }] };
+  retainOfflineTargets(next, [{ from: 1, end: 100, events: 42 }], 200, 150);
+  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
+  t.eq(kept.some((g) => Number(g.from) <= 49 && Number(g.end) >= 90), true, "合并目标 [1,100] 未被误跳过，[49,90] 得以恢复");
+};
+
+tests["retainOfflineTargets 纯 redo 目标（端点与事件数都相等）仍被跳过"] = (t) => {
+  // 对照：目标就是那条 redo 本身（端点与事件数都相等），重做责任已由 redoRanges 承载，跳过成立。
+  const next = { redoRanges: [{ from: 1, end: 10, events: 2 }] };
+  retainOfflineTargets(next, [{ from: 1, end: 10, events: 2 }], 200, 150);
+  t.eq(next.offlineUncoveredHead, undefined, "纯 redo 目标被跳过");
+  t.eq(next.offlineUncoveredTail, undefined, "尾槽保持空");
+};

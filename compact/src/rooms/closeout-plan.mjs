@@ -139,8 +139,14 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     //   端点包络（r.from<=t.from && r.end>=t.end）会被稀疏重做（如 {from:1,end:100,events:2,
     //   seqs:[1,100]}）误用——它只承接坐标 1 和 100，并未承接中间的普通缺口（如 [49,90]）；稀疏
     //   重做包络下的普通缺口必须独立保留，不得据此退出自动恢复。
+    // ★ 架构复审（Major，镜像 PR #39 第二十一轮）：端点相等跳过只对**纯 redo 目标**成立。
+    //   closeoutTargets 会把普通缺口与稀疏 redo 合并（[49,90]+{from:1,end:100} ⇒ [1,100]），合并
+    //   目标端点虽与 redo 相等，却携带未被 redo 承接的普通缺口；仅凭端点相等跳过它会丢失该缺口。
+    //   纯 redo 目标的 events 等于该 redo 的 events；合并目标的 events 因并入普通缺口而大于稀疏
+    //   redo 的 events。故要求端点**与事件数都相等**才视为纯 redo，合并目标不被误跳过。
     if (fullyCoveredByRedo(target)
-      || keptRedo.some((r) => Number(r.from) === Number(target.from) && Number(r.end) === Number(target.end))) continue;
+      || keptRedo.some((r) => Number(r.from) === Number(target.from) && Number(r.end) === Number(target.end)
+        && Number(r.events) === Number(target.events))) continue;
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的
