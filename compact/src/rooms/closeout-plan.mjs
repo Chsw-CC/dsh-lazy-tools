@@ -68,15 +68,25 @@ export function planCloseoutChunks({
 // 宿主区间首尾都包含。先取并集再分段，独立的前段缺口和尾段不合并。
 export function closeoutTargets(debt, closeout) {
   const ranges = [];
-  const addGap = (gap) => {
+  // ★ 架构重构（镜像 PR #40 第二十二轮）：标记每个区间的**责任来源**。pureRedo=true 当且仅当区间
+  //   完全来自 redoRanges（手动重做责任）；来自普通头/尾缺口或图末端尾段时为 false（自动补折责任）。
+  //   合并重叠区间时取「与」：只有全部被并区间都承担手动重做责任，合并目标才是纯 redo。写回方据此
+  //   区分责任，而不是从合并窗口的端点/计数反推来源（那会在普通缺口落入稀疏 redo 包络、或事件数
+  //   恰等于 redo 计数时误判，丢失普通缺口的自动恢复责任）。
+  const addGap = (gap, pureRedo = false) => {
     const from = Number(gap?.from ?? gap?.start);
     const events = Number(gap?.events);
     const end = Number(gap?.end ?? gap?.to ?? (from + events - 1));
-    if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) ranges.push({ from, end, events });
+    if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) {
+      const range = { from, end, events };
+      // 仅在承担纯手动重做责任时附加 pureRedo:true；普通/合并缺口不带该字段，目标形状保持不变。
+      if (pureRedo === true) range.pureRedo = true;
+      ranges.push(range);
+    }
   };
   addGap(debt.gap);
   // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。
-  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo);
+  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
@@ -96,6 +106,9 @@ export function closeoutTargets(debt, closeout) {
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
     prev.end = Math.max(prev.end, range.end);
+    // 合并取「与」：只有全部被并区间都承担纯手动重做责任，合并目标才保留 pureRedo；否则删除，
+    // 让普通缺口（含落入稀疏 redo 包络者）回到无标记形状，写回方不会把它当纯 redo 跳过。
+    if (!(prev.pureRedo === true && range.pureRedo === true)) delete prev.pureRedo;
   }
   const events = targets.reduce((sum, r) => sum + r.events, 0);
   const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
@@ -142,11 +155,13 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     // ★ 架构复审（Major，镜像 PR #39 第二十一轮）：端点相等跳过只对**纯 redo 目标**成立。
     //   closeoutTargets 会把普通缺口与稀疏 redo 合并（[49,90]+{from:1,end:100} ⇒ [1,100]），合并
     //   目标端点虽与 redo 相等，却携带未被 redo 承接的普通缺口；仅凭端点相等跳过它会丢失该缺口。
-    //   纯 redo 目标的 events 等于该 redo 的 events；合并目标的 events 因并入普通缺口而大于稀疏
-    //   redo 的 events。故要求端点**与事件数都相等**才视为纯 redo，合并目标不被误跳过。
+    // ★ 架构重构（镜像 PR #40 第二十二轮）：跳过纯 redo 目标改用**责任来源**判定，不再从合并窗口
+    //   的端点/计数反推。closeoutTargets 已用 pureRedo 标记来源（合并取与）：只有目标本身完全承担
+    //   手动重做责任（pureRedo===true 且端点与某条 redo 相等）才跳过。普通缺口落入稀疏 redo 包络、
+    //   或事件数恰等于 redo 计数时，合并目标 pureRedo===false，不再被误判为纯 redo 而跳过。
     if (fullyCoveredByRedo(target)
-      || keptRedo.some((r) => Number(r.from) === Number(target.from) && Number(r.end) === Number(target.end)
-        && Number(r.events) === Number(target.events))) continue;
+      || (target.pureRedo === true
+        && keptRedo.some((r) => Number(r.from) === Number(target.from) && Number(r.end) === Number(target.end)))) continue;
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的

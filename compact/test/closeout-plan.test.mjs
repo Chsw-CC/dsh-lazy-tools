@@ -5,7 +5,7 @@
  * 缺口型会话 `tail=0` ⇒ `closeoutExceedsLimit` 返回 null ⇒ 0 段 ⇒ 永远补不了
  * （真机 session-00b50089：尾巴 0 事件、缺口 1,043k tok、**0 段**）。
  */
-import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome, retainOfflineTargets, advanceGap } from "../src/rooms/closeout-plan.mjs";
+import { planChunkedCloseout, closeoutExceedsLimit, applyCloseoutOutcome, retainOfflineTargets, advanceGap, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
 import { closeoutSettles, debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 
 export const tests = {};
@@ -217,9 +217,9 @@ tests["retainOfflineTargets 保留扫描跳过的早期缺口（foldStart 之前
     redoRanges: [{ from: 1, end: 10, events: 2 }],
   };
   const targets = [
-    { from: 1, end: 10, events: 2 },
-    { from: 20, end: 30, events: 11 },
-    { from: 100, end: 110, events: 11 },
+    { from: 1, end: 10, events: 2, pureRedo: true },
+    { from: 20, end: 30, events: 11, pureRedo: false },
+    { from: 100, end: 110, events: 11, pureRedo: false },
   ];
   retainOfflineTargets(next, targets, 110, 100);
   t.eq(next.offlineUncoveredHead?.from, 20, "被跳过的头缺口 [20,30] 保留回头槽");
@@ -263,7 +263,7 @@ tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90
   // seqs:[1,100]} 只承接坐标 1 和 100，并未承接 49..90。跳过目标不得凭端点包络吞掉它——
   // 它必须独立保留为普通恢复目标，否则补齐日志后也不会自行重建。
   const next = { redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }] };
-  retainOfflineTargets(next, [{ from: 49, end: 90, events: 42 }], 200, 150);
+  retainOfflineTargets(next, [{ from: 49, end: 90, events: 42, pureRedo: false }], 200, 150);
   const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
   t.eq(kept.some((g) => Number(g.from) <= 49 && Number(g.end) >= 90), true, "普通缺口 [49,90] 保留为恢复目标，不被稀疏 redo 包络吞掉");
 };
@@ -271,7 +271,7 @@ tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90
 tests["retainOfflineTargets 稠密 redo 仍按包络跳过其覆盖的目标"] = (t) => {
   // 对照：稠密 redo [1,10] events:10 完整覆盖目标 [1,10]，重做责任已承载，跳过成立。
   const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
-  retainOfflineTargets(next, [{ from: 1, end: 10, events: 10 }], 200, 150);
+  retainOfflineTargets(next, [{ from: 1, end: 10, events: 10, pureRedo: true }], 200, 150);
   t.eq(next.offlineUncoveredHead, undefined, "稠密 redo 覆盖的目标被跳过（不重复登记为缺口）");
   t.eq(next.offlineUncoveredTail, undefined, "尾槽保持空");
 };
@@ -282,9 +282,9 @@ tests["retainOfflineTargets 头槽占用时第二个不相邻早期缺口进尾�
   // [40,80] 进头槽，[200,250] 与头槽不相邻——必须用空闲尾槽保存，不得静默丢弃（此前直接 continue）。
   const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
   const targets = [
-    { from: 1, end: 10, events: 10 },
-    { from: 40, end: 80, events: 41 },
-    { from: 200, end: 250, events: 51 },
+    { from: 1, end: 10, events: 10, pureRedo: true },
+    { from: 40, end: 80, events: 41, pureRedo: false },
+    { from: 200, end: 250, events: 51, pureRedo: false },
   ];
   retainOfflineTargets(next, targets, 400, 301);
   t.eq(next.offlineUncoveredHead?.from, 40, "头缺口 [40,80] 进头槽");
@@ -298,15 +298,30 @@ tests["retainOfflineTargets 合并目标端点等于稀疏 redo 但事件数更�
   // 经 closeoutTargets 合并成 [1,100]，事件数因并入缺口而 > 2。端点虽与 redo 相等，但事件数更大
   // ⇒ 不是纯 redo，不得跳过——它携带未被稀疏 redo 承接的普通缺口 [49,90]，跳过即永久丢失。
   const next = { redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }] };
-  retainOfflineTargets(next, [{ from: 1, end: 100, events: 42 }], 200, 150);
+  retainOfflineTargets(next, [{ from: 1, end: 100, events: 42, pureRedo: false }], 200, 150);
   const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
   t.eq(kept.some((g) => Number(g.from) <= 49 && Number(g.end) >= 90), true, "合并目标 [1,100] 未被误跳过，[49,90] 得以恢复");
 };
 
-tests["retainOfflineTargets 纯 redo 目标（端点与事件数都相等）仍被跳过"] = (t) => {
-  // 对照：目标就是那条 redo 本身（端点与事件数都相等），重做责任已由 redoRanges 承载，跳过成立。
+tests["retainOfflineTargets 纯 redo 目标（来源标记 pureRedo）仍被跳过"] = (t) => {
+  // 对照：目标就是那条 redo 本身（closeoutTargets 标记 pureRedo:true），重做责任已由 redoRanges
+  // 承载，跳过成立。来源追踪不再靠端点/事件数反推。
   const next = { redoRanges: [{ from: 1, end: 10, events: 2 }] };
-  retainOfflineTargets(next, [{ from: 1, end: 10, events: 2 }], 200, 150);
+  retainOfflineTargets(next, [{ from: 1, end: 10, events: 2, pureRedo: true }], 200, 150);
   t.eq(next.offlineUncoveredHead, undefined, "纯 redo 目标被跳过");
   t.eq(next.offlineUncoveredTail, undefined, "尾槽保持空");
+};
+
+tests["closeoutTargets 来源追踪：纯 redo 目标带 pureRedo，含普通缺口的合并目标不带"] = (t) => {
+  // 镜像 PR #40 第二十二轮 major 2：来源追踪而非计数反推。
+  // ① 纯 redo（无普通缺口并入）：带 pureRedo:true，写回方可安全跳过（重做责任已由 redoRanges 承载）。
+  const pureDebt = { gap: null, redoRanges: [{ from: 1, end: 10, events: 2 }], maxSeq: 10, lastFoldSeq: 10, tokensPerEvent: null };
+  const pure = closeoutTargets(pureDebt, {}).targets.find((r) => r.from === 1 && r.end === 10);
+  t.eq(pure?.pureRedo, true, "纯 redo 目标带 pureRedo:true");
+  // ② 普通缺口 [10,20] 完全落入稀疏 redo [1,100] 包络内：合并目标端点与计数都可能与纯 redo 相同，
+  //    但来源追踪保证合并目标**不带** pureRedo（含普通缺口责任）。写回方据此不会把它当纯 redo 跳过，
+  //    [10,20] 的自动恢复责任得以保留——这正是「从合并窗口计数反推来源」做不到的。
+  const mergedDebt = { gap: { from: 10, end: 20, events: 2 }, redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }], maxSeq: 100, lastFoldSeq: 100, tokensPerEvent: null };
+  const merged = closeoutTargets(mergedDebt, {}).targets.find((r) => r.from === 1 && r.end === 100);
+  t.eq(merged?.pureRedo, undefined, "含普通缺口的合并目标不带 pureRedo（不被误判纯 redo）");
 };
