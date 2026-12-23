@@ -5265,17 +5265,21 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               /* stat 失败就交给读取结果判断 */
             }
           }
-          let cachedCandidate = offlineLogEventCache.get(candidate);
-          if (cachedCandidate === undefined) {
-            const attemptEventsBuf = [];
-            const statsBuf = streamSessionEvents(candidate, (event) => {
-              attemptEventsBuf.push(event);
+          // ★ 架构复审（minor，镜像 PR #39 第二十三轮）：解析结果**先不进缓存**——读取错误、
+          //   他时会话、损坏候选会在下方校验被拒，它们的整份解析事件不得为复用而保留（峰值内存
+          //   回到基线的逐份处理水平）。通过全部校验后才入缓存，并按容量淘汰最旧条目。
+          let attemptEvents;
+          let stats;
+          let cacheHit = offlineLogEventCache.get(candidate);
+          if (cacheHit !== undefined) {
+            attemptEvents = cacheHit.attemptEvents;
+            stats = cacheHit.stats;
+          } else {
+            attemptEvents = [];
+            stats = streamSessionEvents(candidate, (event) => {
+              attemptEvents.push(event);
             });
-            cachedCandidate = { attemptEvents: attemptEventsBuf, stats: statsBuf };
-            offlineLogEventCache.set(candidate, cachedCandidate);
           }
-          const attemptEvents = cachedCandidate.attemptEvents;
-          const stats = cachedCandidate.stats;
           if (stats.unsupported === true) {
             this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：当前 Node 不支持 zstd 解压（${stats.error ?? ""}）`);
             return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
@@ -5295,6 +5299,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             sawCorrupt = true;
             logStats = stats;
             continue;
+          }
+          // 全部校验通过：这份候选值得跨目标复用，才占用缓存槽位（容量 3，淘汰最旧）。
+          if (cacheHit === undefined) {
+            if (offlineLogEventCache.size >= 3) {
+              offlineLogEventCache.delete(offlineLogEventCache.keys().next().value);
+            }
+            offlineLogEventCache.set(candidate, { attemptEvents, stats });
           }
           // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
           const foldableEvents = attemptEvents.filter(
