@@ -176,3 +176,34 @@ tests["retainOfflineTargets 部分覆盖的重做槽不驱逐（未覆盖部分�
   t.eq(spans.includes("2-30"), true, "部分覆盖的尾槽 [2,30] 保留未驱逐（未覆盖部分仍是欠账）");
   t.eq(spans.includes("40-50"), true, "新目标 [40,50] 也进入另一槽");
 };
+
+tests["retainOfflineTargets 稀疏重做不驱逐普通缺口（端点包络不等于 seqs 承接）"] = (t) => {
+  // 稀疏重做 {from:1,end:100,events:2,seqs:[1,100]} 只承接坐标 1 和 100；普通缺口含消息 49、50。
+  // 端点包络虽覆盖 [49,50]，但重做 seqs 不含它们，而自动补折忽略 redo ⇒ 不得驱逐，否则 49、50
+  // 永久退出自动恢复（镜像 PR #40 第十八轮 minor + 未证实意见）。
+  const next = {
+    offlineUncoveredTail: { from: 49, end: 50, events: 2 },
+    redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }],
+  };
+  retainOfflineTargets(next, [], 0);
+  t.eq(next.offlineUncoveredTail?.from, 49, "稀疏重做端点包络不驱逐普通缺口");
+  t.eq(next.offlineUncoveredTail?.end, 50, "普通缺口完整保留");
+  t.eq(next.offlineUncoveredTail?.events, 2, "事件数不变");
+};
+
+tests["retainOfflineTargets 稠密重做完整包含缺口时仍驱逐（第十七轮数据丢失修复不回退）"] = (t) => {
+  // 稠密重做 [1,10] events:10 覆盖区间内每一个坐标；它完整包含残余尾槽 [2,10] ⇒ 该槽不是独立
+  // 显式缺口（重做责任已承载），腾给后续显式目标，第三个目标不被丢弃。
+  const next = {
+    offlineUncoveredTail: { from: 2, end: 10, events: 9 },
+    redoRanges: [{ from: 1, end: 10, events: 10 }],
+  };
+  retainOfflineTargets(next, [
+    { from: 1, end: 10, events: 10 },
+    { from: 20, end: 30, events: 11 },
+    { from: 40, end: 50, events: 11 },
+  ], 10);
+  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
+  const spans = kept.map((g) => `${g.from}-${g.end}`).sort();
+  t.eq(spans, ["20-30", "40-50"], "稠密重做槽被腾出，两个显式缺口都保留");
+};

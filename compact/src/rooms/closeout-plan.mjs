@@ -106,18 +106,28 @@ export function closeoutTargets(debt, closeout) {
 // 仅追加尚未入账的目标。旧缺口与新增事件可能属于同一目标。
 export function retainOfflineTargets(next, targets, coveredEnd) {
   const keptRedo = Array.isArray(next.redoRanges) ? next.redoRanges : [];
-  // ★ 架构复审（Major，镜像 PR #40 第十七轮）：头/尾槽若被重做区间**完整**覆盖，它就不是独立的
-  //   显式缺口——重做责任已由 redoRanges 承载。手动补折把窗口夹在较早的重做区间时，写回方会按
-  //   本轮结果重建缺口，残余重做于是占住一个槽；此时再有一个显式缺口占另一个槽，第三个显式目标
-  //   就会落入下面 head/tail 皆独立的 continue 被丢弃，而 offlineVerifiedThrough 写回后下一轮又
-  //   无法重建它（数据丢失）。先把被完整覆盖的槽腾出来给后续显式目标；仅驱逐完整覆盖的槽，
-  //   部分覆盖保留（未覆盖部分仍是欠账）。
+  // ★ 架构复审（Major，镜像 PR #40 第十七轮）：头/尾槽若被重做区间**稠密且完整**覆盖，它就不是
+  //   独立的显式缺口——重做责任已由 redoRanges 承载。手动补折把窗口夹在较早的重做区间时，写回方
+  //   会按本轮结果重建缺口，残余重做于是占住一个槽；此时再有一个显式缺口占另一个槽，第三个显式
+  //   目标就会落入下面 head/tail 皆独立的 continue 被丢弃，而 offlineVerifiedThrough 写回后下一轮
+  //   又无法重建它（数据丢失）。
+  // ★ 架构复审（minor + 未证实，镜像 PR #40 第十八轮）：只驱逐**稠密**重做（事件数 ≥ 坐标跨度，
+  //   覆盖区间内每一个坐标）。稀疏重做（事件数 < 跨度，尤其带精确 seqs 如 {from:1,end:100,
+  //   events:2,seqs:[1,100]}）只承接部分坐标，端点包络不代表中间消息（如 49、50）已登记重做责任；
+  //   自动补折忽略 redo，据此删除普通缺口会让这些消息永久退出自动恢复。稀疏重做一律不驱逐。
   const fullyCoveredByRedo = (gap) => {
     if (gap === null || gap === undefined) return false;
     const gFrom = Number(gap.from ?? gap.start);
     const gEnd = Number(gap.end ?? gap.to);
     if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) return false;
-    return keptRedo.some((r) => Number(r.from) <= gFrom && Number(r.end) >= gEnd);
+    return keptRedo.some((r) => {
+      const rFrom = Number(r?.from);
+      const rEnd = Number(r?.end);
+      const rEvents = Number(r?.events);
+      if (!Number.isFinite(rFrom) || !Number.isFinite(rEnd) || rEnd < rFrom) return false;
+      if (rFrom > gFrom || rEnd < gEnd) return false;
+      return Number.isFinite(rEvents) && rEvents >= rEnd - rFrom + 1;
+    });
   };
   if (fullyCoveredByRedo(next.offlineUncoveredHead)) delete next.offlineUncoveredHead;
   if (fullyCoveredByRedo(next.offlineUncoveredTail)) delete next.offlineUncoveredTail;
