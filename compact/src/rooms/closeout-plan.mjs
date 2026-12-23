@@ -693,7 +693,47 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       && foldableCovered.length === covered.length;
     advanceGap(next, "offlineUncoveredHead", gapCovered("offlineUncoveredHead"), complete);
     advanceGap(next, "offlineUncoveredTail", gapCovered("offlineUncoveredTail"), complete);
-    advanceGap(next, "offlineUncoveredExtra", gapCovered("offlineUncoveredExtra"), complete);
+    // ★ inline 复审（Major，镜像 PR #40 第三十轮）：额外槽按**每个缺口与 chunk 的交集**结算——
+    //   段从缺口之前开始时，未裁剪的 chunk.events 会超扣（min(50,41)=41 删掉只相交 11 个事件的
+    //   缺口）。先按缺口区间裁剪 chunk（事件数取交集跨度内的证据上限），再逐段交给 advanceGap；
+    //   保留稀疏区间按对应事件证据计数的行为。头/尾缺口维持原结算（其规划合并方式不同）。
+    {
+      const gapCoveredClipped = (gap) => {
+        const gFrom = Number(gap.from ?? gap.start);
+        const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
+        if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) return [];
+        const selected = [];
+        for (const chunk of covered) {
+          const cStart = Number(chunk?.start);
+          const cEnd = Number(chunk?.end);
+          if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd < cStart) continue;
+          if (cEnd < gFrom || cStart > gEnd) continue;
+          if (chunk && chunk.truncated === true) break;
+          const clipStart = Math.max(cStart, gFrom);
+          const clipEnd = Math.min(cEnd, gEnd);
+          const clipSpan = clipEnd - clipStart + 1;
+          selected.push({
+            ...chunk,
+            start: clipStart,
+            end: clipEnd,
+            events: Math.min(Number(chunk.events) || clipSpan, clipSpan),
+          });
+        }
+        return selected;
+      };
+      const extraRaw = next.offlineUncoveredExtra;
+      const extraEntries = Array.isArray(extraRaw) ? extraRaw : (extraRaw ? [extraRaw] : []);
+      const survivors = [];
+      for (const entry of extraEntries) {
+        if (!(entry?.events > 0)) continue;
+        next.offlineUncoveredExtra = entry;
+        advanceGap(next, "offlineUncoveredExtra", gapCoveredClipped(entry), complete);
+        if (next.offlineUncoveredExtra?.events > 0) survivors.push(next.offlineUncoveredExtra);
+        else delete next.offlineUncoveredExtra;
+      }
+      if (survivors.length > 0) next.offlineUncoveredExtra = Array.isArray(extraRaw) ? survivors : survivors[0];
+      else delete next.offlineUncoveredExtra;
+    }
     // ★ inline 复审（Minor，第十二轮）：首个截断段之后的连续完整段已完整提交——从剩余
     //   缺口末端排除（只收窄 end，不推进起点，不跨过截断段），否则下一轮 closeoutTargets
     //   把缺口与截断 redo 合并后会重发已提交的后缀。头缺口与尾缺口都处理。
