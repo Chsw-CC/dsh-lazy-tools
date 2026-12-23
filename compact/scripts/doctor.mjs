@@ -2818,6 +2818,54 @@ mark('C219 注入动作');
   }
 }
 
+/* ★ 第二十六轮（架构 Major，镜像 PR #40）：第三槽位欠账的**降级安全**。
+   offlineUncoveredExtra 只被新版读写——回退到不识别该字段的旧版本时，这些欠账既不会被
+   旧版入队也不会再被推导（缺口早于最新折痕），自动恢复就此断线。操作者停写、备份、
+   只读检查都做对也可能踩中：必须在 doctor 里把这笔账亮出来，降级前先折完或保留新版状态。 */
+{
+  const sessionsRoot = nodePath.join(home, "chess-context", "sessions");
+  let extraSessions = 0;
+  let extraSegments = 0;
+  let extraEvents = 0;
+  if (nodeFs.existsSync(sessionsRoot)) {
+    for (const entry of nodeFs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = nodePath.join(sessionsRoot, entry.name, "graph.json");
+      if (!nodeFs.existsSync(file)) continue;
+      let g;
+      try {
+        g = loadGraphCached(file).graph;
+      } catch {
+        continue;
+      }
+      const raw = g?.closeout?.offlineUncoveredExtra;
+      const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+      let segs = 0;
+      let evts = 0;
+      for (const item of list) {
+        if (!(item?.events > 0)) continue;
+        segs += 1;
+        evts += Number(item.events);
+      }
+      if (segs > 0) {
+        extraSessions += 1;
+        extraSegments += segs;
+        extraEvents += evts;
+      }
+    }
+  }
+  if (extraSessions === 0) {
+    add("第三槽位欠账（降级安全）", "ok", "没有未清偿的 offlineUncoveredExtra 缺口");
+  } else {
+    add(
+      "第三槽位欠账（降级安全）",
+      "warn",
+      `${extraSessions} 个会话共 ${extraSegments} 段 / ${extraEvents} 事件挂在第三槽位（offlineUncoveredExtra）` +
+        " —— **降级到不识别该字段的旧版本会失去这些欠账的自动恢复**；降级前请先折完，或保留新版状态与日志。",
+    );
+  }
+}
+
 /* ── 输出（仅直接执行；import 纯函数时不得污染调用方的 stdout / exitCode） ── */
 const bad = checks.filter((c) => c.status === "error").length;
 const warn = checks.filter((c) => c.status === "warn").length;

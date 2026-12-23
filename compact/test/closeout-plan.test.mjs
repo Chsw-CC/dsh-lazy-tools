@@ -394,3 +394,29 @@ tests["applyCloseoutOutcome 老缺口缺显式终点仍按 from+events 推进"] 
   t.eq(out.offlineUncoveredHead?.events, 180, "剩余事件数 = 200 - 20");
   t.eq(out.offlineUncoveredHead?.end, 200, "推导终点保留");
 };
+
+tests["retainOfflineTargets 后方第三个不相邻缺口进多段列表（derivedTail 照旧丢弃）"] = (t) => {
+  // 镜像 PR #40 第二十六轮 Major：写回清空额外槽后，后方目标仍受两槽限制——[100,150]、
+  // [200,250] 占头尾槽，显式缺口 [300,350] 此前被静默丢弃且不再推导。derivedTail（图末端
+  // 推导的尾债）下一轮仍从 tailThrough+1 重建，照旧丢弃；显式缺口进多段列表保留。
+  const next = {};
+  const targets = [
+    { from: 100, end: 150, events: 51, pureRedo: false },
+    { from: 200, end: 250, events: 51, pureRedo: false },
+    { from: 300, end: 350, events: 51, pureRedo: false },
+  ];
+  retainOfflineTargets(next, targets, 60);
+  t.eq(next.offlineUncoveredHead?.from, 100, "第一个进头槽");
+  t.eq(next.offlineUncoveredTail?.from, 200, "第二个进尾槽");
+  t.eq(next.offlineUncoveredExtra?.[0]?.from, 300, "显式缺口进多段列表（不丢弃）");
+  t.eq(next.offlineUncoveredExtra?.[0]?.end, 350, "多段列表缺口终点不变");
+  const next2 = {};
+  const targets2 = [
+    { from: 100, end: 150, events: 51, pureRedo: false },
+    { from: 200, end: 250, events: 51, pureRedo: false },
+    { from: 301, end: 400, events: 100, pureRedo: false, derivedTail: true },
+  ];
+  retainOfflineTargets(next2, targets2, 60);
+  t.eq(next2.offlineUncoveredExtra, undefined, "derivedTail 饱和时照旧丢弃（下轮重建）");
+  t.eq(next2.offlineUncoveredTail?.end, 250, "尾槽保持第二段");
+};

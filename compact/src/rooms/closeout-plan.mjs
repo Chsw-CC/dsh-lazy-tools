@@ -103,7 +103,9 @@ export function closeoutTargets(debt, closeout) {
   // 完整日志核实的纯步骤尾段不会新增折痕，续折也应越过它。
   const tailThrough = Math.max(debt.lastFoldSeq ?? 0, through, Number(closeout?.offlineVerifiedThrough) || 0);
   const from = tailThrough + 1;
-  if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1 });
+  // ★ inline 复审（Major，镜像 PR #40 第二十六轮）：图末端推导的尾债打来源标记——它下一轮仍会
+  //   从 tailThrough+1 重建，写回时两槽饱和可安全丢弃；显式缺口没有标记，饱和时必须进多段列表。
+  if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1, derivedTail: true });
   const targets = [];
   for (const range of ranges.sort((a, b) => a.from - b.from)) {
     const prev = targets.at(-1);
@@ -216,8 +218,26 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     } else {
       if (tail) {
         const head = next.offlineUncoveredHead;
-        // 头尾已各有独立缺口时，第三段是由图末端推导的新增尾债，下一轮仍可重建。
-        if (head && (head.from !== tail.from || head.end !== tail.end)) continue;
+        if (head && (head.from !== tail.from || head.end !== tail.end)) {
+          // ★ inline 复审（Major，镜像 PR #40 第二十六轮）：后方目标也受两槽限制——第三个不相邻
+          //   目标此前被静默丢弃。写回刚清空的额外槽欠账若落到这一支，缺口早于最新折痕、下一轮
+          //   不会再推导，永久退出自动恢复。图末端推导的尾债（derivedTail 标记）下一轮仍从
+          //   tailThrough+1 重建，照旧丢弃；其余独立显式缺口进多段列表保留。
+          if (target.derivedTail === true) continue;
+          const list = Array.isArray(next.offlineUncoveredExtra)
+            ? next.offlineUncoveredExtra
+            : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
+          const adjacent = list.find((entry) => Number(entry?.end) + 1 === from);
+          if (adjacent) {
+            adjacent.end = target.end;
+            adjacent.events = Number(adjacent.events) + events;
+          } else {
+            list.push({ from, end: target.end, events });
+          }
+          next.offlineUncoveredExtra = list;
+          next.partial = true;
+          continue;
+        }
         if (!head) next.offlineUncoveredHead = tail;
       }
       next.offlineUncoveredTail = { from, end: target.end, events };

@@ -3677,7 +3677,7 @@ tests["R3 头尾各有缺口并追加新尾时，短窗口不会丢掉中间的�
   const end = graph.foldMarks.at(-1).seqEnd;
   t.ok(end < 50);
   t.eq(closeoutTargets(debtOfGraph(graph), graph.closeout).targets, [
-    { from: end + 1, end: 50, events: 50 - end }, spec.closeout.offlineUncoveredTail, { from: 201, end: 210, events: 10 },
+    { from: end + 1, end: 50, events: 50 - end }, spec.closeout.offlineUncoveredTail, { from: 201, end: 210, events: 10, derivedTail: true },
   ]);
 };
 
