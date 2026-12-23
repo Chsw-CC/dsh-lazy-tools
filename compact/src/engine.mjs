@@ -5184,48 +5184,29 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 与在线分段共用剩余区间。compactRegion 只写 chunkedThrough，最后一条折痕可能远早于它。
       const { targets, resume } = closeoutTargets(debt, graph.closeout);
       if (!targets.length) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
-      const rangeStart = targets[0].from;
-      // ★ C575（第二轮复核 P1）：**有缺口时范围要夹到缺口末端**。
-      //   否则 `fromHead` 从头向前填，会把缺口**之后已经折过的尾巴**一起塞进同一个 prompt：
-      //   实测 gap{from:21,events:30} + 已有 mark[51,100] ⇒ 本次 chunk = [21,100]，重叠 50 个事件、
-      //   写出第二条重叠的 foldMark ——「每段只摘要一次」这条核心承诺被破坏，而且按整段重新付钱。
       const gapFromForEnd = Number(debt?.gap?.from ?? 0);
       const gapEventsForEnd = Number(debt?.gap?.events ?? 0);
-      // ★ T75（P0）：**优先用真实 seq 终点**。`gap.events` 是「可折条数」不是跨度，
-      //   `from + events - 1` 在混合非消息事件时会把窗口算小 ⇒ 某些 seq 永久漏折。
-      //   新记录带 `gap.end`（最后一个未覆盖可折事件的真实 seq）；老记录没有时回退到旧公式。
+      // ★ T75（P0）：优先用真实 seq 终点（gap.end），老记录回退 from+events-1。
       const gapEndReal = Number(debt?.gap?.end);
       const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
         ? gapEndReal
         : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
-      // 显式尾缺口必须独立核实，即使只有一条 step/end，也不能被后续追加的消息掩盖。
       const tailGap = graph.closeout?.offlineUncoveredTail;
-      const checkingTail = !(graph.closeout?.offlineUncoveredHead?.events > 0) && tailGap?.events > 0 &&
-        Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
-      // 无普通缺口且非续折时，窗口终点也必须夹到首个目标（如重做区间 [1,50]），
-      // 否则会一直扩到 maxSeq 并把已折后缀重复送去摘要；小缺口合并仍走下方 gapWorthFolding 分支。
-      // ★ 架构复审（minor）：首个目标是重做区间（手动补折选中较早的截断区间）且其后另有显式尾缺口时，
-      //   gapEnd>0 会走 Infinity 分支把窗口拉到 maxSeq，将重做区间与尾缺口之间已折的历史重复送模型、
-      //   写出重叠折痕。首目标被某重做区间包含时同样夹到它；尾缺口推迟到下一轮（架构意见接受此代价）。
-      //   自动路径（ignoreRedo）的 redoRanges 为空，firstTargetIsRedo 恒 false，不受影响。
-      // ★ inline 复审（Minor，第九轮）：closeoutTargets 会把重做区间与小缺口合并成首目标
-      //   （如 redo[1,10] + gap[5,30] ⇒ [1,30]），此时没有单个重做区间完整包含首目标，
-      //   旧的包含判据失效、窗口扩到 maxSeq 重折已折后缀。首目标起点与某重做区间起点相同
-      //   （合并目标以 redo 起点开头）即视为重做主导，窗口同样截止于 targets[0].end。
+      const headGapEvents = Number(graph.closeout?.offlineUncoveredHead?.events ?? 0);
+      // ★ 架构复审（Major，镜像 PR #40 第十八轮）：首个目标是重做区间时，它可能没有可折正文
+      //   （截断在首条消息之前，或那些消息已滚出日志）。把窗口钉死在它上面会让手动补折永远
+      //   empty-log、后方缺口始终不可达，重试仍选同一个前段。按目标顺序扫描，用日志真正能喂饱
+      //   的第一个目标；后续目标是独立窗口（夹到自身终点），绝不借 gapEnd>0 的 Infinity 分支
+      //   跨过已折历史扩窗（第九轮夹取对首目标原样保留）。未经核实的 redo 原样留在 redoRanges。
       const firstTargetIsRedo = Array.isArray(debt.redoRanges) && debt.redoRanges.some(
         (r) => Number(r?.from) === Number(targets[0].from),
       );
-      const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
-      // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
-      //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
-      //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
-      //   几个 ⇒ 区间外 id 全被 `sanitizeSummaryIds` 抹成 `n?`（小窗口可定位率 0.058 vs 0.787）。
-      //   判据与 `closeoutMinEvents` 同源：缺口 < 门槛 ⇒ **合并**（`rangeEnd = maxSeq`，一次折完、
-      //   账也诚实）；缺口 ≥ 门槛 ⇒ 逐字走 C575 原逻辑（C519 的大缺口语义一个字都不动）。
+      // ★ T63：缺口不够一次调用门槛时不拿它当窗口（合并走 maxSeq、够门槛逐字走 C575 夹取）。
       const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);
-      const rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
-      if (rangeEnd < rangeStart) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
-
+      const scanLimit = firstTargetIsRedo && targets.length > 1 ? targets.length : 1;
+      let rangeStart = targets[0].from;
+      let rangeEnd = 0;
+      let checkingTail = false;
       let logFile = null;
       let logStats = null;
       let events = [];
@@ -5237,100 +5218,134 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let sawCorrupt = false;
       let sawReadError = false;
       let sawHeaderOnly = false;
-      for (const candidate of logCandidates) {
-        if (!allowFreshLog) {
-          try {
-            if ((Date.now() - nodeFs.statSync(candidate).mtimeMs) / 60_000 < 5) {
-              this.ctx?.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志刚刚更新仍在写入（${candidate}）`);
-              return { tier: "offline", folded: 0, chunks: 0, stopped: "live-log", partial: true };
+      for (let ti = 0; ti < scanLimit; ti += 1) {
+        const target = targets[ti];
+        logFile = null;
+        logStats = null;
+        events = [];
+        chosenCoversRange = false;
+        prefixFallback = null;
+        hasFullTailSequence = false;
+        sawTailInput = false;
+        sawRangeIncomplete = false;
+        sawCorrupt = false;
+        sawReadError = false;
+        sawHeaderOnly = false;
+        rangeStart = target.from;
+        if (ti === 0) {
+          // 显式尾缺口必须独立核实；首目标窗口终点夹取沿用第九轮/T63 原逻辑。
+          checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
+            Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
+          const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 || firstTargetIsRedo ? target.end : Infinity, checkingTail ? gapEnd : Infinity);
+          rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
+        } else {
+          // 后续目标 = 独立窗口：夹到自身终点与 maxSeq，绝不跨已折历史扩窗。
+          const independentEnd = Math.min(target.end, debt.maxSeq);
+          checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
+            Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === independentEnd;
+          rangeEnd = independentEnd;
+        }
+        if (rangeEnd < rangeStart) {
+          if (ti === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
+          continue;
+        }
+        for (const candidate of logCandidates) {
+          if (!allowFreshLog) {
+            try {
+              if ((Date.now() - nodeFs.statSync(candidate).mtimeMs) / 60_000 < 5) {
+                this.ctx?.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志刚刚更新仍在写入（${candidate}）`);
+                return { tier: "offline", folded: 0, chunks: 0, stopped: "live-log", partial: true };
+              }
+            } catch {
+              /* stat 失败就交给读取结果判断 */
             }
-          } catch {
-            /* stat 失败就交给读取结果判断 */
+          }
+          const attemptEvents = [];
+          const stats = streamSessionEvents(candidate, (event) => {
+            attemptEvents.push(event);
+          });
+          if (stats.unsupported === true) {
+            this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：当前 Node 不支持 zstd 解压（${stats.error ?? ""}）`);
+            return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
+          }
+          if (stats.readError === true) {
+            sawReadError = true;
+            logStats = stats;
+            continue;
+          }
+          if (stats.foreignSessionHeader === true || !sessionLogMatchesId(attemptEvents, id)) {
+            logStats = stats;
+            continue;
+          }
+          const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
+          if (corrupt) {
+            // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
+            sawCorrupt = true;
+            logStats = stats;
+            continue;
+          }
+          // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
+          const foldableEvents = attemptEvents.filter(
+            (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
+          );
+          let candidateMinSeq = Number.POSITIVE_INFINITY;
+          let candidateMaxSeq = Number.NEGATIVE_INFINITY;
+          for (const event of foldableEvents) {
+            const seq = Number(event.seq);
+            if (seq < candidateMinSeq) candidateMinSeq = seq;
+            if (seq > candidateMaxSeq) candidateMaxSeq = seq;
+          }
+          const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
+          // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
+          // 直接收工，错过另一个真正含该区间消息的候选。
+          const provisional = collectMessages(attemptEvents, {
+            maxChars: Number(this.chess.offlineMaxChars) || 60_000,
+            fromSeq: rangeStart,
+            toSeq: rangeEnd,
+          }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
+          // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
+          const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          if (!providesInput) {
+            // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
+            // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
+            if (checkingTail && rangeEnd === gapEnd) {
+              const seen = new Set();
+              for (const event of foldableEvents) {
+                const seq = Number(event.seq);
+                if (seq < rangeStart || seq > rangeEnd) continue;
+                // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
+                if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
+                if (Number.isInteger(seq) && event.type) seen.add(seq);
+              }
+              if (coversRange && seen.size === rangeEnd - rangeStart + 1) hasFullTailSequence = true;
+              else sawRangeIncomplete = true;
+            } else sawHeaderOnly = true;
+            logStats = stats;
+            continue;
+          }
+          if (checkingTail) sawTailInput = true;
+          // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
+          // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
+          // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
+          if (coversRange) {
+            // 找到完整且含可折事件的候选：绑定并停止搜索。
+            logFile = candidate;
+            logStats = stats;
+            events = foldableEvents;
+            chosenCoversRange = true;
+            break;
+          }
+          if (candidateMinSeq <= rangeStart) {
+            // 只覆盖前缀：可保留该段折痕，但后面必须标 partial，不能据此结清整个欠账。
+            if (prefixFallback === null) prefixFallback = { candidate, stats, events: foldableEvents };
+          } else {
+            // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
+            sawRangeIncomplete = true;
+            logStats = stats;
           }
         }
-        const attemptEvents = [];
-        const stats = streamSessionEvents(candidate, (event) => {
-          attemptEvents.push(event);
-        });
-        if (stats.unsupported === true) {
-          this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：当前 Node 不支持 zstd 解压（${stats.error ?? ""}）`);
-          return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
-        }
-        if (stats.readError === true) {
-          sawReadError = true;
-          logStats = stats;
-          continue;
-        }
-        if (stats.foreignSessionHeader === true || !sessionLogMatchesId(attemptEvents, id)) {
-          logStats = stats;
-          continue;
-        }
-        const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
-        if (corrupt) {
-          // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
-          sawCorrupt = true;
-          logStats = stats;
-          continue;
-        }
-        // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
-        const foldableEvents = attemptEvents.filter(
-          (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
-        );
-        let candidateMinSeq = Number.POSITIVE_INFINITY;
-        let candidateMaxSeq = Number.NEGATIVE_INFINITY;
-        for (const event of foldableEvents) {
-          const seq = Number(event.seq);
-          if (seq < candidateMinSeq) candidateMinSeq = seq;
-          if (seq > candidateMaxSeq) candidateMaxSeq = seq;
-        }
-        const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
-        // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
-        // 直接收工，错过另一个真正含该区间消息的候选。
-        const provisional = collectMessages(attemptEvents, {
-          maxChars: Number(this.chess.offlineMaxChars) || 60_000,
-          fromSeq: rangeStart,
-          toSeq: rangeEnd,
-        }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
-        // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
-        const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
-        if (!providesInput) {
-          // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
-          // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
-          if (checkingTail && rangeEnd === gapEnd) {
-            const seen = new Set();
-            for (const event of foldableEvents) {
-              const seq = Number(event.seq);
-              if (seq < rangeStart || seq > rangeEnd) continue;
-              // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
-              if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
-              if (Number.isInteger(seq) && event.type) seen.add(seq);
-            }
-            if (coversRange && seen.size === rangeEnd - rangeStart + 1) hasFullTailSequence = true;
-            else sawRangeIncomplete = true;
-          } else sawHeaderOnly = true;
-          logStats = stats;
-          continue;
-        }
-        if (checkingTail) sawTailInput = true;
-        // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
-        // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
-        // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
-        if (coversRange) {
-          // 找到完整且含可折事件的候选：绑定并停止搜索。
-          logFile = candidate;
-          logStats = stats;
-          events = foldableEvents;
-          chosenCoversRange = true;
-          break;
-        }
-        if (candidateMinSeq <= rangeStart) {
-          // 只覆盖前缀：可保留该段折痕，但后面必须标 partial，不能据此结清整个欠账。
-          if (prefixFallback === null) prefixFallback = { candidate, stats, events: foldableEvents };
-        } else {
-          // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
-          sawRangeIncomplete = true;
-          logStats = stats;
-        }
+        // 该目标的日志能喂饱（找到完整候选或前缀兜底）就停止扫描，进入折叠。
+        if (logFile !== null || events.length > 0 || prefixFallback !== null) break;
       }
       if (logFile === null && prefixFallback !== null) {
         logFile = prefixFallback.candidate;
