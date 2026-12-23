@@ -257,3 +257,38 @@ tests["advanceGap resuming 续段未触及终点仍当前缀（第十六轮稀�
   t.eq(gap?.from, 61, "续段未触及终点，resuming 仍当前缀，cursor 推进到 61");
   t.eq(gap?.events, 6, "剩余事件数 = 10 - 4");
 };
+
+tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90]"] = (t) => {
+  // 镜像 PR #40 第二十轮 Inline Major：普通缺口 [49,90]，稀疏 redo {from:1,end:100,events:2,
+  // seqs:[1,100]} 只承接坐标 1 和 100，并未承接 49..90。跳过目标不得凭端点包络吞掉它——
+  // 它必须独立保留为普通恢复目标，否则补齐日志后也不会自行重建。
+  const next = { redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }] };
+  retainOfflineTargets(next, [{ from: 49, end: 90, events: 42 }], 200, 150);
+  const kept = [next.offlineUncoveredHead, next.offlineUncoveredTail].filter(Boolean);
+  t.eq(kept.some((g) => Number(g.from) <= 49 && Number(g.end) >= 90), true, "普通缺口 [49,90] 保留为恢复目标，不被稀疏 redo 包络吞掉");
+};
+
+tests["retainOfflineTargets 稠密 redo 仍按包络跳过其覆盖的目标"] = (t) => {
+  // 对照：稠密 redo [1,10] events:10 完整覆盖目标 [1,10]，重做责任已承载，跳过成立。
+  const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
+  retainOfflineTargets(next, [{ from: 1, end: 10, events: 10 }], 200, 150);
+  t.eq(next.offlineUncoveredHead, undefined, "稠密 redo 覆盖的目标被跳过（不重复登记为缺口）");
+  t.eq(next.offlineUncoveredTail, undefined, "尾槽保持空");
+};
+
+tests["retainOfflineTargets 头槽占用时第二个不相邻早期缺口进尾槽"] = (t) => {
+  // 镜像 PR #40 第二十轮 Inline Major：redo [1,10]、头缺口 [40,80]、尾缺口 [200,250]，折痕终点 300、
+  // maxSeq=400，日志只在 301..400。扫描跳过前三个、折 301..400。写回清除头尾槽后保留跳过的目标：
+  // [40,80] 进头槽，[200,250] 与头槽不相邻——必须用空闲尾槽保存，不得静默丢弃（此前直接 continue）。
+  const next = { redoRanges: [{ from: 1, end: 10, events: 10 }] };
+  const targets = [
+    { from: 1, end: 10, events: 10 },
+    { from: 40, end: 80, events: 41 },
+    { from: 200, end: 250, events: 51 },
+  ];
+  retainOfflineTargets(next, targets, 400, 301);
+  t.eq(next.offlineUncoveredHead?.from, 40, "头缺口 [40,80] 进头槽");
+  t.eq(next.offlineUncoveredHead?.end, 80, "头缺口终点不变");
+  t.eq(next.offlineUncoveredTail?.from, 200, "第二个不相邻缺口 [200,250] 进空闲尾槽");
+  t.eq(next.offlineUncoveredTail?.end, 250, "尾槽缺口终点不变");
+};

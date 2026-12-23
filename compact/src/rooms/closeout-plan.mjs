@@ -133,7 +133,14 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
   if (fullyCoveredByRedo(next.offlineUncoveredTail)) delete next.offlineUncoveredTail;
   const accountedEnd = Math.max(coveredEnd, next.offlineUncoveredTail?.end ?? 0);
   for (const target of targets) {
-    if (keptRedo.some((r) => Number(r.from) <= Number(target.from) && Number(r.end) >= Number(target.end))) continue;
+    // ★ 架构复审（Major，镜像 PR #40 第二十轮）：跳过目标有两种正当理由——① 目标本身**就是**某条
+    //   重做区间（from/end 精确相等，重做责任由 redoRanges 承载，不得重复登记为缺口）；② 目标被某条
+    //   **稠密**重做区间完整覆盖（事件数 ≥ 坐标跨度，区间内每个坐标都已承接）。仅此二者成立。
+    //   端点包络（r.from<=t.from && r.end>=t.end）会被稀疏重做（如 {from:1,end:100,events:2,
+    //   seqs:[1,100]}）误用——它只承接坐标 1 和 100，并未承接中间的普通缺口（如 [49,90]）；稀疏
+    //   重做包络下的普通缺口必须独立保留，不得据此退出自动恢复。
+    if (fullyCoveredByRedo(target)
+      || keptRedo.some((r) => Number(r.from) === Number(target.from) && Number(r.end) === Number(target.end))) continue;
     // ★ 架构复审（Major，镜像 PR #40 第十九轮）：目标扫描会跳过无输入的目标、改折更晚的目标。
     //   早于本次折叠窗口起点（foldStart）的目标这次根本没被折——它不能因为 end ≤ coveredEnd 就被
     //   当作「已覆盖」跳过，那是数据丢失（被跳过的普通头缺口就此退出自动恢复）。把这类被跳过的
@@ -149,6 +156,12 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
         next.partial = true;
       } else if (Number(head.end) + 1 === tFrom) {
         next.offlineUncoveredHead = { from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents };
+        next.partial = true;
+      } else if (!next.offlineUncoveredTail) {
+        // ★ 架构复审（Major，镜像 PR #40 第二十轮）：头槽已占用且新缺口不与头槽相邻时，用空闲
+        //   尾槽保存第二个被跳过的缺口。此前这里直接 continue，第二个不相邻目标既不进尾槽也不
+        //   另行记录，成功提交后永久漏记（尾槽此时仍为空）。
+        next.offlineUncoveredTail = { from: tFrom, end: tEnd, events: tEvents };
         next.partial = true;
       }
       continue;
