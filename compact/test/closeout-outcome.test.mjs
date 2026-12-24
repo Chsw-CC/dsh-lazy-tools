@@ -397,3 +397,16 @@ tests["applyCloseoutOutcome 缺口内部截断仍停止推进（保护不回退�
   t.eq(out.offlineUncoveredHead?.events, 2, "只结清已提交的 2 个事件");
   t.eq(out.offlineUncoveredHead?.end, 60, "缺口终点保留");
 };
+
+tests["applyCloseoutOutcome 完整包含的覆盖段结清额外槽（第三十九轮 #6）"] = (t) => {
+  // CodeRabbit 第三十九轮（#6，closeout-plan.mjs:765）：gapCoveredClipped 曾跳过「完整包含缺口」
+  // 的覆盖段（cStart<gFrom || cEnd>gEnd），但这类段已折入缺口内全部消息、应放行结清；第三十二轮
+  // 的超扣担忧只适用于单侧超出缺口的「部分相交」段。头/尾槽的 gapCovered 按相交选段（:734）本就
+  // 放行完整包含段，额外槽与之对齐。缺口 [40,80]×2（稀疏），覆盖段 [1,100] 完整包含它。
+  const next = { offlineUncoveredExtra: [{ from: 40, end: 80, events: 2 }] };
+  const out = applyCloseoutOutcome(next, {
+    tier: "chunked", folded: 1, chunks: 1, remaining: [],
+    covered: [{ start: 1, end: 100 }],
+  }, null, 1000);
+  t.eq(out.offlineUncoveredExtra, undefined, "完整包含的覆盖段结清额外槽（无事件数也整体核销）");
+};

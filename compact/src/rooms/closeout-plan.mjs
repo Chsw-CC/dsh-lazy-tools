@@ -762,7 +762,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   超扣删除（额外缺口 {from:40,end:80,events:2} 消息在 40/80，段 {start:1,end:51,events:2}
           //   裁到 [40,51] 仍写 events:2 ⇒ advanceGap 删整段缺口、未覆盖的消息 80 失去恢复责任）。
           //   缺证据时跳过部分落入段、保留缺口余额；chunkedThrough 照常推进，下轮重建派生尾债。
-          if (cStart < gFrom || cEnd > gEnd) continue;
+          // ★ inline 复审（Minor，镜像 PR #42 第三十九轮发现 #6）：**完整包含缺口**的段（缺口整体
+          //   落在段内，cStart<=gFrom && cEnd>=gEnd）已折入缺口全部消息，应放行结清——第三十二轮
+          //   的超扣担忧只适用于单侧超出缺口的**部分相交**段，二者不同：前者的缺口被完全覆盖。
+          const containsGap = cStart <= gFrom && cEnd >= gEnd;
+          if (!containsGap && (cStart < gFrom || cEnd > gEnd)) continue;
           selected.push(chunk);
         }
         return selected;
