@@ -5818,33 +5818,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       });
       // 完整日志确认本段之后只有非消息事件时，这些步骤也已核实；短日志与裁剪输入不能这样推进。
       const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
-      // ★ inline 复审（Minor，镜像 PR #40 第三十轮）：额外槽结算也要用引擎已确认的核实边界——
-      //   折叠结果 coveredEnd 只到最后的可折消息，其后的步骤尾部由完整日志核实（uncoveredTail=0
-      //   ⇒ through 推进到 rangeEnd）。只按 coveredEnd 收缩会留下无法核销的步骤区间（窗口无消息、
-      //   非显式尾槽、进不了空尾核销分支，只会 empty-log）。完整落入核实边界的条目结清，
-      //   跨边界的保留边界之后的部分（resuming）。
-      {
-        const closeoutNow = candidate.closeout;
-        const rawExtra = closeoutNow.offlineUncoveredExtra;
-        if (rawExtra !== undefined && Number.isFinite(through) && through > 0) {
-          const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
-          const keptExtra = [];
-          for (const entry of extraList) {
-            if (!(entry?.events > 0)) continue;
-            const eFrom = Number(entry.from ?? entry.start);
-            const eEnd = Number(entry.end ?? entry.to);
-            if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd)) { keptExtra.push(entry); continue; }
-            if (eEnd <= through) continue;
-            if (eFrom <= through) {
-              keptExtra.push({ ...entry, from: through + 1, events: Math.max(1, eEnd - through), resuming: true });
-              continue;
-            }
-            keptExtra.push(entry);
-          }
-          if (keptExtra.length > 0) closeoutNow.offlineUncoveredExtra = Array.isArray(rawExtra) ? keptExtra : keptExtra[0];
-          else delete closeoutNow.offlineUncoveredExtra;
-        }
-      }
+      // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：移除基于 through（覆盖终点）的额外槽
+      //   对账——它与 applyOfflineFoldToGraph 的 coveredSeqs 精确结算冲突：工具预算跳过中间消息
+      //   时 coveredEnd 仍可抵达条目终点，本块会按坐标把 coveredSeqs 已保留余额的条目整条删除。
+      //   额外槽结算现以 coveredSeqs 逐消息证据为唯一权威；纯步骤尾条目会保留（安全方向，
+      //   宁可多扫不漏账）。
       // ★ foldStart=rangeStart：早于本次折叠窗口起点的目标是扫描跳过的（无输入），这次没折，
       //   retainOfflineTargets 必须独立保留它们，不得因 end ≤ through 当作已覆盖跳过。
       // ★ inline 复审（Minor，镜像 PR #40 第二十九轮）：后续目标成功折叠时也要**消费**已取得的

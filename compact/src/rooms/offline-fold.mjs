@@ -2383,25 +2383,30 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         //   ——entry.events 是可折消息条数，坐标跨度不是（{from:1,end:100,events:3} 的消息在
         //   1/50/100，覆盖 [1,50] 按跨度扣 50 会删掉仍欠的 seq 100）。有逐坐标证据时按消息数
         //   扣减并推进到最后一条已折消息之后；无证据时不按跨度扣减，原样保留（第三十一轮）。
+        // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：collectMessages 不排除已折消息，同一条
+        //   消息可能被重复折入（消息 1/30/60、每轮预算 1 条：折 1、折 30 后再折 30 ⇒ 余额扣到零
+        //   删槽，60 仍未折）。持久化已折坐标 foldedSeqs，**只扣本轮新折入**的消息；重复折入扣 0。
+        //   推进仍沿连续已折前缀（foldedAll 含往轮），不用最大已折序号越过内部未覆盖事件。
+        const prevFolded = Array.isArray(entry.foldedSeqs) ? entry.foldedSeqs : [];
         const foldedHere = coveredSeqs.filter((seq) => seq >= eFrom && seq <= eEnd);
-        if (foldedHere.length > 0) {
-          const remain = Math.max(0, Number(entry.events) - foldedHere.length);
+        const prevSet = new Set(prevFolded);
+        const newFolded = foldedHere.filter((seq) => !prevSet.has(seq));
+        const foldedAll = Array.from(new Set([...prevFolded, ...foldedHere]));
+        if (newFolded.length > 0) {
+          const remain = Math.max(0, Number(entry.events) - newFolded.length);
           if (remain <= 0) continue;
-          // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：coveredSeqs 不保证连续（工具预算会跳过
-          //   中间消息），不能用最大已折序号越过内部未覆盖事件——那样会把仍欠的中间消息连带删除。
-          //   只沿**连续的已折前缀**推进，停在第一个无已折消息的坐标（内部缺口或未覆盖消息）。
-          //   若整个坐标范围都已折但 remain>0，说明有无法定位的未覆盖消息——保守保留原条目，不删除。
-          const foldedSet = new Set(foldedHere);
+          const allSet = new Set(foldedAll);
           let cursor = eFrom;
-          while (cursor <= eEnd && foldedSet.has(cursor)) cursor += 1;
+          while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
           if (cursor > eEnd) {
-            kept.push({ ...entry });
+            kept.push({ ...entry, foldedSeqs: foldedAll });
             continue;
           }
           eFrom = cursor;
           entry.events = remain;
           advanced = true;
         }
+        entry.foldedSeqs = foldedAll;
         // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：推进后的额外缺口**完整落入**新尾缺口区间
         //   时，尾槽已承担该责任，删除条目避免同一消息重复计债。部分重叠时保留两者（估计偏大但不
         //   阻断补折；无剩余消息坐标证据，不能安全拆分）。

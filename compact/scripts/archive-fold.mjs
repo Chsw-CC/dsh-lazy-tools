@@ -235,7 +235,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const events = readSessionEvents(logFile);
     // ★ C522：**有前段缺口就从缺口开始**（C519 把缺口计成欠账，脚本这边也要认，否则永远"没有欠账区间"）
     const rangeStart0 = debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.from) : debt.lastFoldSeq === null ? 1 : debt.lastFoldSeq + 1;
-    const rangeEnd = debt.maxSeq;
+    // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：extra-only 会话（只有第三槽位、无头/尾缺口）
+  //   的 debt.gap 此前是 {from:1,events:0} 占位，脚本拿 debt.gap.from 当起点、maxSeq 当终点会把
+  //   缺口之外的已折历史重送模型。现在 debt 带 extraGapRange，按真实缺口包络处理。
+  const rangeEnd = debt.extraGapOnly && debt.extraGapRange && Number.isFinite(Number(debt.extraGapRange.end))
+    ? Number(debt.extraGapRange.end)
+    : debt.maxSeq;
     // ★ C493：`--chunks N` 分段覆盖（**从头往后**），默认 1 段 = 只压尾部（与 C491 行为一致）
     const maxChunks = Math.max(1, Number(get("chunks", 1)) || 1);
     console.log(`== ${dir.slice(0, 16)} ==`);

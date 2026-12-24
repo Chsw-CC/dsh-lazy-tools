@@ -793,8 +793,14 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   沿用 advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝。
           const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
           if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+          // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：额外槽只计**完整包含**在缺口内的
+          //   已提交段——部分相交的段按整段 r.events 扣减会超扣（段 [1,50]×2 与额外缺口
+          //   [40,80]×2 只相交 [40,50] 却扣 2 ⇒ newEvents=0 删整条缺口，消息 80 只由剩余 redo
+          //   承担而自动补折用 ignoreRedo 不恢复）。头/尾槽的相交扣减语义不同，维持原状。
           const overlaps = committedRanges
-            .filter((r) => r.end >= gFrom && r.start <= gEnd)
+            .filter((r) => (key === "offlineUncoveredExtra"
+              ? r.start >= gFrom && r.end <= gEnd
+              : r.end >= gFrom && r.start <= gEnd))
             .sort((a, b) => a.start - b.start);
           if (overlaps.length === 0) continue;
           // ★ 架构复审（major，镜像 PR #39 第十六轮）：重叠段必须从缺口**起点**起就有着落才
