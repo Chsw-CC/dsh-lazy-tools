@@ -263,3 +263,29 @@ tests["archive-fold 按目录名精确解析日志并拒外来会话头（第三
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["archive-fold 日志候选逐个校验：跳过无效首份选有效副本（第四十轮 #4）"] = async (t) => {
+  const m = await import("../scripts/archive-fold.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-cand-"));
+  const writeLog = (fileName, headerEvent, messages) => {
+    const dir = nodePath.join(home, "sessions", "workspace", "session-cand123");
+    nodeFs.mkdirSync(dir, { recursive: true });
+    const events = [headerEvent, ...messages];
+    const file = nodePath.join(dir, fileName);
+    nodeFs.writeFileSync(file, nodeZlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join("\n") + "\n")));
+    return file;
+  };
+  try {
+    // 同目录两份副本：标准名 session.v4.jsonl.zstd 会话头绑定别的会话（无效），session.backup.zstd 有效。
+    // 标准日志名排序优先 ⇒ 无效副本在前；旧实现只校验第一份就放弃，新实现跳过它选有效副本。
+    const bad = writeLog("session.v4.jsonl.zstd", { type: "session", id: "other-session" }, [u("bad")]);
+    const good = writeLog("session.backup.zstd", { type: "session", id: "cand123" }, [u("good")]);
+    const resolved = m.resolveSessionLogFile(home, "cand123");
+    t.eq(resolved, good, "跳过无效首份，选通过身份校验的有效副本");
+    t.eq(resolved === bad, false, "不选会话头绑定其他会话的副本");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

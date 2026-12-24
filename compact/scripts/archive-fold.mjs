@@ -29,7 +29,7 @@ import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { applyOfflineFoldToGraph, estimateTokens, foldBudgetFor } from "../src/rooms/offline-fold.mjs";
 import { COLD_INPUT_PER_MTOK, OUTPUT_PER_MTOK, PEAK_MULTIPLIER, SUMMARY_OUTPUT_TOKENS } from "./backfill-plan.mjs";
 import { measureFoldQuality } from "../src/rooms/fold-quality.mjs";
-import { findSessionLogExact, sessionLogMatchesId } from "../src/rooms/zstd-log.mjs";
+import { findSessionLogExactCandidates, sessionLogMatchesId } from "../src/rooms/zstd-log.mjs";
 
 // ★ C490：默认用 `deepseek-flash`，**不用** `group/...`。
 //   真机实测（2026-11-03）：`group/deepseek-v4.1-flash1017` 被路由到 wps-lingxi 上游，
@@ -95,11 +95,20 @@ export function readSessionEvents(logFile) {
 /**
  * ★ CodeRabbit 第三十九轮（#1）：脚本旧 findLogFile 用路径子串匹配（p.includes(sessionDirName)）：
  * 若另一个会话的目录名恰好包含目标 id 作子串，会先被匹配到，--write 会把别的会话内容发往端点。
- * 对齐引擎补折路径，改按会话目录名精确匹配（findSessionLogExact：目录名索引、标准日志名优先，
- * 不再把 sessions 路径里恰巧包含 id 的别的日志认进来）。
+ * 对齐引擎补折路径，改按会话目录名精确匹配（findSessionLogExactCandidates：目录名索引、标准日志名
+ * 优先，不再把 sessions 路径里恰巧包含 id 的别的日志认进来）。
+ * ★ CodeRabbit 第四十轮（#4）：精确目录可能列出多个候选（同会话多份副本）。旧实现只取排序后第一份
+ * 再校验头——第一份头不匹配/正文为空时不会试下一份，操作者失去本来有效的副本。现逐个候选校验
+ * 身份（logEventsTrusted）与可读性，返回第一份通过的；仍不做不安全的路径子串匹配。
  */
 export function resolveSessionLogFile(home, sessionDirName) {
-  return findSessionLogExact(home, sessionDirName);
+  for (const file of findSessionLogExactCandidates(home, sessionDirName)) {
+    const events = readSessionEvents(file);
+    if (events.length === 0) continue;
+    if (!logEventsTrusted(events, sessionDirName)) continue;
+    return file;
+  }
+  return null;
 }
 
 /**
