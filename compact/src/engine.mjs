@@ -5277,9 +5277,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           //   缺口终点；resume / 无 gapEnd / redo 首目标维持原逻辑。
           const targetIsGap = debt.gap != null && Number(target.from) === Number(debt.gap.from)
             && Number(target.end) === Number(debt.gap.end);
+          // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：额外缺口目标的窗口钳到自身终点——
+          //   extra-only 会话 debt.gap 即额外缺口，targetIsGap 为真时旧逻辑扩到 Infinity⇒maxSeq，
+          //   已折历史重送模型。gapSource==="extra" 时一律按 target.end 钳（小缺口入队资格保留）。
           let rangeEndRaw = Math.min(
             debt.maxSeq,
-            resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : (targetIsGap ? Infinity : target.end),
+            resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : (targetIsGap && debt.gapSource !== "extra" ? Infinity : target.end),
             checkingTail ? gapEnd : Infinity,
           );
           if (headOnlySubThreshold && Number.isFinite(gapEnd) && gapEnd > 0) rangeEndRaw = Math.min(rangeEndRaw, gapEnd);

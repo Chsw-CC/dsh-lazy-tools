@@ -2416,6 +2416,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       }
       if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
       else delete closeout.offlineUncoveredExtra;
+      // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：保留额外槽条目时标记 partial——否则
+      //   closeout.partial 与额外槽余额不一致（closeoutSettles 只读 partial），且 retainOfflineTargets
+      //   对无 partial 的状态会删除 chunkedThrough，续折游标丢失。
+      if (kept.length > 0) closeout.partial = true;
     }
   }
   // 截断区间与未覆盖头/尾可能是不同区间：用独立的 redoRanges 保留每个截断区间的重做责任，

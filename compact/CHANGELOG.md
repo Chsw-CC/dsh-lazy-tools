@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C751 | GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性 |
 | C750 | GOkifu 第三十三轮审查修复：精确消息证据为唯一权威、重复折入去重与 extra-only 真实区间 |
 | C749 | GOkifu 第三十二轮审查修复：coveredSeqs 绑定修正、连续前缀推进、完整包含结算与子区间归并 |
 | C748 | GOkifu 第三十一轮审查修复：单段截断不核销、首窗按目标钳制、消息数扣减与证据归属跳过 |
@@ -678,6 +679,12 @@
 # 更新记录
 
 ## 未发布
+
+### C751 · GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性
+
+- **额外缺口单点入集**：extra-only 会话的 debt.gap 指向第一个实际额外缺口而非统计包络——包络 [10,150] 会让 closeoutTargets 的目标并集覆盖缺口间已折空洞 [61,99]，引擎据此把已折历史重送模型；其他独立区间继续由额外槽列表逐个传递。debt 新增 gapSource:"extra" 标记。
+- **额外缺口窗口钳制**：gapSource==="extra" 时首窗口一律钳到目标自身终点——旧逻辑 targetIsGap 为真时扩到 maxSeq，已折的 51..200 重送模型；小缺口的入队资格保留。
+- **partial 一致性**：写回保留额外槽条目时标记 closeout.partial=true——否则 partial 与额外槽余额不一致（closeoutSettles 只读 partial），且 retainOfflineTargets 对无 partial 状态删除 chunkedThrough 丢失续折游标。
 
 ### C750 · GOkifu 第三十三轮审查修复：精确消息证据为唯一权威、重复折入去重与 extra-only 真实区间
 

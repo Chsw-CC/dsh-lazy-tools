@@ -185,6 +185,10 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   //   直接拿 debt.gap.from 当起点、maxSeq 当终点，会把缺口之外的已折历史重送模型。
   let extraGapMinFrom = Infinity;
   let extraGapMaxEnd = -Infinity;
+  // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：debt.gap 指向**第一个实际额外缺口**而非统计
+  //   包络——包络 [10,150] 会让 closeoutTargets 的目标并集覆盖缺口之间的已折空洞 [61,99]，引擎
+  //   据此选消息把已折历史重送模型。其他独立区间继续由额外槽列表逐个传递。
+  let firstExtraGap = null;
   for (const extraInfo of extraSlots) {
     const events = Math.max(0, Number(extraInfo?.events ?? 0));
     if (events <= 0) continue;
@@ -195,6 +199,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
       explicitExtraGap = true;
       extraGapMinFrom = Math.min(extraGapMinFrom, start);
       extraGapMaxEnd = Math.max(extraGapMaxEnd, end);
+      if (firstExtraGap === null) firstExtraGap = { from: start, end, events };
     }
   }
   const extraOnly = explicitExtraGap && headGapEvents <= 0 && !explicitTailGap;
@@ -209,13 +214,13 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
     .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
   const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
-  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : (extraOnly ? extraGapEvents : 0);
+  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : (extraOnly && firstExtraGap ? firstExtraGap.events : 0);
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
-    : explicitTailGap ? tailStart : (extraOnly ? extraGapMinFrom : 1);
+    : explicitTailGap ? tailStart : (extraOnly && firstExtraGap ? firstExtraGap.from : 1);
   const gapEnd = headGapEvents > 0
     ? Number(gapHead.end ?? gapHead.to)
-    : explicitTailGap ? tailEnd : (extraOnly ? extraGapMaxEnd : NaN);
+    : explicitTailGap ? tailEnd : (extraOnly && firstExtraGap ? firstExtraGap.end : NaN);
   const hasGap = headGapEvents > 0 || explicitTailGap || explicitExtraGap;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
@@ -252,7 +257,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(extraOnly ? { extraGapOnly: true, extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
+    ...(extraOnly ? { extraGapOnly: true, gapSource: "extra", extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
     ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
     due,
     ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
