@@ -264,6 +264,27 @@ tests["advanceGap 缺事件数时不按坐标跨度核销稀疏额外槽（部�
   t.eq(entry?.events, 3, "余额保留（消息 100 仍欠，无逐坐标证据不扣减）");
 };
 
+tests["advanceGap 完整包含缺口的无事件成功段整体核销稀疏额外槽"] = (t) => {
+  // CodeRabbit 第三十八轮（closeout-plan.mjs:505）：Finding 2 的稀疏守卫曾太保守——完整包含缺口
+  // （chunk.start<=from && chunk.end>=originalEnd）的无事件成功段已折过缺口内全部坐标，应整体结清。
+  const next = { offlineUncoveredExtra: [{ from: 10, end: 100, events: 3 }] };
+  advanceGap(next, "offlineUncoveredExtra", [{ start: 10, end: 100 }], false);
+  t.ok(next.offlineUncoveredExtra === undefined, "完整包含的无事件段整体核销稀疏缺口");
+};
+
+tests["advanceGap 前缀推进保留额外槽 foldedSeqs（不丢已折坐标证据）"] = (t) => {
+  // CodeRabbit 第三十八轮（closeout-plan.mjs:535，镜像 CLI 审查 Finding 1）：稀疏额外槽带 foldedSeqs，
+  // 在线前缀推进后重建条目必须保留 foldedSeqs，否则下一轮离线补折不再排除已折消息、重复送模型。
+  const next = { offlineUncoveredExtra: [{ from: 10, end: 100, events: 3, foldedSeqs: [10, 50] }] };
+  // 带 events 的覆盖段触发前缀推进（重建分支），foldedSeqs 必须保留。
+  advanceGap(next, "offlineUncoveredExtra", [{ start: 10, end: 50, events: 2 }], false);
+  const e = next.offlineUncoveredExtra;
+  const entry = Array.isArray(e) ? e[0] : e;
+  t.ok(entry !== undefined, "部分覆盖（带 events）推进后条目保留");
+  t.ok(Array.isArray(entry?.foldedSeqs) && entry.foldedSeqs.includes(10) && entry.foldedSeqs.includes(50),
+    "重建条目保留 foldedSeqs 已折坐标");
+};
+
 tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90]"] = (t) => {
   // 镜像 PR #40 第二十轮 Inline Major：普通缺口 [49,90]，稀疏 redo {from:1,end:100,events:2,
   // seqs:[1,100]} 只承接坐标 1 和 100，并未承接 49..90。跳过目标不得凭端点包络吞掉它——

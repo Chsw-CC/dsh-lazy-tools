@@ -480,6 +480,13 @@ export function advanceGap(next, key, covered, complete) {
   // 仅当覆盖区间自带真实 events 计数时才启用该推断：无 events 的普通覆盖不允许把单个尾段当整段前缀
   // （unverified finding：{from:10,end:60,events:6} 只覆盖 [50,60] 时不得清空整个缺口）。
   const sparseGap = events < end - from + 1;
+  // ★ inline 复审（Minor，镜像 PR #41 第三十八轮）：完整包含缺口的成功覆盖已折过缺口内全部坐标，
+  //   无需事件计数即可整体结清（Finding 2 的稀疏守卫只该拦部分相交的无证据段，不该拦完整包含）。
+  if (sparseGap && chunks.some((chunk) => chunk.start <= from && chunk.end >= originalEnd
+    && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
+    delete next[key];
+    return;
+  }
   // ★ inline 复审（架构，镜像 PR #39）：前缀推断需要**计划前缀证据**——gap.resuming 标记
   //   （分段推进痕迹）或段与 cursor 坐标衔接。孤立落在缺口中部/末端的段（如 redo/尾债目标，
   //   原始缺口无 resuming）不是计划前缀，当前缀扣会让 cursor 越过缺口终点而误删整条缺口；
@@ -532,7 +539,7 @@ export function advanceGap(next, key, covered, complete) {
   }
   if (touched || cursor > from || end < originalEnd) {
     if (events <= 0 || cursor > end) delete next[key];
-    else next[key] = { from: cursor, end, events: Math.max(1, events), resuming: true };
+    else next[key] = { ...gap, from: cursor, end, events: Math.max(1, events), resuming: true };
   }
 }
 
