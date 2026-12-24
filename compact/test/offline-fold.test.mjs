@@ -957,3 +957,25 @@ tests["C750 额外槽收缩读 result.coveredSeqs 且不越过内部未覆盖事
   const entry2 = Array.isArray(e2) ? e2[0] : e2;
   t.eq(entry2?.events, 1, "余额 = 3 − 2");
 };
+
+tests["C751 额外槽 foldedSeqs 去重：重复折入同一消息不重复抵扣"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 镜像 PR #40 第三十三轮：collectMessages 不排除已折消息，同一条消息可能被重复折入。
+  // 消息 1/30/60、每轮预算 1 条：折 1、折 30 后再折 30 ⇒ 旧实现余额扣到零删槽，60 仍未折。
+  // foldedSeqs 持久化后只扣本轮新折入的消息，重复折入扣 0。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 60, events: 3 }] } };
+  const fold = (seqs) => m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 60, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: Math.min(...seqs), coveredEnd: Math.max(...seqs), coveredSeqs: seqs, uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 60, now: 1 });
+  const entryOf = () => { const e = g.closeout.offlineUncoveredExtra; return Array.isArray(e) ? e[0] : e; };
+  fold([1]);
+  t.eq(entryOf()?.events, 2, "折 1 后余额 2");
+  fold([30]);
+  t.eq(entryOf()?.events, 1, "折 30 后余额 1");
+  fold([30]);
+  t.ok(g.closeout.offlineUncoveredExtra !== undefined, "重复折 30 不删槽（60 仍未折）");
+  t.eq(entryOf()?.events, 1, "重复折 30 不重复抵扣");
+  fold([60]);
+  t.eq(g.closeout.offlineUncoveredExtra, undefined, "折 60 后全部结清删槽");
+};
