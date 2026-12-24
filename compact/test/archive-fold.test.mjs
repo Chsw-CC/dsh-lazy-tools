@@ -312,3 +312,59 @@ tests["foldSendBound 头缺口会话夹到头缺口终点（第四十轮 #3）"]
   t.eq(zeroHead.end, 100, "头缺口 events=0 占位不夹取");
   t.eq(zeroHead.clamp, false, "头缺口 events=0 不夹取");
 };
+
+tests["archive-fold 写回基线后清除已重放的增量（第四十轮 #5）"] = async (t) => {
+  const { main: archiveMain } = await import("../scripts/archive-fold.mjs");
+  const { encodeDeltaFrame, sha } = await import("../src/rooms/kifu-model.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const sid = "r40-delta-clear";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      choices: [{ message: { content: "## 目标\n- fixture\n\n## 已建立事实\n- 完成" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+      model: "fixture-model",
+    }),
+  });
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-delta-"));
+  const originalLog = console.log;
+  try {
+    const graphDir = nodePath.join(home, "chess-context", "sessions", sid);
+    nodeFs.mkdirSync(graphDir, { recursive: true });
+    const graphFile = nodePath.join(graphDir, "graph.json");
+    const graphText = JSON.stringify({
+      version: 1,
+      sessionId: sid,
+      rootUserNodeIds: ["n1"],
+      nodes: {
+        n1: { id: "n1", kind: "user", seq: 1, text: "fixture", constraints: [], ts: 1 },
+        n2: { id: "n2", kind: "agent", seq: 3, text: "末", ts: 1 },
+      },
+      edges: {}, order: ["n1", "n2"], stateIndex: {}, foldMarks: [], updatedAt: 1,
+    });
+    nodeFs.writeFileSync(graphFile, graphText, "utf8");
+    // 有效空操作增量（baseHash 与基线匹配）——模拟「可正常重放的非空增量」。
+    const deltaFile = `${graphFile}.delta.jsonl`;
+    nodeFs.writeFileSync(deltaFile, encodeDeltaFrame(sha(graphText).slice(0, 16), { v: 1, nodes: {}, edges: {}, scalars: {} }), "utf8");
+    t.ok(nodeFs.existsSync(deltaFile), "前置：增量存在");
+    const logDir = nodePath.join(home, "sessions", "workspace", `session-${sid}`);
+    nodeFs.mkdirSync(logDir, { recursive: true });
+    const events = [u("第一条"), a("回答"), u("最后一条")].map((event, i) => ({ ...event, seq: i + 1 }));
+    const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+    nodeFs.writeFileSync(logFile, nodeZlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`)));
+    const stamp = (Date.now() - 600_000) / 1000; // 旧日志：不触发活会话守卫
+    nodeFs.utimesSync(logFile, stamp, stamp);
+    console.log = () => {};
+    const code = await archiveMain(["--session", sid, "--write"], { DSH_HOME: home, MAGPIE_BASE_URL: "http://fixture.invalid/v1" });
+    console.log = originalLog;
+    t.eq(code, 0, "脚本退出 0");
+    t.eq(nodeFs.existsSync(deltaFile), false, "已重放的增量在写回基线后被清除（不再留下绑定旧基线的残帧）");
+  } finally {
+    console.log = originalLog;
+    globalThis.fetch = realFetch;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

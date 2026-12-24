@@ -248,7 +248,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   for (const dir of targets.slice(0, limit)) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
-    const { graph } = loadSessionGraph(graphFile);
+    const { graph, deltaError } = loadSessionGraph(graphFile);
     const debt = debtOfGraph(graph);
     const logFile = resolveSessionLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
@@ -444,6 +444,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     );
     void applied;
     fs.writeFileSync(graphFile, JSON.stringify(graph, null, 1), "utf8");
+    // ★ CodeRabbit 第四十轮（#5）：旧增量已随 loadSessionGraph 完整重放进新基线，必须同批清除——
+    //   否则绑定旧基线哈希的残帧会被下一次只读降级检查当成「尾部残帧」拒绝（graph-audit C188：
+    //   改写基线让 delta 帧 base 哈希失效 ⇒ 整份增量再也回放不了）。deltaError（增量无法回放）时
+    //   不清，避免误删尚未回放、仍需人工恢复的增量。协议写序：先基线后清增量（旧帧靠 baseHash 整体忽略）。
+    if (!deltaError) {
+      const deltaFile = `${graphFile}.delta.jsonl`;
+      try {
+        if (fs.existsSync(deltaFile) && fs.statSync(deltaFile).size > 0) fs.rmSync(deltaFile, { force: true });
+      } catch { /* 清除失败不阻断写回主流程；下一次只读检查会提示 */ }
+    }
     console.log(`  ✓ [${chunkNo}/${maxChunks}] 已写回：段 ${start}-${end} · 摘要 ${text.length} 字符 · ${ms}ms · usage=${JSON.stringify(result.usage)}`);
     // 下一段从这段的末尾继续（分段模式）；单段模式到此为止
     cursor = end + 1;
