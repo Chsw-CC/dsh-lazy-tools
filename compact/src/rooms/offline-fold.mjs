@@ -1885,12 +1885,14 @@ export async function runOfflineFold({
   //   判据与 `collectMessages` **同源**（C481：`tool/result` 不进折叠输入 ⇒ 它也不算可折事件）。
   //   注意 `coverageOf` 的 uncovered 是**死值**（生产只用它的 start/end），所以必须在这里改。
   //   只算一次再复用：每段折完都要跑这两行，重复收集全量消息是纯浪费（子代理实测指出）。
-  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
+  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
 /** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */
-export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }) {
-  const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart }).messages;
+export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs = null }) {
+  // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：头尾债务计算排除已折消息——否则已在额外槽
+  //   foldedSeqs 中的消息仍被计为头部或尾部债务，写回生成新的 offlineUncoveredHead/Tail 缺口。
+  const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart, excludeSeqs }).messages;
   const foldableSeqs = [];
   for (const m of foldable) {
     const s = Number(m?.seq);

@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C753 | GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算 |
 | C752 | GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿） |
 | C751 | GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性 |
 | C750 | GOkifu 第三十三轮审查修复：精确消息证据为唯一权威、重复折入去重与 extra-only 真实区间 |
@@ -680,6 +681,14 @@
 # 更新记录
 
 ## 未发布
+
+### C753 · GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算
+
+- **预选排除**：候选预选的 collectMessages 传入 excludeSeqs——只含已折消息的候选不再被判「有输入」提前停止搜索（实际折叠阶段排除后输入为空、回退路径无 toSeq 上界会引入窗口外消息）。
+- **合并保留 foldedSeqs**：目标合并时保留普通缺口的 foldedSeqs（redo 责任坐标不并入，与 redo 重叠的坐标可能仍需重折）——extra-only 会话 debt.gap 与额外槽同区间目标合并不再丢失排除信息。
+- **头尾债务排除**：uncoveredFoldable 接受并传 excludeSeqs——已在额外槽 foldedSeqs 中的消息不再被计为头部或尾部债务（写回不再生成新的 offlineUncoveredHead/Tail 缺口）。
+
+两条架构发现（archive-fold 脚本的发送边界与 finish 转交）属手动恢复脚本的既有限制，留待后续。
 
 ### C752 · GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿）
 

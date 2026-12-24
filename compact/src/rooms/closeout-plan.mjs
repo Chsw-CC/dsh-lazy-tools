@@ -137,6 +137,13 @@ export function closeoutTargets(debt, closeout) {
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
     prev.end = Math.max(prev.end, range.end);
+    // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：合并保留普通缺口的 foldedSeqs——extra-only
+    //   会话 debt.gap 先生成不带排除集的目标、额外槽随后生成同区间带 foldedSeqs 的目标，合并若
+    //   丢失排除信息，引擎无法排除已折消息、重复折叠。redo 责任坐标不并入排除集（与 redo 重叠
+    //   的坐标可能仍需重折），故仅非 redo 区间合并其 foldedSeqs。
+    if (!rangeRedo && Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
+      prev.foldedSeqs = [...new Set([...(Array.isArray(prev.foldedSeqs) ? prev.foldedSeqs : []), ...range.foldedSeqs])];
+    }
     if (normalParts) {
       // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：普通责任子区间写回前归并重叠段——混合合并
       //   （重做 R=[40,60] + 尾 T=[50,80] + 派生 D=[50,100]）会让 normalParts 出现重叠的 [T,D]，

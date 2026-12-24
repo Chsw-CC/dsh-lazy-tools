@@ -5400,11 +5400,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // 直接收工，错过另一个真正含该区间消息的候选。
           // 先用区间无关摘要做否性预筛：没有任何消息落在欠账区间 ⇒ 预算选取必为空，跳过。
           const anyMessageInRange = summaryHit.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：预选也要排除已折消息——否则只含
+          //   已折消息的候选被判「有输入」提前停止搜索，实际折叠阶段排除后输入为空，回退路径
+          //   又没有 toSeq 上界，窗口外消息可能进入模型。
+          const preExclude = Array.isArray(target?.foldedSeqs) && target.foldedSeqs.length > 0 ? target.foldedSeqs : null;
           const provisional = anyMessageInRange
             ? collectMessages(attemptEvents, {
               maxChars: Number(this.chess.offlineMaxChars) || 60_000,
               fromSeq: rangeStart,
               toSeq: rangeEnd,
+              excludeSeqs: preExclude,
             }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq))
             : [];
           // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
