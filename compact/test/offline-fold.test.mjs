@@ -958,6 +958,24 @@ tests["C750 额外槽收缩读 result.coveredSeqs 且不越过内部未覆盖事
   t.eq(entry2?.events, 1, "余额 = 3 − 2");
 };
 
+tests["C754 离线折叠返回 partial 与图状态一致：窗口外额外槽保留即未完成"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // CodeRabbit 第三十八轮（offline-fold.mjs:2440/2558）：窗口外额外槽条目被保留（kept>0）时
+  // graphRef.closeout.partial 置 true（2440），但返回值只看局部 partial（uncoveredHead/Tail/
+  // remainingGap）与 redoRanges——无 redo 时返回 partial:false，与图状态不一致。返回值须纳入
+  // graphRef.closeout.partial，确保调用方据返回值判断「是否还有欠账」时与图一致。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 100, events: 3 }] },
+  };
+  const out = m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 50, coveredSeqs: [1, 50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  t.eq(g.closeout.partial, true, "图状态：窗口外额外槽保留 ⇒ partial:true");
+  t.eq(out.partial, true, "返回值 partial 应为 true（与图状态一致，无 redo 也不例外）");
+};
+
 tests["C751 额外槽 foldedSeqs 去重：重复折入同一消息不重复抵扣"] = async (t) => {
   const m = await import("../src/rooms/offline-fold.mjs");
   // 镜像 PR #40 第三十三轮：collectMessages 不排除已折消息，同一条消息可能被重复折入。

@@ -2555,7 +2555,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     graphRef.closeout.partial = true;
   }
   return {
-    marksAdded: chunks.length, partial: partial || redoRanges.length > 0,
+    marksAdded: chunks.length, partial: partial || redoRanges.length > 0 || graphRef.closeout.partial === true,
     ...(pending.length ? { pendingUsage: Promise.all(pending).then(receipts => receipts.filter(Boolean)) } : {}),
   };
 }
