@@ -2364,6 +2364,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     const rawExtra = closeout.offlineUncoveredExtra;
     if (rawExtra !== undefined) {
       const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
+      // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：从 result 读取已折消息序号——上一轮误读
+      //   只在 gather 作用域声明的 coveredSeqs，额外槽条目有效时抛 ReferenceError 中止写回（引擎
+      //   零产出、原欠账保留，是 arch1/arch3「写回分支抛错」的根因）。runOfflineFold 已返回该字段。
+      const coveredSeqs = Array.isArray(result?.coveredSeqs) ? result.coveredSeqs : [];
       const tail = closeout.offlineUncoveredTail;
       const tailFrom = Number(tail?.from ?? tail?.start);
       const tailEnd = Number(tail?.end ?? tail?.to);
@@ -2383,12 +2387,26 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         if (foldedHere.length > 0) {
           const remain = Math.max(0, Number(entry.events) - foldedHere.length);
           if (remain <= 0) continue;
-          eFrom = Math.max(...foldedHere) + 1;
-          if (eFrom > eEnd) continue;
+          // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：coveredSeqs 不保证连续（工具预算会跳过
+          //   中间消息），不能用最大已折序号越过内部未覆盖事件——那样会把仍欠的中间消息连带删除。
+          //   只沿**连续的已折前缀**推进，停在第一个无已折消息的坐标（内部缺口或未覆盖消息）。
+          //   若整个坐标范围都已折但 remain>0，说明有无法定位的未覆盖消息——保守保留原条目，不删除。
+          const foldedSet = new Set(foldedHere);
+          let cursor = eFrom;
+          while (cursor <= eEnd && foldedSet.has(cursor)) cursor += 1;
+          if (cursor > eEnd) {
+            kept.push({ ...entry });
+            continue;
+          }
+          eFrom = cursor;
           entry.events = remain;
           advanced = true;
         }
-        if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd) && eFrom === tailFrom && eEnd === tailEnd) continue;
+        // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：推进后的额外缺口**完整落入**新尾缺口区间
+        //   时，尾槽已承担该责任，删除条目避免同一消息重复计债。部分重叠时保留两者（估计偏大但不
+        //   阻断补折；无剩余消息坐标证据，不能安全拆分）。
+        if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd)
+          && eFrom >= tailFrom && eEnd <= tailEnd) continue;
         kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) });
       }
       if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];

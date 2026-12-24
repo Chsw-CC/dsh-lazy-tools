@@ -134,7 +134,28 @@ export function closeoutTargets(debt, closeout) {
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
     prev.end = Math.max(prev.end, range.end);
-    if (normalParts) prev.normalParts = normalParts;
+    if (normalParts) {
+      // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：普通责任子区间写回前归并重叠段——混合合并
+      //   （重做 R=[40,60] + 尾 T=[50,80] + 派生 D=[50,100]）会让 normalParts 出现重叠的 [T,D]，
+      //   retainOfflineTargets 逐段展开时重复登记。按 from 排序后合并相交/相邻段。
+      const parts = [...normalParts].sort((a, b) => Number(a.from) - Number(b.from));
+      const mergedParts = [];
+      for (const part of parts) {
+        const pFrom = Number(part.from);
+        const pEnd = Number(part.end);
+        const pEvents = Number(part.events) || 0;
+        const last = mergedParts.at(-1);
+        if (last && pFrom <= Number(last.end)) {
+          const lEnd = Number(last.end);
+          const overlapSpan = Math.min(lEnd, pEnd) - Math.max(Number(last.from), pFrom) + 1;
+          last.end = Math.max(lEnd, pEnd);
+          last.events = Math.max(Number(last.events) || 0, pEvents, (Number(last.events) || 0) + pEvents - Math.max(0, overlapSpan));
+        } else {
+          mergedParts.push({ from: part.from, end: part.end, events: part.events });
+        }
+      }
+      prev.normalParts = mergedParts;
+    }
     // 合并取「与」：只有全部被并区间都承担纯手动重做责任，合并目标才保留 pureRedo；否则删除，
     // 让普通缺口（含落入稀疏 redo 包络者）回到无标记形状，写回方不会把它当纯 redo 跳过。
     if (!(prevRedo && rangeRedo)) delete prev.pureRedo;
@@ -709,21 +730,13 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd < cStart) continue;
           if (cEnd < gFrom || cStart > gEnd) continue;
           if (chunk && chunk.truncated === true) break;
-          const clipStart = Math.max(cStart, gFrom);
-          const clipEnd = Math.min(cEnd, gEnd);
-          const clipSpan = clipEnd - clipStart + 1;
-          // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：段只部分落入额外缺口时，min(events,
-          //   clipSpan) 只反映坐标跨度、不反映交集中的真实消息数——稀疏缺口（[40,80]×2 与
-          //   [1,51]×32 交出 12）会被 advanceGap 的前缀分支整段扣掉，缺口失去显式入队属性。
-          //   缺少逐坐标事件证据时跳过该段、保留缺口余额，不做跨度推算。
-          const chunkEvents = Number(chunk.events);
-          if (Number.isFinite(chunkEvents) && chunkEvents > clipSpan) continue;
-          selected.push({
-            ...chunk,
-            start: clipStart,
-            end: clipEnd,
-            events: Number.isFinite(chunkEvents) ? chunkEvents : clipSpan,
-          });
+          // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：只结算**完整包含**在缺口内的段。部分
+          //   落入的段其事件数覆盖缺口外坐标（交集中的消息数无逐坐标证据可知），结算它会把缺口
+          //   超扣删除（额外缺口 {from:40,end:80,events:2} 消息在 40/80，段 {start:1,end:51,events:2}
+          //   裁到 [40,51] 仍写 events:2 ⇒ advanceGap 删整段缺口、未覆盖的消息 80 失去恢复责任）。
+          //   缺证据时跳过部分落入段、保留缺口余额；chunkedThrough 照常推进，下轮重建派生尾债。
+          if (cStart < gFrom || cEnd > gEnd) continue;
+          selected.push(chunk);
         }
         return selected;
       };
