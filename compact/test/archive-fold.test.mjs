@@ -368,3 +368,57 @@ tests["archive-fold 写回基线后清除已重放的增量（第四十轮 #5）
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["archive-fold extra-only 按缺口成员资格过滤，缺口间已折内容不发送（第四十轮 #2）"] = async (t) => {
+  const { main: archiveMain } = await import("../scripts/archive-fold.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const sid = "r40-gap-member";
+  let capturedBody = null;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = typeof opts?.body === "string" ? opts.body : "";
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: "## 目标\n- fixture\n\n## 已建立事实\n- 完成" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+        model: "fixture-model",
+      }),
+    };
+  };
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-gapmem-"));
+  const originalLog = console.log;
+  try {
+    const graphDir = nodePath.join(home, "chess-context", "sessions", sid);
+    nodeFs.mkdirSync(graphDir, { recursive: true });
+    // extra-only：仅两个额外缺口（无头/尾缺口）⇒ debt.extraGapOnly，包络 [10,60]。
+    nodeFs.writeFileSync(nodePath.join(graphDir, "graph.json"), JSON.stringify({
+      version: 1, sessionId: sid, rootUserNodeIds: [],
+      nodes: {}, edges: {}, order: [], stateIndex: {}, foldMarks: [], updatedAt: 1,
+      closeout: { offlineUncoveredExtra: [{ from: 10, end: 20, events: 2 }, { from: 50, end: 60, events: 2 }] },
+    }), "utf8");
+    const logDir = nodePath.join(home, "sessions", "workspace", `session-${sid}`);
+    nodeFs.mkdirSync(logDir, { recursive: true });
+    // 缺口内消息（10/15、50/55）+ 缺口之间已折正文（25/30，标记 BETWEEN_GAP_MARKER）。
+    const msg = (seq, text) => ({ type: "user/message", seq, data: { message: { content: [{ type: "text", text }] } } });
+    const events = [msg(10, "GAP1_MSG_A"), msg(15, "GAP1_MSG_B"), msg(25, "BETWEEN_GAP_MARKER"), msg(30, "BETWEEN_GAP_MARKER"), msg(50, "GAP2_MSG_A"), msg(55, "GAP2_MSG_B")];
+    const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+    nodeFs.writeFileSync(logFile, nodeZlib.zstdCompressSync(Buffer.from(`${events.map((e) => JSON.stringify(e)).join("\n")}\n`)));
+    const stamp = (Date.now() - 600_000) / 1000; // 旧日志：不触发活会话守卫
+    nodeFs.utimesSync(logFile, stamp, stamp);
+    console.log = () => {};
+    const code = await archiveMain(["--session", sid, "--write"], { DSH_HOME: home, MAGPIE_BASE_URL: "http://fixture.invalid/v1" });
+    console.log = originalLog;
+    t.eq(code, 0, "脚本退出 0");
+    t.ok(capturedBody !== null && capturedBody.length > 0, "模型真的被调用（提示词已捕获）");
+    t.eq(capturedBody.includes("BETWEEN_GAP_MARKER"), false, "缺口之间已折正文不发送摘要端点");
+    t.eq(capturedBody.includes("GAP1_MSG_A"), true, "缺口 1 内容发送");
+    t.eq(capturedBody.includes("GAP2_MSG_A"), true, "缺口 2 内容发送");
+  } finally {
+    console.log = originalLog;
+    globalThis.fetch = realFetch;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

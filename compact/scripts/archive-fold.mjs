@@ -308,7 +308,21 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     //   摘要端点。★ CodeRabbit 第四十轮（#3）：头缺口会话同样夹到头缺口终点（clampSendEnd），
     //   避免把头缺口之后已折过的正文一并发送；普通会话 rangeEnd=maxSeq 维持原行为（图尾即日志尾，
     //   T64 锁定的语义不变）。干跑不调用模型，--write 才发送。
-    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
+    const collected = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
+    // ★ CodeRabbit 第四十轮（#2）：extra-only 会话按缺口成员资格过滤——包络 [首缺口起点, 末缺口末端]
+    //   还覆盖缺口之间已折过的正文，包络授权发送会把它一并送摘要端点（浪费预算且污染摘要）。只保留
+    //   落在任一额外缺口 [from,end] 内的消息；缺口间已折内容不再发送。普通/头/尾会话不过滤（维持原行为）。
+    const extraSlotsRaw = debt.extraGapOnly ? graph?.closeout?.offlineUncoveredExtra : null;
+    const extraSlots = Array.isArray(extraSlotsRaw) ? extraSlotsRaw : (extraSlotsRaw ? [extraSlotsRaw] : []);
+    const messages = extraSlots.length > 0
+      ? collected.messages.filter((m) => extraSlots.some((g) => {
+          const from = Number(g?.from ?? g?.start);
+          const end = Number(g?.end ?? g?.to);
+          return Number.isFinite(from) && Number.isFinite(end) && m.seq >= from && m.seq <= end;
+        }))
+      : collected.messages;
+    const chars = messages.reduce((n, m) => n + (m.text?.length ?? 0), 0);
+    const dropped = collected.dropped;
     if (messages.length === 0) {
       // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
       console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);
