@@ -392,6 +392,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       {
         chunks: [{
           start, end, text, quality, repaired, model: result.model, ms, usage: result.usage,
+          // ★ CodeRabbit 第三十九轮（#3）：给共享结算器提供逐坐标消息证据 seqs/messages——缺 seqs
+          //   时旧重做只能按坐标跨度保守近似扣减，未截断的完整段可能把并未真正重折的旧重做
+          //   误销。与引擎 chunk 形状一致（offline-fold chunks.push：messages + seqs）。
+          messages: seqs.length,
+          seqs,
           // ★ 架构复审（镜像 PR #40 第三十六轮）：把模型的截断状态转交给共享结算器——否则最终
           //   响应明确截断（max-tokens/length）但正文非空时，写回扣完额外缺口余额却把该段当完整
           //   成果，既不登记新的重做、也不保护相交的旧重做，截断责任丢失。与引擎 chunk.finish 同口径。
