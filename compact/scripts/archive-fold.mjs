@@ -125,6 +125,27 @@ export function logEventsTrusted(events, sessionDirName) {
   return sessionLogMatchesId(events, sessionDirName);
 }
 
+/**
+ * ★ CodeRabbit 第四十轮（#3）：计算折叠窗口终点与是否夹取发送上界。
+ * 引擎在首目标为显式头缺口时按有效缺口终点夹取；脚本此前只为 extraGapOnly 夹取，
+ * 头缺口独占的会话会在预算容许时把头缺口之后已折过的正文一并送摘要端点。现头缺口
+ * 会话同样夹到头缺口终点。尾缺口与普通会话维持原行为（图尾即日志尾，T64 语义）。
+ * @param {object} debt debtOfGraph 结果
+ * @param {object} graph 会话图
+ * @returns {{ end: number, clamp: boolean }}
+ */
+export function foldSendBound(debt, graph) {
+  if (debt?.extraGapOnly && debt.extraGapRange && Number.isFinite(Number(debt.extraGapRange.end))) {
+    return { end: Number(debt.extraGapRange.end), clamp: true };
+  }
+  const head = graph?.closeout?.offlineUncoveredHead ?? {};
+  const headEnd = Number(head.end ?? head.to);
+  if (Number(head.events) > 0 && Number.isFinite(headEnd) && headEnd > 0) {
+    return { end: headEnd, clamp: true };
+  }
+  return { end: debt?.maxSeq, clamp: false };
+}
+
 async function callModel({ baseUrl, apiKey, model, prompt, maxTokens, timeoutMs }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -259,9 +280,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：extra-only 会话（只有第三槽位、无头/尾缺口）
   //   的 debt.gap 此前是 {from:1,events:0} 占位，脚本拿 debt.gap.from 当起点、maxSeq 当终点会把
   //   缺口之外的已折历史重送模型。现在 debt 带 extraGapRange，按真实缺口包络处理。
-  const rangeEnd = debt.extraGapOnly && debt.extraGapRange && Number.isFinite(Number(debt.extraGapRange.end))
-    ? Number(debt.extraGapRange.end)
-    : debt.maxSeq;
+  // ★ CodeRabbit 第四十轮（#3）：头缺口会话同样夹到头缺口终点（foldSendBound），与引擎对同类缺口的夹取一致。
+  const { end: rangeEnd, clamp: clampSendEnd } = foldSendBound(debt, graph);
     // ★ C493：`--chunks N` 分段覆盖（**从头往后**），默认 1 段 = 只压尾部（与 C491 行为一致）
     const maxChunks = Math.max(1, Number(get("chunks", 1)) || 1);
     console.log(`== ${dir.slice(0, 16)} ==`);
@@ -285,9 +305,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     })();
     // ★ 架构复审（镜像 PR #40 第三十六轮）：消息选取落实**发送边界**——extra-only 会话的窗口是
     //   [首缺口起点, 额外缺口包络末端]，只传起点不传终点时包络末端之外的同会话消息会随提示发给
-    //   摘要端点。仅 extra-only（rangeEnd 为包络末端）钳到终点；普通会话 rangeEnd=maxSeq 维持原
-    //   行为（图尾即日志尾，T64 锁定的语义不变）。干跑不调用模型，--write 才发送。
-    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: debt.extraGapOnly ? rangeEnd : null, idBySeq });
+    //   摘要端点。★ CodeRabbit 第四十轮（#3）：头缺口会话同样夹到头缺口终点（clampSendEnd），
+    //   避免把头缺口之后已折过的正文一并发送；普通会话 rangeEnd=maxSeq 维持原行为（图尾即日志尾，
+    //   T64 锁定的语义不变）。干跑不调用模型，--write 才发送。
+    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
     if (messages.length === 0) {
       // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
       console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);

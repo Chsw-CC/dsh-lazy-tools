@@ -289,3 +289,26 @@ tests["archive-fold 日志候选逐个校验：跳过无效首份选有效副本
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["foldSendBound 头缺口会话夹到头缺口终点（第四十轮 #3）"] = async (t) => {
+  const m = await import("../scripts/archive-fold.mjs");
+  // 头缺口会话：夹到头缺口终点（引擎对同类缺口按有效缺口终点夹取，脚本对齐）。
+  const headDebt = { maxSeq: 100 };
+  const headGraph = { closeout: { offlineUncoveredHead: { from: 5, end: 15, events: 3 } } };
+  const head = m.foldSendBound(headDebt, headGraph);
+  t.eq(head.end, 15, "头缺口会话夹到头缺口终点");
+  t.eq(head.clamp, true, "头缺口会话夹取发送上界");
+  // 无头缺口：不夹取（图尾即日志尾，T64 语义不变）。
+  const plain = m.foldSendBound(headDebt, { closeout: {} });
+  t.eq(plain.end, 100, "无头缺口用 maxSeq");
+  t.eq(plain.clamp, false, "无头缺口不夹取");
+  // extra-only：用额外缺口包络末端。
+  const extraDebt = { maxSeq: 100, extraGapOnly: true, extraGapRange: { from: 10, end: 50, events: 5 } };
+  const extra = m.foldSendBound(extraDebt, { closeout: {} });
+  t.eq(extra.end, 50, "extra-only 用额外缺口包络末端");
+  t.eq(extra.clamp, true, "extra-only 夹取");
+  // 头缺口 events=0 占位：不夹取。
+  const zeroHead = m.foldSendBound(headDebt, { closeout: { offlineUncoveredHead: { from: 1, end: 1, events: 0 } } });
+  t.eq(zeroHead.end, 100, "头缺口 events=0 占位不夹取");
+  t.eq(zeroHead.clamp, false, "头缺口 events=0 不夹取");
+};
