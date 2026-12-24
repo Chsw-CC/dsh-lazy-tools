@@ -417,6 +417,19 @@ tests["closeoutTargets 第三槽位缺口进入目标并集"] = (t) => {
   t.eq(targets.some((r) => r.from === 150 && r.end === 190), true, "第三槽位缺口 [150,190] 进入目标");
 };
 
+tests["closeoutTargets 派生尾目标继承尾槽 foldedSeqs（第三十九轮 #7）"] = (t) => {
+  // CodeRabbit 第三十九轮（#7）：尾槽继承额外槽转移来的 foldedSeqs 后，目标生成必须携带——
+  // 引擎以 target.foldedSeqs 作 excludeSeqs 排除已折消息。无头缺口时派生尾（图末端尾段）
+  // 是尾缺口的主要承载者。
+  const debt = { gap: null, redoRanges: [], maxSeq: 100, lastFoldSeq: 40, tokensPerEvent: null };
+  const closeout = { offlineUncoveredTail: { from: 51, end: 60, events: 1, foldedSeqs: [50] } };
+  const targets = closeoutTargets(debt, closeout).targets;
+  const derived = targets.find((r) => r.derivedTail === true);
+  t.ok(derived !== undefined, "派生尾目标存在");
+  t.ok(Array.isArray(derived?.foldedSeqs), "派生尾目标继承尾槽 foldedSeqs");
+  t.eq(derived?.foldedSeqs?.includes(50), true, "继承已折消息 50");
+};
+
 tests["applyCloseoutOutcome 老缺口缺显式终点仍按 from+events 推进"] = (t) => {
   // 镜像 PR #40 第二十五轮：老记录 {from:1,events:200}（无 end/to）。gapCovered 与排除块沿用
   // advanceGap 的兼容规则推导终点，成功提交 [1,20] 后缺口推进到 {from:21,...}，不原样保留。

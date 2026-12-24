@@ -2429,7 +2429,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         //   时，尾槽已承担该责任，删除条目避免同一消息重复计债。部分重叠时保留两者（估计偏大但不
         //   阻断补折；无剩余消息坐标证据，不能安全拆分）。
         if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd)
-          && eFrom >= tailFrom && eEnd <= tailEnd) continue;
+          && eFrom >= tailFrom && eEnd <= tailEnd) {
+          // ★ inline 复审（Minor，镜像 PR #42 第三十九轮 #7）：端点包含只证明职责转移，已折坐标
+          //   证据不得随条目丢弃——否则尾缺口后续被重新定标时引擎无法排除已折消息、同一批
+          //   消息再次送模型。尾槽继承条目的 foldedSeqs（并集去重）。
+          if (tail && Array.isArray(entry.foldedSeqs) && entry.foldedSeqs.length > 0) {
+            const prevTailFolded = Array.isArray(tail.foldedSeqs) ? tail.foldedSeqs : [];
+            tail.foldedSeqs = [...new Set([...prevTailFolded, ...entry.foldedSeqs])];
+          }
+          continue;
+        }
         kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) });
       }
       if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];

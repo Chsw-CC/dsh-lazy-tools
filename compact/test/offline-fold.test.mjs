@@ -976,6 +976,27 @@ tests["C754 离线折叠返回 partial 与图状态一致：窗口外额外槽�
   t.eq(out.partial, true, "返回值 partial 应为 true（与图状态一致，无 redo 也不例外）");
 };
 
+tests["C755 额外槽转移到尾槽继承 foldedSeqs（第三十九轮 #7）"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // CodeRabbit 第三十九轮（#7，offline-fold.mjs:2431）：推进后的额外槽 [eFrom,eEnd] 完整落入
+  // 新尾缺口时条目被删除（尾槽承担职责），但已折坐标证据 foldedSeqs 随条目丢弃。尾缺口后续
+  // 被重新定标时引擎无法排除已折消息、同一批消息再次送模型。尾槽须继承条目的 foldedSeqs。
+  // 场景：额外槽 [50,60]×2（消息 50/60），本轮折入 50 ⇒ 游标推进到 51、余额 1；
+  // 新尾缺口 [51,60]×1 恰好接住 ⇒ 转移分支触发。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 50, end: 60, events: 2 }] },
+  };
+  m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 50, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 50, coveredSeqs: [50], uncoveredHead: 0,
+    uncoveredTail: 1, uncoveredTailStart: 51, uncoveredTailEnd: 60,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  t.eq(g.closeout.offlineUncoveredExtra, undefined, "转移后额外槽删除（尾槽承担职责）");
+  t.ok(Array.isArray(g.closeout.offlineUncoveredTail?.foldedSeqs), "尾槽继承 foldedSeqs 数组");
+  t.eq(g.closeout.offlineUncoveredTail?.foldedSeqs?.includes(50), true, "尾槽 foldedSeqs 含已折消息 50");
+};
+
 tests["C751 额外槽 foldedSeqs 去重：重复折入同一消息不重复抵扣"] = async (t) => {
   const m = await import("../src/rooms/offline-fold.mjs");
   // 镜像 PR #40 第三十三轮：collectMessages 不排除已折消息，同一条消息可能被重复折入。

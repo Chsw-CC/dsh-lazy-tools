@@ -92,7 +92,7 @@ export function closeoutTargets(debt, closeout) {
   for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
-  if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail);
+  if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail, false, tail.foldedSeqs);
   // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样进入目标并集——
   //   它早于最近窗口起点，只有显式列出才能被后续轮次折掉。多段列表逐段列出。
   const extraSlots = Array.isArray(closeout?.offlineUncoveredExtra)
@@ -108,7 +108,10 @@ export function closeoutTargets(debt, closeout) {
   const from = tailThrough + 1;
   // ★ inline 复审（Major，镜像 PR #40 第二十六轮）：图末端推导的尾债打来源标记——它下一轮仍会
   //   从 tailThrough+1 重建，写回时两槽饱和可安全丢弃；显式缺口没有标记，饱和时必须进多段列表。
-  if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1, derivedTail: true });
+  if (from <= debt.maxSeq) ranges.push({ from, end: debt.maxSeq, events: debt.maxSeq - from + 1, derivedTail: true,
+    // ★ inline 复审（Minor，镜像 PR #42 第三十九轮 #7）：派生尾继承尾槽 foldedSeqs——引擎据此
+    //   排除已折消息，避免额外槽转移继承后重送模型。
+    ...(Array.isArray(tail?.foldedSeqs) && tail.foldedSeqs.length > 0 ? { foldedSeqs: tail.foldedSeqs } : {}) });
   const targets = [];
   for (const range of ranges.sort((a, b) => a.from - b.from)) {
     const prev = targets.at(-1);
