@@ -250,6 +250,20 @@ tests["advanceGap resuming 续段未触及终点仍当前缀（第十六轮稀�
   t.eq(gap?.events, 6, "剩余事件数 = 10 - 4");
 };
 
+tests["advanceGap 缺事件数时不按坐标跨度核销稀疏额外槽（部分覆盖保留消息责任）"] = (t) => {
+  // 镜像 PR #39 CLI 审查发现 2：引擎单段收尾（engine.mjs:2953）传入的 covered 只有起止坐标、
+  // 没有 events。稀疏额外槽条目 {from:10,end:100,events:3}（消息在 10/50/100）被 [10,50] 部分
+  // 覆盖时，前缀分支（chunk.start<=cursor）按坐标跨度 41 扣减 ⇒ min(41,3)=3 清空整条，消息 100
+  // 失去折入责任。无事件数证据的稀疏条目必须保留（与尾分支稀疏守卫一致），交给有逐坐标证据的
+  // 离线/收窄路径结算。
+  const next = { offlineUncoveredExtra: [{ from: 10, end: 100, events: 3 }] };
+  advanceGap(next, "offlineUncoveredExtra", [{ start: 10, end: 50 }], false);
+  const e = next.offlineUncoveredExtra;
+  const entry = Array.isArray(e) ? e[0] : e;
+  t.ok(entry !== undefined, "无事件数的部分覆盖不得按跨度误删稀疏额外槽条目");
+  t.eq(entry?.events, 3, "余额保留（消息 100 仍欠，无逐坐标证据不扣减）");
+};
+
 tests["retainOfflineTargets 稀疏 redo 端点包络不吞掉普通缺口 [49,90]"] = (t) => {
   // 镜像 PR #40 第二十轮 Inline Major：普通缺口 [49,90]，稀疏 redo {from:1,end:100,events:2,
   // seqs:[1,100]} 只承接坐标 1 和 100，并未承接 49..90。跳过目标不得凭端点包络吞掉它——

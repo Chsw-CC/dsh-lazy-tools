@@ -498,7 +498,11 @@ export function advanceGap(next, key, covered, complete) {
     if (chunk.start > end) break;
     // 覆盖从缺口起点开始的前缀：新稀疏坐标分段按真实事件数（chunk.events）扣减，
     // 相邻分段的 seq 坐标可以不连续——covered 是计划前缀，中间没有未覆盖事件。
-    if (prefixStarted || chunk.start <= cursor) {
+    // ★ inline 复审（Major，镜像 PR #39 CLI 审查发现 2）：坐标兜底（chunk.start<=cursor）也要受
+    //   稀疏守卫——稀疏缺口缺事件数证据时坐标跨度会超扣（跨度 41 ≥ 余额 3 清空整条，未覆盖的尾部
+    //   消息失去责任）。与下方尾分支守卫一致：无 events 的稀疏条目不按跨度结算，保留给有逐坐标证据
+    //   的离线/收窄路径结算（引擎单段收尾 engine.mjs:2953 的 covered 只有起止坐标）。
+    if ((prefixStarted || chunk.start <= cursor) && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
       const coordCount = chunk.end - Math.max(chunk.start, cursor) + 1;
       const count = Number.isFinite(chunk.events) && chunk.events > 0
         ? Math.min(chunk.events, events)
