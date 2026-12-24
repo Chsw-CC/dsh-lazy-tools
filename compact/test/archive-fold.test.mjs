@@ -422,3 +422,60 @@ tests["archive-fold extra-only 按缺口成员资格过滤，缺口间已折内�
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["archive-fold 坏尾增量（部分回放）不清除——保留恢复材料（第四十一轮 major）"] = async (t) => {
+  const { main: archiveMain } = await import("../scripts/archive-fold.mjs");
+  const { encodeDeltaFrame, sha } = await import("../src/rooms/kifu-model.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const sid = "r41-badtail";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      choices: [{ message: { content: "## 目标\n- fixture\n\n## 已建立事实\n- 完成" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 100, completion_tokens: 20 },
+      model: "fixture-model",
+    }),
+  });
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-badtail-"));
+  const originalLog = console.log;
+  try {
+    const graphDir = nodePath.join(home, "chess-context", "sessions", sid);
+    nodeFs.mkdirSync(graphDir, { recursive: true });
+    const graphFile = nodePath.join(graphDir, "graph.json");
+    const graphText = JSON.stringify({
+      version: 1,
+      sessionId: sid,
+      rootUserNodeIds: ["n1"],
+      nodes: {
+        n1: { id: "n1", kind: "user", seq: 1, text: "fixture", constraints: [], ts: 1 },
+        n2: { id: "n2", kind: "agent", seq: 3, text: "末", ts: 1 },
+      },
+      edges: {}, order: ["n1", "n2"], stateIndex: {}, foldMarks: [], updatedAt: 1,
+    });
+    nodeFs.writeFileSync(graphFile, graphText, "utf8");
+    // 坏尾增量：一个有效帧（前缀会回放）+ 一行缺制表符的乱码 ⇒ decodeDeltaFrames badTail=true、
+    // deltaError 保持 null。加载器只返回已重放前缀——增量未被完整接管，不得清除（恢复材料）。
+    const deltaFile = `${graphFile}.delta.jsonl`;
+    const validFrame = encodeDeltaFrame(sha(graphText).slice(0, 16), { v: 1, nodes: {}, edges: {}, scalars: {} });
+    nodeFs.writeFileSync(deltaFile, `${validFrame}bad-not-a-frame\n`, "utf8");
+    const logDir = nodePath.join(home, "sessions", "workspace", `session-${sid}`);
+    nodeFs.mkdirSync(logDir, { recursive: true });
+    const events = [u("第一条"), a("回答"), u("最后一条")].map((event, i) => ({ ...event, seq: i + 1 }));
+    const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+    nodeFs.writeFileSync(logFile, nodeZlib.zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`)));
+    const stamp = (Date.now() - 600_000) / 1000;
+    nodeFs.utimesSync(logFile, stamp, stamp);
+    console.log = () => {};
+    const code = await archiveMain(["--session", sid, "--write"], { DSH_HOME: home, MAGPIE_BASE_URL: "http://fixture.invalid/v1" });
+    console.log = originalLog;
+    t.eq(code, 0, "脚本退出 0");
+    t.eq(nodeFs.existsSync(deltaFile), true, "坏尾增量（部分回放）不被清除——恢复材料保留");
+  } finally {
+    console.log = originalLog;
+    globalThis.fetch = realFetch;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

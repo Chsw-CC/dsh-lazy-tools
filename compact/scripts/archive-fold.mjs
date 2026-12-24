@@ -248,7 +248,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   for (const dir of targets.slice(0, limit)) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
-    const { graph, deltaError } = loadSessionGraph(graphFile);
+    const { graph, deltaError, badTail } = loadSessionGraph(graphFile);
     const debt = debtOfGraph(graph);
     const logFile = resolveSessionLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
@@ -460,9 +460,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     fs.writeFileSync(graphFile, JSON.stringify(graph, null, 1), "utf8");
     // ★ CodeRabbit 第四十轮（#5）：旧增量已随 loadSessionGraph 完整重放进新基线，必须同批清除——
     //   否则绑定旧基线哈希的残帧会被下一次只读降级检查当成「尾部残帧」拒绝（graph-audit C188：
-    //   改写基线让 delta 帧 base 哈希失效 ⇒ 整份增量再也回放不了）。deltaError（增量无法回放）时
-    //   不清，避免误删尚未回放、仍需人工恢复的增量。协议写序：先基线后清增量（旧帧靠 baseHash 整体忽略）。
-    if (!deltaError) {
+    //   改写基线让 delta 帧 base 哈希失效 ⇒ 整份增量再也回放不了）。★ 第四十一轮（major）：清除的
+    //   授权信号必须证明增量已**完整**接管——deltaError（无法回放）或 badTail（坏尾，加载器只返回
+    //   已重放前缀、不设 deltaError）时都不清，避免删掉尚未完整回放、仍需人工恢复的恢复材料。
+    //   协议写序：先基线后清增量（旧帧靠 baseHash 整体忽略）。
+    if (!deltaError && !badTail) {
       const deltaFile = `${graphFile}.delta.jsonl`;
       try {
         if (fs.existsSync(deltaFile) && fs.statSync(deltaFile).size > 0) fs.rmSync(deltaFile, { force: true });
