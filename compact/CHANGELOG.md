@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C752 | GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿） |
 | C751 | GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性 |
 | C750 | GOkifu 第三十三轮审查修复：精确消息证据为唯一权威、重复折入去重与 extra-only 真实区间 |
 | C749 | GOkifu 第三十二轮审查修复：coveredSeqs 绑定修正、连续前缀推进、完整包含结算与子区间归并 |
@@ -679,6 +680,10 @@
 # 更新记录
 
 ## 未发布
+
+### C752 · GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿）
+
+- **excludeSeqs 贯穿**（Major）：foldedSeqs 此前只用于扣减余额，collectMessages 仍按序号区间选取，已折消息被反复选入、预算耗尽在已折消息上、未折的最后一条永远选不中。现在 collectMessages 新增 excludeSeqs 选项（跳过已折坐标），runOfflineFold 贯穿该参数，closeoutTargets 给额外槽目标附 foldedSeqs，引擎把额外槽目标的 foldedSeqs 并集作为 excludeSeqs 传入——窗口选取自然跳过已折坐标，恢复路径能推进到未折消息。
 
 ### C751 · GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性
 

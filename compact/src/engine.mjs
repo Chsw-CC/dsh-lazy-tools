@@ -5701,6 +5701,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const key = foldMarkKey(mark);
         marksBeforeKeys.set(key, (marksBeforeKeys.get(key) ?? 0) + 1);
       }
+      // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：把额外槽目标的 foldedSeqs 并集作为
+      //   excludeSeqs 传入——collectMessages 跳过已折坐标，窗口预算不再耗尽在已折消息上，
+      //   未折的最后一条能被选入（否则同一批已折消息反复送模型、余额无法清零）。
+      const excludeFoldedSeqs = (() => {
+        const set = new Set();
+        for (const t of Array.isArray(targets) ? targets : []) {
+          if (Array.isArray(t?.foldedSeqs)) for (const seq of t.foldedSeqs) set.add(Number(seq));
+        }
+        return set.size > 0 ? [...set] : null;
+      })();
       let result = await Promise.race([
         runOfflineFold({
           deadline: foldDeadline,
@@ -5709,6 +5719,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         events,
         rangeStart,
         rangeEnd,
+        excludeSeqs: excludeFoldedSeqs,
         maxChars: Number(this.chess.offlineMaxChars) || 60_000,
         maxChunks: 1,
         // ★ C522/C532：有前段缺口、**或者一次都没折过**时，必须**从头取**。

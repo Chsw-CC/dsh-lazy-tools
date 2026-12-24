@@ -73,12 +73,15 @@ export function closeoutTargets(debt, closeout) {
   //   合并重叠区间时取「与」：只有全部被并区间都承担手动重做责任，合并目标才是纯 redo。写回方据此
   //   区分责任，而不是从合并窗口的端点/计数反推来源（那会在普通缺口落入稀疏 redo 包络、或事件数
   //   恰等于 redo 计数时误判，丢失普通缺口的自动恢复责任）。
-  const addGap = (gap, pureRedo = false) => {
+  const addGap = (gap, pureRedo = false, foldedSeqs = null) => {
     const from = Number(gap?.from ?? gap?.start);
     const events = Number(gap?.events);
     const end = Number(gap?.end ?? gap?.to ?? (from + events - 1));
     if (from > 0 && events > 0 && end >= from && Number.isFinite(end)) {
       const range = { from, end, events };
+      // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：额外槽目标附 foldedSeqs——引擎据此
+      //   作为 excludeSeqs 传给 collectMessages，窗口选取跳过已折坐标。
+      if (Array.isArray(foldedSeqs) && foldedSeqs.length > 0) range.foldedSeqs = foldedSeqs;
       // 仅在承担纯手动重做责任时附加 pureRedo:true；普通/合并缺口不带该字段，目标形状保持不变。
       if (pureRedo === true) range.pureRedo = true;
       ranges.push(range);
@@ -96,7 +99,7 @@ export function closeoutTargets(debt, closeout) {
     ? closeout.offlineUncoveredExtra
     : (closeout?.offlineUncoveredExtra ? [closeout.offlineUncoveredExtra] : []);
   for (const extraGap of extraSlots) {
-    if (extraGap?.events > 0) addGap(extraGap);
+    if (extraGap?.events > 0) addGap(extraGap, false, extraGap.foldedSeqs);
   }
   // compactRegion 不写 foldMark。续折时跳过上次已有成功凭据的前缀。
   const through = closeout?.partial === true ? Number(closeout.chunkedThrough) || 0 : 0;

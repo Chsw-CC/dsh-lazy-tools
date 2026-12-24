@@ -502,7 +502,13 @@ export function offlineEventText(event) {
   return plainText(event.data?.message?.content ?? event.data?.content, { reasoning: "conclude", hostRole: "strip" });
 }
 
-export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
+export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null, excludeSeqs = null } = {}) {
+  // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：额外槽恢复路径要**排除已折消息**——
+  //   foldedSeqs 此前只用于扣减余额，collectMessages 仍按序号区间选取，已折消息被反复选入，
+  //   预算耗尽在已折消息上、未折的最后一条永远选不中。排除集让窗口自然跳过已折坐标。
+  const excludeSet = excludeSeqs instanceof Set
+    ? excludeSeqs
+    : (Array.isArray(excludeSeqs) && excludeSeqs.length > 0 ? new Set(excludeSeqs.map(Number)) : null);
   // ★ C538：**把棋谱里的节点 id 一起喂进去**。以前消息不带 id，模型只能写 `n?`，
   //   而"引用要能回溯"正是这本棋谱的意义（真机 3a3fb03c：11 条状态节点全是 `n?`）。
   // ★ C538：**最近的节点**也算（消息大多落在两个节点之间）。只给"精确匹配"的加前缀时，
@@ -537,6 +543,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
     if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
+    if (excludeSet !== null && excludeSet.has(Number(e.seq))) continue;
     // ★ C639：**摘要输入只取「发生了什么」** —— reasoning 块（模型自己的草稿纸）占折叠区间字符的 63.8%，
     //   剔掉后同样预算能多装 45.9% 的真实事件（覆盖率 55.2% → 75.2%）。
     //   但**不整块丢**：只留结论句（`REASONING_CONCLUSION_RE`），因为"这条死路别再试"这类话常常只在思考里说。
@@ -556,6 +563,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
     if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
+    if (excludeSet !== null && excludeSet.has(Number(e.seq))) continue;
     const line = offlineEventText(e);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
@@ -1540,6 +1548,12 @@ export async function runOfflineFold({
    */
   fromHead = false,
   /**
+   * ★ inline 复审（Major，镜像 PR #40 第三十五轮）：**排除已折消息序号**。额外槽恢复路径
+   *   传入条目的 foldedSeqs——collectMessages 跳过这些坐标，窗口预算不再耗尽在已折消息上，
+   *   未折的最后一条能被选入（否则同一批已折消息反复送模型、余额无法清零）。
+   */
+  excludeSeqs = null,
+  /**
    * ★ C590：**截止时间（ms 时间戳）**。补账在后台跑，一次模型调用卡住会让
    *   `_autoBackfillBusy` 一直为真 ⇒ **后续每个 tick 都直接 return**（整机停补）。
    *   到了 deadline 就带着 `stopped:"deadline"` 提前收工，已折的段照常写回。
@@ -1598,6 +1612,7 @@ export async function runOfflineFold({
       lowerSeq: chunkStart,
       toSeq: rangeEnd,
       idBySeq,
+      excludeSeqs,
     });
     if (messages.length === 0) {
       // 旧账本的退化前缀缺口（欠账区间里一条可折消息都没有，例如 [1,8] 全是非消息事件）：
@@ -1608,6 +1623,7 @@ export async function runOfflineFold({
         fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
         lowerSeq: chunkStart,
         idBySeq,
+        excludeSeqs,
       });
       if (fallback.messages.length === 0) break;
       messages = fallback.messages;

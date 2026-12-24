@@ -979,3 +979,19 @@ tests["C751 额外槽 foldedSeqs 去重：重复折入同一消息不重复抵�
   fold([60]);
   t.eq(g.closeout.offlineUncoveredExtra, undefined, "折 60 后全部结清删槽");
 };
+
+tests["C752 collectMessages excludeSeqs 跳过已折消息"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 镜像 PR #40 第三十五轮：额外槽恢复路径排除已折消息，窗口预算不再耗尽在已折消息上。
+  const events = [
+    { seq: 1, type: "user/message", data: { content: "alpha" } },
+    { seq: 4, type: "user/message", data: { content: "beta" } },
+    { seq: 8, type: "user/message", data: { content: "gamma" } },
+  ];
+  const all = m.collectMessages(events, { maxChars: 60_000 });
+  t.eq(all.messages.length, 3, "无排除选 3 条");
+  const excl = m.collectMessages(events, { maxChars: 60_000, excludeSeqs: [4] });
+  t.eq(excl.messages.length, 2, "排除 seq 4 后选 2 条");
+  const exclSet = m.collectMessages(events, { maxChars: 60_000, excludeSeqs: new Set([1, 8]) });
+  t.eq(exclSet.messages.length, 1, "Set 排除也生效");
+};
