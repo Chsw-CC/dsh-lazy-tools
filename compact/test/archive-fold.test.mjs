@@ -230,3 +230,36 @@ tests["C724 archive-fold main 从传入的 env 读取 DSH_PROFILE（不被进程
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["archive-fold 按目录名精确解析日志并拒外来会话头（第三十九轮 #1）"] = async (t) => {
+  const m = await import("../scripts/archive-fold.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-id-"));
+  const writeLog = (dirName, headerEvent, messages) => {
+    const dir = nodePath.join(home, "sessions", "workspace", dirName);
+    nodeFs.mkdirSync(dir, { recursive: true });
+    const events = [headerEvent, ...messages];
+    const file = nodePath.join(dir, "session.v4.jsonl.zstd");
+    nodeFs.writeFileSync(file, nodeZlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join("\n") + "\n")));
+    return file;
+  };
+  try {
+    // 正确会话：图目录名 abc123、日志目录 session-abc123、会话头绑定 abc123。
+    const goodFile = writeLog("session-abc123", { type: "session", id: "abc123" }, [u("hello")]);
+    // 诱饵目录：session-abc123-extra（名字包含目标作子串）、会话头绑定别的会话。
+    // 旧 findLogFile 的路径子串匹配可能先命中它；目录名精确匹配必须不选它。
+    writeLog("session-abc123-extra", { type: "session", id: "abc123-extra" }, [u("other")]);
+    const resolved = m.resolveSessionLogFile(home, "abc123");
+    t.eq(resolved, goodFile, "按目录名精确解析日志，不选子串撞车的诱饵目录");
+    // 会话头身份校验（对齐引擎 sessionLogMatchesId）
+    t.eq(m.logEventsTrusted([{ type: "session", id: "other" }, u("x")], "abc123"), false, "会话头绑定其他会话 ⇒ 拒用");
+    t.eq(m.logEventsTrusted([{ type: "session", id: "abc123" }, u("x")], "abc123"), true, "会话头绑定目标会话 ⇒ 放行");
+    t.eq(m.logEventsTrusted([{ type: "session", id: "session-abc123" }, u("x")], "abc123"), true, "session- 前缀归一化 ⇒ 放行");
+    t.eq(m.logEventsTrusted([u("x")], "abc123"), true, "无会话头（旧夹具/半截日志）⇒ 不拦");
+    t.eq(m.logEventsTrusted([{ type: "session", seq: 1, data: {} }, u("x")], "abc123"), true, "无 id 会话型噪声（旧夹具）⇒ 不拦");
+    t.eq(m.logEventsTrusted([{ type: "session", id: "abc123" }, { type: "session", id: "abc123" }], "abc123"), false, "第二份会话头（拼接日志）⇒ 拒用");
+  } finally {
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

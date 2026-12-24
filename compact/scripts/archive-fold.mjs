@@ -29,6 +29,7 @@ import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { applyOfflineFoldToGraph, estimateTokens, foldBudgetFor } from "../src/rooms/offline-fold.mjs";
 import { COLD_INPUT_PER_MTOK, OUTPUT_PER_MTOK, PEAK_MULTIPLIER, SUMMARY_OUTPUT_TOKENS } from "./backfill-plan.mjs";
 import { measureFoldQuality } from "../src/rooms/fold-quality.mjs";
+import { findSessionLogExact, sessionLogMatchesId } from "../src/rooms/zstd-log.mjs";
 
 // ★ C490：默认用 `deepseek-flash`，**不用** `group/...`。
 //   真机实测（2026-11-03）：`group/deepseek-v4.1-flash1017` 被路由到 wps-lingxi 上游，
@@ -91,23 +92,28 @@ export function readSessionEvents(logFile) {
   return out;
 }
 
-function findLogFile(home, sessionDirName) {
-  const root = path.join(home, "sessions");
-  let found = null;
-  const walk = (dir) => {
-    if (found !== null) return;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith(".zstd") && p.includes(sessionDirName)) found = p;
-    }
-  };
-  try {
-    walk(root);
-  } catch {
-    return null;
-  }
-  return found;
+/**
+ * ★ CodeRabbit 第三十九轮（#1）：脚本旧 findLogFile 用路径子串匹配（p.includes(sessionDirName)）：
+ * 若另一个会话的目录名恰好包含目标 id 作子串，会先被匹配到，--write 会把别的会话内容发往端点。
+ * 对齐引擎补折路径，改按会话目录名精确匹配（findSessionLogExact：目录名索引、标准日志名优先，
+ * 不再把 sessions 路径里恰巧包含 id 的别的日志认进来）。
+ */
+export function resolveSessionLogFile(home, sessionDirName) {
+  return findSessionLogExact(home, sessionDirName);
+}
+
+/**
+ * ★ CodeRabbit 第三十九轮（#1）：会话头身份校验。日志首条是会话头时按引擎严格校验
+ * （sessionLogMatchesId：id 必须绑定目标会话、且不得出现第二份会话头——防拼接日志）；
+ * 无头（旧夹具/半截日志）不拦——目录名精确匹配已消除子串撞车的主要风险。
+ */
+export function logEventsTrusted(events, sessionDirName) {
+  const first = Array.isArray(events) ? events[0] : null;
+  if (first === null || typeof first !== "object" || first.type !== "session") return true;
+  // 无 id 的会话型噪声（旧夹具/半截日志）不是有效会话头，不拦；真实日志首条必为
+  // {type:"session", id}，外来会话日志的 id 会被引擎校验拦下。
+  if (typeof first.id !== "string" || first.id === "") return true;
+  return sessionLogMatchesId(events, sessionDirName);
 }
 
 async function callModel({ baseUrl, apiKey, model, prompt, maxTokens, timeoutMs }) {
@@ -214,7 +220,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
     const { graph } = loadSessionGraph(graphFile);
     const debt = debtOfGraph(graph);
-    const logFile = findLogFile(home, dir);
+    const logFile = resolveSessionLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
     //   一 flush 就覆盖回去了 —— 钱花了、什么都没留下。判据看日志 mtime：5 分钟内有写入就算活着。
     if (write && logFile !== null && logFile !== undefined) {
@@ -233,6 +239,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       continue;
     }
     const events = readSessionEvents(logFile);
+    // ★ CodeRabbit 第三十九轮（#1）：外来会话日志拒用——会话头绑定别的会话或日志被拼接时，
+    // 发往端点等于把错误内容计费写账。
+    if (!logEventsTrusted(events, dir)) {
+      console.log(`  ✗ ${dir.slice(0, 16)} 日志会话头未绑定目标会话（疑似错配/拼接），跳过`);
+      continue;
+    }
     // ★ C522：**有前段缺口就从缺口开始**（C519 把缺口计成欠账，脚本这边也要认，否则永远"没有欠账区间"）
     const rangeStart0 = debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.from) : debt.lastFoldSeq === null ? 1 : debt.lastFoldSeq + 1;
     // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：extra-only 会话（只有第三槽位、无头/尾缺口）
