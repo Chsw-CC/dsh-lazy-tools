@@ -479,3 +479,56 @@ tests["archive-fold 坏尾增量（部分回放）不清除——保留恢复材
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["archive-fold extra-only 逐缺口收集传 foldedSeqs 作 excludeSeqs（第四十一轮 #2）"] = async (t) => {
+  const { main: archiveMain } = await import("../scripts/archive-fold.mjs");
+  const nodeOs = await import("node:os");
+  const nodeZlib = await import("node:zlib");
+  const sid = "r41-excludeseqs";
+  let capturedBody = null;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    capturedBody = typeof opts?.body === "string" ? opts.body : "";
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: "## 目标\n- x\n\n## 已建立事实\n- y" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+        model: "fixture-model",
+      }),
+    };
+  };
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "archive-excl-"));
+  const originalLog = console.log;
+  try {
+    const graphDir = nodePath.join(home, "chess-context", "sessions", sid);
+    nodeFs.mkdirSync(graphDir, { recursive: true });
+    // 缺口 [10,20] 带 foldedSeqs=[10]（消息 10 已折）；日志含 10（已折标记）、15（未折标记）。
+    // 逐缺口收集把 foldedSeqs 作 excludeSeqs ⇒ 10 不再被选中，只发送 15。
+    // 标记互不为子串（FOLDED_MARKER_TEN / FRESH_MARKER_FIFTEEN），避免 includes 误判。
+    nodeFs.writeFileSync(nodePath.join(graphDir, "graph.json"), JSON.stringify({
+      version: 1, sessionId: sid, rootUserNodeIds: [],
+      nodes: {}, edges: {}, order: [], stateIndex: {}, foldMarks: [], updatedAt: 1,
+      closeout: { offlineUncoveredExtra: [{ from: 10, end: 20, events: 2, foldedSeqs: [10] }] },
+    }), "utf8");
+    const logDir = nodePath.join(home, "sessions", "workspace", `session-${sid}`);
+    nodeFs.mkdirSync(logDir, { recursive: true });
+    const msg = (seq, text) => ({ type: "user/message", seq, data: { message: { content: [{ type: "text", text }] } } });
+    const events = [msg(10, "FOLDED_MARKER_TEN"), msg(15, "FRESH_MARKER_FIFTEEN")];
+    const logFile = nodePath.join(logDir, "session.v4.jsonl.zstd");
+    nodeFs.writeFileSync(logFile, nodeZlib.zstdCompressSync(Buffer.from(`${events.map((e) => JSON.stringify(e)).join("\n")}\n`)));
+    const stamp = (Date.now() - 600_000) / 1000;
+    nodeFs.utimesSync(logFile, stamp, stamp);
+    console.log = () => {};
+    const code = await archiveMain(["--session", sid, "--write"], { DSH_HOME: home, MAGPIE_BASE_URL: "http://fixture.invalid/v1" });
+    console.log = originalLog;
+    t.eq(code, 0, "脚本退出 0");
+    t.eq(capturedBody.includes("FOLDED_MARKER_TEN"), false, "缺口内已折消息（foldedSeqs）不再被选中重发");
+    t.eq(capturedBody.includes("FRESH_MARKER_FIFTEEN"), true, "缺口内未折消息发送");
+  } finally {
+    console.log = originalLog;
+    globalThis.fetch = realFetch;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};

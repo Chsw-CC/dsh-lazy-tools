@@ -308,20 +308,38 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     //   摘要端点。★ CodeRabbit 第四十轮（#3）：头缺口会话同样夹到头缺口终点（clampSendEnd），
     //   避免把头缺口之后已折过的正文一并发送；普通会话 rangeEnd=maxSeq 维持原行为（图尾即日志尾，
     //   T64 锁定的语义不变）。干跑不调用模型，--write 才发送。
-    const collected = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
-    // ★ CodeRabbit 第四十轮（#2）：extra-only 会话按缺口成员资格过滤——包络 [首缺口起点, 末缺口末端]
-    //   还覆盖缺口之间已折过的正文，包络授权发送会把它一并送摘要端点（浪费预算且污染摘要）。只保留
-    //   落在任一额外缺口 [from,end] 内的消息；缺口间已折内容不再发送。普通/头/尾会话不过滤（维持原行为）。
+    // ★ CodeRabbit 第四十一轮（#2 细化，取代第四十轮「先收集后过滤」）：extra-only 会话逐缺口收集。
+    //   旧做法先按包络 [首缺口起点, 末缺口末端] 收集、再按成员资格过滤——缺口之间已折正文会先用尽
+    //   字符预算（本轮没有可发消息），且 collectMessages 未拿到已折坐标、缺口内已折消息可被再次选中
+    //   （反复发送并写折痕却不减少同一额外缺口余额，重试永远到不了后方待补消息）。现在每个缺口独立
+    //   收集：缺口间内容根本不进候选（不占预算），各缺口自身的 foldedSeqs 作为 excludeSeqs 传入
+    //   （缺口内已折不重选）。非 extra-only 会话维持单窗口收集。
     const extraSlotsRaw = debt.extraGapOnly ? graph?.closeout?.offlineUncoveredExtra : null;
     const extraSlots = Array.isArray(extraSlotsRaw) ? extraSlotsRaw : (extraSlotsRaw ? [extraSlotsRaw] : []);
-    const messages = extraSlots.length > 0
-      ? collected.messages.filter((m) => extraSlots.some((g) => {
-          const from = Number(g?.from ?? g?.start);
-          const end = Number(g?.end ?? g?.to);
-          return Number.isFinite(from) && Number.isFinite(end) && m.seq >= from && m.seq <= end;
-        }))
-      : collected.messages;
-    const chars = messages.reduce((n, m) => n + (m.text?.length ?? 0), 0);
+    let collected;
+    if (extraSlots.length > 0) {
+      const perGapMessages = [];
+      let perGapDropped = 0;
+      for (const g of extraSlots) {
+        const from = Number(g?.from ?? g?.start);
+        const end = Number(g?.end ?? g?.to);
+        if (!Number.isFinite(from) || !Number.isFinite(end) || end < from) continue;
+        const r = collectMessages(events, {
+          maxChars,
+          fromSeq: from,
+          toSeq: end,
+          excludeSeqs: Array.isArray(g?.foldedSeqs) && g.foldedSeqs.length > 0 ? g.foldedSeqs : null,
+          idBySeq,
+        });
+        perGapMessages.push(...r.messages);
+        perGapDropped += r.dropped;
+      }
+      collected = { messages: perGapMessages, chars: perGapMessages.reduce((n, m) => n + (m.text?.length ?? 0), 0), dropped: perGapDropped };
+    } else {
+      collected = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
+    }
+    const messages = collected.messages;
+    const chars = collected.chars;
     const dropped = collected.dropped;
     if (messages.length === 0) {
       // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
