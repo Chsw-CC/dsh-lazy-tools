@@ -5245,6 +5245,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   后续目标无输入时循环结束，已取得的「尾缺口逐序为空」证明被清掉，调用返回未完成，
       //   原样重试丢掉同一份证明（基线只扫首目标所以没踩中）。记录核验区间，空尾写回用它。
       let verifiedEmptyTailRange = null;
+      // ★ inline 复审（Major，镜像 PR #39 第三十七轮）：追踪选中的目标，用于纯 redo 时调整排除集。
+      let selectedTarget = null;
       for (let ti = 0; ti < scanLimit; ti += 1) {
         const target = targets[ti];
         logFile = null;
@@ -5456,7 +5458,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           }
         }
         // 该目标的日志能喂饱（找到完整候选或前缀兜底）就停止扫描，进入折叠。
-        if (logFile !== null || events.length > 0 || prefixFallback !== null) break;
+        if (logFile !== null || events.length > 0 || prefixFallback !== null) {
+          selectedTarget = target;
+          break;
+        }
       }
       if (logFile === null && prefixFallback !== null) {
         logFile = prefixFallback.candidate;
@@ -5709,10 +5714,23 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：把额外槽目标的 foldedSeqs 并集作为
       //   excludeSeqs 传入——collectMessages 跳过已折坐标，窗口预算不再耗尽在已折消息上，
       //   未折的最后一条能被选入（否则同一批已折消息反复送模型、余额无法清零）。
+      // ★ inline 复审（Major，镜像 PR #39 第三十七轮）：纯 redo 目标的坐标不应被其他目标的
+      //   foldedSeqs 排除——否则待重做消息被排除后输入变空，窗口外消息反而进入模型。
       const excludeFoldedSeqs = (() => {
         const set = new Set();
         for (const t of Array.isArray(targets) ? targets : []) {
           if (Array.isArray(t?.foldedSeqs)) for (const seq of t.foldedSeqs) set.add(Number(seq));
+        }
+        if (set.size === 0) return null;
+        // 纯 redo 目标：移除其范围内的坐标，让待重做消息能被选中。
+        if (selectedTarget?.pureRedo === true) {
+          const redoFrom = Number(selectedTarget.from);
+          const redoEnd = Number(selectedTarget.end);
+          if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
+            for (const seq of [...set]) {
+              if (seq >= redoFrom && seq <= redoEnd) set.delete(seq);
+            }
+          }
         }
         return set.size > 0 ? [...set] : null;
       })();

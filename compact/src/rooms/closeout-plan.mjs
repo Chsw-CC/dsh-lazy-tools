@@ -286,6 +286,12 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     }
     next.partial = true;
   }
+  // ★ inline 复审（Minor，镜像 PR #39 第三十七轮）：跳过纯 redo 目标后，若 redoRanges 仍有余额，
+  //   完成状态不得与存储余额相反——否则回执 partial:false 但 redoRanges 仍有待重做坐标，
+  //   chunkedThrough 被清、续折游标丢失。
+  if (Array.isArray(next.redoRanges) && next.redoRanges.some((r) => r && Number(r.end) >= Number(r.from))) {
+    next.partial = true;
+  }
   if (!next.partial) delete next.chunkedThrough;
   return next.partial === true;
 }
