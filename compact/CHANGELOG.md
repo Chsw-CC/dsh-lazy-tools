@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C754 | GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交 |
 | C753 | GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算 |
 | C752 | GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿） |
 | C751 | GOkifu 第三十四轮审查修复：额外缺口单点入集、窗口钳制与 partial 一致性 |
@@ -681,6 +682,11 @@
 # 更新记录
 
 ## 未发布
+
+### C754 · GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交
+
+- **extra-only 发送边界**：archive-fold 的消息选取此前只传起点不传终点，extra-only 会话的包络末端之外的同会话消息会随提示发给摘要端点。现在 extra-only（rangeEnd 为包络末端）钳到终点；普通会话 rangeEnd=maxSeq 维持原行为（T64 锁定语义不变）。
+- **截断 finish 转交**：脚本此前不把模型的截断状态交给共享结算器——最终响应明确截断（max-tokens/length）但正文非空时，写回扣完额外缺口余额却把该段当完整成果，截断责任丢失。现在 chunk 携带 finish（与引擎同口径），结算器据此登记重做责任。
 
 ### C753 · GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算
 

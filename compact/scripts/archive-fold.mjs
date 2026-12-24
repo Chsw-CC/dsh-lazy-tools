@@ -262,7 +262,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       return map;
     })();
-    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, idBySeq });
+    // ★ 架构复审（镜像 PR #40 第三十六轮）：消息选取落实**发送边界**——extra-only 会话的窗口是
+    //   [首缺口起点, 额外缺口包络末端]，只传起点不传终点时包络末端之外的同会话消息会随提示发给
+    //   摘要端点。仅 extra-only（rangeEnd 为包络末端）钳到终点；普通会话 rangeEnd=maxSeq 维持原
+    //   行为（图尾即日志尾，T64 锁定的语义不变）。干跑不调用模型，--write 才发送。
+    const { messages, chars, dropped } = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: debt.extraGapOnly ? rangeEnd : null, idBySeq });
     if (messages.length === 0) {
       // 候选区间里没有任何待补消息：跳过模型调用和折痕写入，保留原有欠账（不能写空摘要把欠账抹掉）。
       console.log(`  候选区间 ${rangeStart}-${rangeEnd} 没有待补消息，跳过模型调用与折痕写入`);
@@ -374,7 +378,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const applied = applyOfflineFoldToGraph(
       graph,
       {
-        chunks: [{ start, end, text, quality, repaired, model: result.model, ms, usage: result.usage }],
+        chunks: [{
+          start, end, text, quality, repaired, model: result.model, ms, usage: result.usage,
+          // ★ 架构复审（镜像 PR #40 第三十六轮）：把模型的截断状态转交给共享结算器——否则最终
+          //   响应明确截断（max-tokens/length）但正文非空时，写回扣完额外缺口余额却把该段当完整
+          //   成果，既不登记新的重做、也不保护相交的旧重做，截断责任丢失。与引擎 chunk.finish 同口径。
+          finish: typeof result.finish === "string" && result.finish !== "" ? result.finish : null,
+        }],
         coveredStart: start,
         coveredEnd: end,
         // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：补齐逐坐标消息证据——额外槽收缩按
