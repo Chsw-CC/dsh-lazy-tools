@@ -922,3 +922,38 @@ tests["AX-24 facts-only 回退：叙事全拒但事实 SUPPORTED ⇒ 不返回�
   t.eq(out.verdict, "UNVERIFIED", "facts-only 摘要只能是 UNVERIFIED，不能冒充 SUPPORTED");
   t.includes(out.text, "事实守卫：UNVERIFIED", "必须带机器标记行");
 };
+
+tests["C750 额外槽收缩读 result.coveredSeqs 且不越过内部未覆盖事件"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 回归一（inline-1，第三十二轮）：写回收缩曾误读只在 gather 作用域声明的 coveredSeqs，
+  // 额外槽条目有效时抛 ReferenceError 中止写回（引擎零产出、脚本分段写盘被跳过）。改从
+  // result.coveredSeqs 读取后两条路径恢复。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 100, events: 3 }] },
+  };
+  m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 50, coveredSeqs: [1, 50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  const e = g.closeout.offlineUncoveredExtra;
+  t.ok(e !== undefined, "额外槽仍在（不再因 ReferenceError 中止写回）");
+  const entry = Array.isArray(e) ? e[0] : e;
+  t.eq(entry?.end, 100, "终点不变");
+  t.eq(entry?.events, 1, "余额 = 3 条 − 已折 2 条（seq 100 仍欠）");
+
+  // 回归二（inline-2，第三十二轮）：coveredSeqs 不保证连续（工具预算跳过中间消息）。消息在
+  // 1/3/5，折入 1 和 5（3 被内部跳过）⇒ 不能因最大已折序号到端点就删除条目。
+  const g2 = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 5, events: 3 }] },
+  };
+  m.applyOfflineFoldToGraph(g2, {
+    chunks: [{ start: 1, end: 5, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 5, coveredSeqs: [1, 5], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 5, now: 999 });
+  const e2 = g2.closeout.offlineUncoveredExtra;
+  t.ok(e2 !== undefined, "内部有未覆盖事件 ⇒ 条目保留不删除");
+  const entry2 = Array.isArray(e2) ? e2[0] : e2;
+  t.eq(entry2?.events, 1, "余额 = 3 − 2");
+};
