@@ -250,6 +250,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const graphFile = path.join(sessionsRoot, dir, "graph.json");
     const { graph, deltaError, badTail } = loadSessionGraph(graphFile);
     const debt = debtOfGraph(graph);
+    // ★ CodeRabbit 第四十二轮（major）：badTail/deltaError 表示增量接管不完整——只禁删旧增量不够。
+    //   继续发送模型并提升基线会让保留的旧增量与新基线脱钩（base 哈希失配、不再配套），破坏可恢复
+    //   组合；正常加载/重试不能替代人工恢复。在调用模型与提升基线前直接跳过该会话，保留原基线+增量
+    //   组合待人工恢复。
+    if (deltaError || badTail) {
+      console.log(`  ✗ ${dir.slice(0, 16)} 增量重放不完整（${deltaError ? "deltaError" : "badTail"}），跳过发送与基线提升，保留原数据组合待人工恢复`);
+      continue;
+    }
     const logFile = resolveSessionLogFile(home, dir);
     // ★ C523：**活着的会话不要用脚本写**。真机教训（8cc34e32）：脚本写完，宿主那边把内存里的图
     //   一 flush 就覆盖回去了 —— 钱花了、什么都没留下。判据看日志 mtime：5 分钟内有写入就算活着。
@@ -320,12 +328,17 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (extraSlots.length > 0) {
       const perGapMessages = [];
       let perGapDropped = 0;
+      // ★ CodeRabbit 第四十二轮（minor）：共享剩余预算——每缺口都用满 maxChars 会让合并正文超过操作者
+      //   的 --max-chars（额外费用，且超端点限额时所有缺口一起失败且不写回）。现在每缺口按剩余预算收集，
+      //   正文总量不超过 maxChars；用尽后后续缺口留待下轮（缺口余额仍在，不会丢）。
+      let remainingBudget = maxChars;
       for (const g of extraSlots) {
         const from = Number(g?.from ?? g?.start);
         const end = Number(g?.end ?? g?.to);
         if (!Number.isFinite(from) || !Number.isFinite(end) || end < from) continue;
+        if (remainingBudget <= 0) break;
         const r = collectMessages(events, {
-          maxChars,
+          maxChars: remainingBudget,
           fromSeq: from,
           toSeq: end,
           excludeSeqs: Array.isArray(g?.foldedSeqs) && g.foldedSeqs.length > 0 ? g.foldedSeqs : null,
@@ -333,6 +346,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         });
         perGapMessages.push(...r.messages);
         perGapDropped += r.dropped;
+        remainingBudget -= r.messages.reduce((n, m) => n + (m.text?.length ?? 0), 0);
       }
       collected = { messages: perGapMessages, chars: perGapMessages.reduce((n, m) => n + (m.text?.length ?? 0), 0), dropped: perGapDropped };
     } else {

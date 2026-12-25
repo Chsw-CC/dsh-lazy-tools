@@ -173,6 +173,26 @@ export function closeoutTargets(debt, closeout) {
     // 让普通缺口（含落入稀疏 redo 包络者）回到无标记形状，写回方不会把它当纯 redo 跳过。
     if (!(prevRedo && rangeRedo)) delete prev.pureRedo;
   }
+  // ★ CodeRabbit 第四十二轮（inline major）：混合目标合并后从 foldedSeqs 移除落在 redo 区间内的坐标——
+  //   普通额外缺口与 redo 区间合并后 pureRedo 被删、foldedSeqs 却保留；排除集若含 redo 区间内坐标，
+  //   预选与正式折叠都会跳过它，随后 redo 扣减按完整覆盖把整条区间删掉，坐标既未重做也失去责任记录。
+  //   移除 redo 区间内坐标让预选与正式收集同时生效；自动路径（ignoreRedo）不产生 redo 区间，行为不变。
+  const redoRanges = Array.isArray(debt?.redoRanges) ? debt.redoRanges : [];
+  if (redoRanges.length > 0) {
+    for (const target of targets) {
+      if (!Array.isArray(target.foldedSeqs) || target.foldedSeqs.length === 0) continue;
+      const kept = target.foldedSeqs.filter((seq) => {
+        const n = Number(seq);
+        return !redoRanges.some((r) => {
+          const from = Number(r?.from ?? r?.start);
+          const end = Number(r?.end ?? r?.to);
+          return Number.isFinite(from) && Number.isFinite(end) && n >= from && n <= end;
+        });
+      });
+      if (kept.length === 0) delete target.foldedSeqs;
+      else if (kept.length !== target.foldedSeqs.length) target.foldedSeqs = kept;
+    }
+  }
   const events = targets.reduce((sum, r) => sum + r.events, 0);
   const est = debt.tokensPerEvent === null ? null : Math.round(events * debt.tokensPerEvent);
   return { targets, tail: events, est, resume: through > 0, tailThrough };
@@ -293,6 +313,16 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
   //   完成状态不得与存储余额相反——否则回执 partial:false 但 redoRanges 仍有待重做坐标，
   //   chunkedThrough 被清、续折游标丢失。
   if (Array.isArray(next.redoRanges) && next.redoRanges.some((r) => r && Number(r.end) >= Number(r.from))) {
+    next.partial = true;
+  }
+  // ★ CodeRabbit 第四十二轮（inline minor）：额外槽仍有余额时完成状态不得与余额相反。额外槽条目与尾缺口
+  //   目标重叠合并后，retainOfflineTargets 会跳过终点不超已核验边界的合并目标（上方 target.end <=
+  //   accountedEnd 一支）；若不按仍保留的 offlineUncoveredExtra 余额置 partial，chunkedThrough 会被按
+  //   partial 为假删除，debtOfGraph 遂把已折区间重算为尾债。与上方 redoRanges 余额检查同理。
+  const extraBalance = Array.isArray(next.offlineUncoveredExtra)
+    ? next.offlineUncoveredExtra
+    : (next.offlineUncoveredExtra ? [next.offlineUncoveredExtra] : []);
+  if (extraBalance.some((e) => e && Number(e.events) > 0)) {
     next.partial = true;
   }
   if (!next.partial) delete next.chunkedThrough;
