@@ -741,3 +741,20 @@ tests["debtOfGraph 显式小头缺口独立入队"] = (t) => {
   const debt = debtOfGraph(g, { minEvents: 40 });
   t.eq(debt.due, true, "显式小头缺口也判欠（独立入队条件）");
 };
+
+tests["debtOfGraph 额外缺口完整含于尾债范围时不计入权重（第四十四轮 minor）"] = (t) => {
+  // 镜像 PR #40 第四十四轮 inline minor：额外槽缺口 [50,60] 完整落在派生尾债范围
+  // [lastFoldSeq+1, maxSeq] = [41,100] 内（tail=60 已计入这些事件），rankDebts/estTokens 再把
+  // tail 与 gapEvents 相加会对同一欠账重复计权、抬高排序权重与 token 估算。权重口径（gapEvents）
+  // 排除它；explicitExtraGap 入队资格与 extraGapRange 目标区间保留完整事件数（去重不影响补折目标）。
+  const g = mkGraph({
+    seqs: [1, 100],
+    marks: [{ seqStart: 1, seqEnd: 40, trigger: "pressure" }],
+    closeout: { offlineUncoveredExtra: [{ from: 50, end: 60, events: 11 }] },
+  });
+  const debt = debtOfGraph(g, { minEvents: 5 });
+  t.eq(debt.tail, 60, "尾债 = maxSeq - lastFoldSeq = 60");
+  t.eq(debt.gapEvents, 0, "额外缺口完整含于尾债范围 → 权重不计（避免 tail+gapEvents 重复计权）");
+  t.eq(debt.extraGapRange?.events, 11, "目标区间保留完整额外缺口事件数（去重不影响补折目标）");
+  t.eq(debt.due, true, "explicitExtraGap 独立入队资格保留");
+};

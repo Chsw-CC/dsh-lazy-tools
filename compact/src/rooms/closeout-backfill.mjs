@@ -179,6 +179,12 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     ? graph.closeout.offlineUncoveredExtra
     : (graph?.closeout?.offlineUncoveredExtra ? [graph.closeout.offlineUncoveredExtra] : []);
   let extraGapEvents = 0;
+  // ★ CodeRabbit 第四十四轮（inline minor）：权重口径的额外缺口事件数——排除已完整落在派生尾债范围
+  //   [lastFoldSeq+1, maxSeq] 内的额外缺口。tail 已计入这些事件，rankDebts/estTokens 再把 tail 与
+  //   gapEvents 相加会对同一欠账重复计权、抬高排序权重与 token 估算。仅影响权重（gapEvents）；
+  //   explicitExtraGap 入队资格与 extraGapRange/firstExtraGap 目标区间仍用完整 extraGapEvents，
+  //   去重不影响实际补折目标。
+  let extraGapWeightEvents = 0;
   let explicitExtraGap = false;
   // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：记录额外缺口的真实包络——extra-only 会话
   //   （只有第三槽位、无头/尾缺口）的 debt.gap 此前是 {from:1,events:0} 占位区间，archive-fold
@@ -189,6 +195,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   //   包络——包络 [10,150] 会让 closeoutTargets 的目标并集覆盖缺口之间的已折空洞 [61,99]，引擎
   //   据此选消息把已折历史重送模型。其他独立区间继续由额外槽列表逐个传递。
   let firstExtraGap = null;
+  const tailWeightFrom = lastFoldSeq === null ? 1 : lastFoldSeq + 1;
   for (const extraInfo of extraSlots) {
     const events = Math.max(0, Number(extraInfo?.events ?? 0));
     if (events <= 0) continue;
@@ -196,6 +203,8 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     const end = Number(extraInfo.end ?? extraInfo.to);
     if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end >= start) {
       extraGapEvents += events;
+      // 完整落在尾债范围内（start >= tailWeightFrom 且 end <= maxSeq）→ 不计入权重（tail 已覆盖，避免重复计权）。
+      if (!(start >= tailWeightFrom && end <= maxSeq)) extraGapWeightEvents += events;
       explicitExtraGap = true;
       extraGapMinFrom = Math.min(extraGapMinFrom, start);
       extraGapMaxEnd = Math.max(extraGapMaxEnd, end);
@@ -206,7 +215,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
-  const gapEvents = headGapEvents + tailGapExtra + (explicitExtraGap ? extraGapEvents : 0);
+  const gapEvents = headGapEvents + tailGapExtra + (explicitExtraGap ? extraGapWeightEvents : 0);
   // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
   // ignoreRedo（自动补账选队列）：完全忽略重做区间——只有重做欠账的会话不占名额，
   // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
