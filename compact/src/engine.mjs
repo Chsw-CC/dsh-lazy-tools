@@ -5722,13 +5722,22 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           if (Array.isArray(t?.foldedSeqs)) for (const seq of t.foldedSeqs) set.add(Number(seq));
         }
         if (set.size === 0) return null;
-        // 纯 redo 目标：移除其范围内的坐标，让待重做消息能被选中。
+        // 纯 redo 目标：移除其责任坐标，让待重做消息能被选中。
         if (selectedTarget?.pureRedo === true) {
           const redoFrom = Number(selectedTarget.from);
           const redoEnd = Number(selectedTarget.end);
           if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
-            for (const seq of [...set]) {
-              if (seq >= redoFrom && seq <= redoEnd) set.delete(seq);
+            // ★ CodeRabbit 第四十五轮（major 1）：redo 目标携带实发序号 seqs 时，只把这些坐标移出
+            //   排除集（而非整个 [from,end]）——合并不相邻缺口之间的已折正文留在排除集里被拦住，
+            //   只有真正需要重做的消息进入模型。无 seqs 的历史记录维持区间移除。
+            const redoSeqs = Array.isArray(selectedTarget.seqs) && selectedTarget.seqs.length > 0
+              ? selectedTarget.seqs.map(Number) : null;
+            if (redoSeqs !== null) {
+              for (const seq of redoSeqs) set.delete(seq);
+            } else {
+              for (const seq of [...set]) {
+                if (seq >= redoFrom && seq <= redoEnd) set.delete(seq);
+              }
             }
           }
         }

@@ -221,7 +221,10 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
   const redoRanges = ignoreRedo ? [] : (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
     .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
-    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+    // ★ CodeRabbit 第四十五轮（major 1）：欠账读取携带每条重做记录的实发序号 seqs——目标规划
+    //   （closeoutTargets）与引擎采集据此把输入限制到真实成员，而不是外包区间；合并发送的不相邻
+    //   缺口之间的正文不会再随重做目标重送摘要端点。
+    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)), ...(Array.isArray(r.seqs) && r.seqs.length > 0 ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}) }));
   const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
   const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : (extraOnly && firstExtraGap ? firstExtraGap.events : 0);
   const gapStart = headGapEvents > 0

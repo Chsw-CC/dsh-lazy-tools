@@ -253,3 +253,24 @@ tests["重做区间按真实可折 seq 扣减：步骤事件不算欠账，纯�
   applyOfflineFoldToGraph(graph, result2, { rangeStart: 10, rangeEnd: 10 });
   t.eq(graph.closeout?.redoRanges ?? [], [], "全部可折消息完成后重做欠账清空，不留纯步骤死欠账");
 };
+
+tests["第四十五轮 major 2：新截断回执外包区间包含旧重做记录时按实际成员保留未接管责任"] = async (t) => {
+  const graph = fixture();
+  // 旧重做任务 [12,20]（两个不相邻缺口之间的独立重做），实发 seq 13、15。
+  graph.closeout = { redoRanges: [{ from: 12, end: 20, events: 2, seqs: [13, 15] }] };
+  // 新截断回执：合并不相邻缺口 [5,10]+[25,30]，外包 [5,30]，实发 seq 6,8,26,28（不含 13,15）。
+  // 旧行为：外包 [5,30] 完整包含 [12,20] → 直接删除旧记录 → 注销一笔从未交给本次模型处理的旧任务。
+  // 修复：按实际成员核对——13,15 不在实发 seq 中 → 保留旧责任（收敛到真实坐标）。
+  applyOfflineFoldToGraph(graph, {
+    chunks: [{ start: 5, end: 30, text: "合并摘要，完整收尾。", messages: 4, seqs: [6, 8, 26, 28], finish: "max-tokens" }],
+  }, { rangeStart: 5, rangeEnd: 30 });
+  const redos = graph.closeout?.redoRanges ?? [];
+  const preserved = redos.find((r) => Array.isArray(r.seqs) && r.seqs.includes(13));
+  t.ok(preserved, "旧重做记录未被新回执外包区间注销——按实际成员保留未接管责任");
+  t.eq(JSON.stringify(preserved?.seqs), "[13,15]", "保留的记录携带原 seq");
+  t.eq(preserved?.from, 13, "保留记录按实际成员收敛起点");
+  t.eq(preserved?.end, 15, "保留记录按实际成员收敛终点");
+  const added = redos.find((r) => r.from === 5 && r.end === 30);
+  t.ok(added, "新截断回执登记为重做记录");
+  t.eq(JSON.stringify(added?.seqs), "[6,8,26,28]", "新记录携带实发 seq");
+};

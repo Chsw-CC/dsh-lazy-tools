@@ -2554,7 +2554,21 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         return r.from <= redoFrom && r.end >= redoEnd;
       });
       if (!alreadyCovered) {
-        redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
+        // ★ CodeRabbit 第四十五轮（major 2）：新回执外包区间完整包含旧记录时，按实际成员核对再注销——
+        //   旧记录的责任坐标若未被本轮实际发送（chunkSeqs）接管，必须保留，否则注销一笔从未交给本次
+        //   模型处理的旧任务（基线归档不为这组额外缺口发起同一请求，也不把截断状态交给该替换分支；
+        //   引擎严格按序号采集也救不回已消失的中间旧任务）。仅当双方都有 seqs 可核对时做成员级
+        //   保留；无 seq 元数据时维持区间扣减（无法核对成员，保守不注销）。
+        const chunkSet = chunkSeqs !== null ? new Set(chunkSeqs) : null;
+        redoRanges = redoRanges.flatMap((r) => {
+          if (!(redoFrom <= r.from && redoEnd >= r.end)) return [r];
+          if (chunkSet === null) return [r];
+          const rSeqs = Array.isArray(r.seqs) && r.seqs.length > 0 ? r.seqs.map(Number) : null;
+          if (rSeqs === null) return [r];
+          const remain = rSeqs.filter((s) => !chunkSet.has(s));
+          if (remain.length === 0) return [];
+          return [{ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain }];
+        });
         redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents, ...(chunkSeqs === null ? {} : { seqs: chunkSeqs }) });
       }
     }

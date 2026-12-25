@@ -73,7 +73,7 @@ export function closeoutTargets(debt, closeout) {
   //   合并重叠区间时取「与」：只有全部被并区间都承担手动重做责任，合并目标才是纯 redo。写回方据此
   //   区分责任，而不是从合并窗口的端点/计数反推来源（那会在普通缺口落入稀疏 redo 包络、或事件数
   //   恰等于 redo 计数时误判，丢失普通缺口的自动恢复责任）。
-  const addGap = (gap, pureRedo = false, foldedSeqs = null) => {
+  const addGap = (gap, pureRedo = false, foldedSeqs = null, seqs = null) => {
     const from = Number(gap?.from ?? gap?.start);
     const events = Number(gap?.events);
     const end = Number(gap?.end ?? gap?.to ?? (from + events - 1));
@@ -84,12 +84,18 @@ export function closeoutTargets(debt, closeout) {
       if (Array.isArray(foldedSeqs) && foldedSeqs.length > 0) range.foldedSeqs = foldedSeqs;
       // 仅在承担纯手动重做责任时附加 pureRedo:true；普通/合并缺口不带该字段，目标形状保持不变。
       if (pureRedo === true) range.pureRedo = true;
+      // ★ CodeRabbit 第四十五轮（major 1）：redo 目标携带实发序号 seqs——引擎把采集限制到真实成员，
+      //   而不是外包区间；合并发送的不相邻缺口之间的正文不会随重做目标重送摘要端点。
+      if (Array.isArray(seqs) && seqs.length > 0) {
+        const clean = seqs.map(Number).filter(Number.isFinite);
+        if (clean.length > 0) range.seqs = clean;
+      }
       ranges.push(range);
     }
   };
   addGap(debt.gap);
   // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。
-  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true);
+  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true, null, Array.isArray(redo?.seqs) ? redo.seqs : null);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail, false, tail.foldedSeqs);
@@ -146,6 +152,16 @@ export function closeoutTargets(debt, closeout) {
     //   的坐标可能仍需重折），故仅非 redo 区间合并其 foldedSeqs。
     if (!rangeRedo && Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
       prev.foldedSeqs = [...new Set([...(Array.isArray(prev.foldedSeqs) ? prev.foldedSeqs : []), ...range.foldedSeqs])];
+    }
+    // ★ CodeRabbit 第四十五轮（major 1/2）：两个纯 redo 目标合并时（旧责任保留为 remain + 新截断
+    //   回执），并集各自的实发序号 seqs——合并目标的 seqs 代表全部待重做成员，引擎据此把采集限制
+    //   到真实成员而不是外包区间。
+    if (prevRedo && rangeRedo) {
+      const mergedSeqs = [
+        ...(Array.isArray(prev.seqs) ? prev.seqs : []),
+        ...(Array.isArray(range.seqs) ? range.seqs : []),
+      ];
+      if (mergedSeqs.length > 0) prev.seqs = [...new Set(mergedSeqs)];
     }
     if (normalParts) {
       // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：普通责任子区间写回前归并重叠段——混合合并
