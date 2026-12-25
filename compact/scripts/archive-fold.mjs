@@ -489,7 +489,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       { rangeStart, rangeEnd, previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined, provider: "magpie", model: result.model },
     );
     void applied;
-    fs.writeFileSync(graphFile, JSON.stringify(graph, null, 1), "utf8");
+    // ★ CodeRabbit 第四十三轮（major）：原子基线写入——先写临时文件、再 rename 替换（复用持久层提交方式）。
+    //   原地覆盖非原子：进程中断在覆盖中途会留下损坏不可解析的新基线，而绑定旧 base 哈希的旧增量无法
+    //   单独重放；且此写入发生在增量清理之前，拦截不完整重放或修正清理结果都保护不了原基线。临时文件 +
+    //   rename 让旧基线在 rename 提交点之前始终可加载，新基线只在提交点原子生效。
+    const tmpGraphFile = `${graphFile}.tmp`;
+    fs.writeFileSync(tmpGraphFile, JSON.stringify(graph, null, 1), "utf8");
+    fs.renameSync(tmpGraphFile, graphFile);
     // ★ CodeRabbit 第四十轮（#5）：旧增量已随 loadSessionGraph 完整重放进新基线，必须同批清除——
     //   否则绑定旧基线哈希的残帧会被下一次只读降级检查当成「尾部残帧」拒绝（graph-audit C188：
     //   改写基线让 delta 帧 base 哈希失效 ⇒ 整份增量再也回放不了）。★ 第四十一轮（major）：清除的
