@@ -2516,7 +2516,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             if (rightEvents > 0) next.push({ ...stripSeqs(r), from: maxCut + 1, events: rightEvents });
             continue;
           }
-          // 已知覆盖坐标已夹住整个旧区间但事件数仍有剩余：没有可安全定位的坐标，交回下一轮按实际消息收敛。
+          // ★ CodeRabbit Round 47 (inline major): cut coords clamp the whole old range but events
+          //   remain — don't drop the balance. Keep the old range shape with the remaining event
+          //   count so the redo responsibility survives to the next settlement (reviewer: preserve
+          //   remaining events, not discard).
+          next.push({ ...stripSeqs(r), events: remainEvents });
           continue;
         }
         // 没有 seq 元数据的历史区间：按重叠范围与事件数扣减（保守，不按跨度追加欠账）。

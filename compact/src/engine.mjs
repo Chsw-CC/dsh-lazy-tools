@@ -5414,8 +5414,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               excludeSeqs: preExclude,
             }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq))
             : [];
+          // ★ CodeRabbit 第四十七轮（inline major）：纯 redo 目标带 seqs 时，预选同步正式采集的成员
+          //   限制——只含非成员正文的候选不能通过预选而停止搜索（否则正式采集按 seqs 过滤后空产出、
+          //   不再尝试含重做成员的下一份副本，欠账无法核销、同序重试不能推进）。无 seqs 的历史目标
+          //   保留区间兼容行为。
+          const redoMemberSeqs = (target?.pureRedo === true && Array.isArray(target?.seqs) && target.seqs.length > 0)
+            ? new Set(target.seqs.map(Number)) : null;
+          const provisionalMembers = redoMemberSeqs !== null
+            ? provisional.filter((seq) => redoMemberSeqs.has(Number(seq)))
+            : provisional;
           // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
-          const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          const providesInput = provisionalMembers.some((seq) => seq >= rangeStart && seq <= rangeEnd);
           if (!providesInput) {
             // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
             // 仍查找含消息的完整副本，避免空候选遮住更好的日志。

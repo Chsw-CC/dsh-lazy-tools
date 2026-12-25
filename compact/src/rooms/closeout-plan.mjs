@@ -153,15 +153,18 @@ export function closeoutTargets(debt, closeout) {
     if (!rangeRedo && Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
       prev.foldedSeqs = [...new Set([...(Array.isArray(prev.foldedSeqs) ? prev.foldedSeqs : []), ...range.foldedSeqs])];
     }
-    // ★ CodeRabbit 第四十五轮（major 1/2）：两个纯 redo 目标合并时（旧责任保留为 remain + 新截断
-    //   回执），并集各自的实发序号 seqs——合并目标的 seqs 代表全部待重做成员，引擎据此把采集限制
-    //   到真实成员而不是外包区间。
+    // ★ CodeRabbit 第四十五轮（major 1/2）+ 第四十七轮（inline major）：两个纯 redo 目标合并时并集
+    //   各自的实发序号 seqs。但只要任一方无 seqs（在线截断产生无成员记录），合并后的成员集就不完整
+    //   ——若仍限制采集到 seqs，无 seqs 一方的坐标会被排除、其重做责任丢失。此时删除 seqs，让引擎
+    //   回退区间采集，保留两部分的坐标采集（审查者认可「保留该区间的坐标采集」）。
     if (prevRedo && rangeRedo) {
-      const mergedSeqs = [
-        ...(Array.isArray(prev.seqs) ? prev.seqs : []),
-        ...(Array.isArray(range.seqs) ? range.seqs : []),
-      ];
-      if (mergedSeqs.length > 0) prev.seqs = [...new Set(mergedSeqs)];
+      const prevHasSeqs = Array.isArray(prev.seqs) && prev.seqs.length > 0;
+      const rangeHasSeqs = Array.isArray(range.seqs) && range.seqs.length > 0;
+      if (prevHasSeqs && rangeHasSeqs) {
+        prev.seqs = [...new Set([...prev.seqs, ...range.seqs])];
+      } else {
+        delete prev.seqs;
+      }
     }
     if (normalParts) {
       // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：普通责任子区间写回前归并重叠段——混合合并
