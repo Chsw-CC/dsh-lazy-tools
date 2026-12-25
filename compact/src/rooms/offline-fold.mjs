@@ -2320,6 +2320,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   //   ⇒ `debtOfGraph` 永远 `due:true`（tail=0 也一样）⇒ 同一段被**无限重复补账**。
   delete base.partial;
   delete base.offlineUncoveredHead;
+  // ★ CodeRabbit 第四十六轮（inline minor）：删除旧尾槽前保存其 foldedSeqs——额外槽转移（下方
+  //   2436-2438）会把它们合并进新尾槽，但下一次写回会删除旧尾槽并按 result 重建、不复制
+  //   foldedSeqs，排除证据就此丢失。保存后在重建时过滤到新尾区间写回。
+  const priorTailFolded = Array.isArray(base.offlineUncoveredTail?.foldedSeqs) ? base.offlineUncoveredTail.foldedSeqs : [];
   delete base.offlineUncoveredTail;
   graphRef.closeout = {
     ...base,
@@ -2367,6 +2371,18 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
             ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
             events: uncoveredTail,
+            // ★ CodeRabbit 第四十六轮（inline minor）：保留旧尾槽 foldedSeqs（过滤到新尾区间内）——
+            //   额外槽转移的排除证据在写回重建后得以延续，缺口间已折消息不会再次入模。
+            ...(priorTailFolded.length > 0
+              ? (() => {
+                  const tFrom = Number(result?.uncoveredTailStart);
+                  const tEnd = Number(result?.uncoveredTailEnd);
+                  const kept = Number.isFinite(tFrom) && Number.isFinite(tEnd)
+                    ? priorTailFolded.map(Number).filter((s) => Number.isFinite(s) && s >= tFrom && s <= tEnd)
+                    : priorTailFolded.map(Number).filter(Number.isFinite);
+                  return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
+                })()
+              : {}),
           },
         }
       : {}),

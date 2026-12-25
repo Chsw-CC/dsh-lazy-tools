@@ -5748,7 +5748,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           deadline: foldDeadline,
           maxTokensCap: offlineTokens,
         graph,
-        events,
+        // ★ CodeRabbit 第四十六轮（inline minor）：纯 redo 目标带有效 seqs 时，把采集限制到实发成员——
+        //   redo 区间内的非成员坐标（如合并不相邻缺口 1,100 之间已折的 50）不再重送模型；无 seqs 的
+        //   历史记录保留区间兼容行为。
+        events: (selectedTarget?.pureRedo === true && Array.isArray(selectedTarget.seqs) && selectedTarget.seqs.length > 0)
+          ? (() => {
+              const allowed = new Set(selectedTarget.seqs.map(Number));
+              return (Array.isArray(events) ? events : []).filter((e) => e !== null && typeof e === "object" && allowed.has(Number(e.seq)));
+            })()
+          : events,
         rangeStart,
         rangeEnd,
         excludeSeqs: excludeFoldedSeqs,
