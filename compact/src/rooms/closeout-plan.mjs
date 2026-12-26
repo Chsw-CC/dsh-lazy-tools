@@ -202,6 +202,11 @@ export function closeoutTargets(debt, closeout) {
   const redoRanges = Array.isArray(debt?.redoRanges) ? debt.redoRanges : [];
   if (redoRanges.length > 0) {
     for (const target of targets) {
+      // ★ CodeRabbit Round 50 (arch minor): a pure-redo target's own foldedSeqs are its deducted
+      //   coords (Fix C) — preserve them. This filter only strips NORMAL targets' foldedSeqs that
+      //   fall inside a redo range (so redo members aren't excluded from the normal target); it
+      //   must not delete the redo target's own exclusion evidence.
+      if (target.pureRedo === true) continue;
       if (!Array.isArray(target.foldedSeqs) || target.foldedSeqs.length === 0) continue;
       const kept = target.foldedSeqs.filter((seq) => {
         const n = Number(seq);
