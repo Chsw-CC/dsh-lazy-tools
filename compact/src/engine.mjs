@@ -5896,8 +5896,27 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   （sawTailInput，跨目标保留）存在时不得核销：候选 B 在尾区间有正文但不覆盖窗口起点时，
       //   只设反证不会被选中，随后成功折叠的独立目标不得凭候选 A 的空覆盖证据删掉真实欠账。
       if (verifiedEmptyTailRange !== null && !sawTailInput) {
-        const vIdx = targets.findIndex((target) => Number(target?.from) === verifiedEmptyTailRange.from
-          && Number(target?.end) === verifiedEmptyTailRange.end);
+        const vFrom = Number(verifiedEmptyTailRange.from);
+        const vEnd = Number(verifiedEmptyTailRange.end);
+        // ★ CodeRabbit Round 48 (inline minor): the verified empty range may match a mixed target's
+        //   normalParts sub-interval (not the whole target endpoints). Remove the matching normalPart
+        //   (its normal responsibility is settled); when no normalParts remain, drop the target too —
+        //   its redo responsibility lives in redoRanges, so it must not be re-registered as a gap.
+        //   The body counter-evidence guard (sawTailInput) still applies.
+        for (let ti = targets.length - 1; ti >= 0; ti -= 1) {
+          const target = targets[ti];
+          if (Array.isArray(target.normalParts) && target.normalParts.length > 0) {
+            const matchIdx = target.normalParts.findIndex((p) => Number(p.from) === vFrom && Number(p.end) === vEnd);
+            if (matchIdx >= 0) {
+              target.normalParts.splice(matchIdx, 1);
+              if (target.normalParts.length === 0) {
+                delete target.normalParts;
+                targets.splice(ti, 1);
+              }
+            }
+          }
+        }
+        const vIdx = targets.findIndex((target) => Number(target?.from) === vFrom && Number(target?.end) === vEnd);
         if (vIdx >= 0) targets.splice(vIdx, 1);
         const tailNow = candidate.closeout.offlineUncoveredTail;
         const tFrom = Number(tailNow?.from ?? tailNow?.start);

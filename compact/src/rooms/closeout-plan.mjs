@@ -203,6 +203,11 @@ export function closeoutTargets(debt, closeout) {
       const kept = target.foldedSeqs.filter((seq) => {
         const n = Number(seq);
         return !redoRanges.some((r) => {
+          // ★ CodeRabbit Round 48 (inline minor): redo carrying valid seqs — only remove the
+          //   exclusion for actual redo members; a folded non-member (e.g. 50 between gaps 1,100)
+          //   stays excluded so it can't re-enter the model. Legacy no-seqs redo keeps range-based
+          //   removal.
+          if (Array.isArray(r?.seqs) && r.seqs.length > 0) return r.seqs.map(Number).includes(n);
           const from = Number(r?.from ?? r?.start);
           const end = Number(r?.end ?? r?.to);
           return Number.isFinite(from) && Number.isFinite(end) && n >= from && n <= end;
