@@ -922,3 +922,115 @@ tests["AX-24 facts-only 回退：叙事全拒但事实 SUPPORTED ⇒ 不返回�
   t.eq(out.verdict, "UNVERIFIED", "facts-only 摘要只能是 UNVERIFIED，不能冒充 SUPPORTED");
   t.includes(out.text, "事实守卫：UNVERIFIED", "必须带机器标记行");
 };
+
+tests["C750 额外槽收缩读 result.coveredSeqs 且不越过内部未覆盖事件"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 回归一（inline-1，第三十二轮）：写回收缩曾误读只在 gather 作用域声明的 coveredSeqs，
+  // 额外槽条目有效时抛 ReferenceError 中止写回（引擎零产出、脚本分段写盘被跳过）。改从
+  // result.coveredSeqs 读取后两条路径恢复。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 100, events: 3 }] },
+  };
+  m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 50, coveredSeqs: [1, 50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  const e = g.closeout.offlineUncoveredExtra;
+  t.ok(e !== undefined, "额外槽仍在（不再因 ReferenceError 中止写回）");
+  const entry = Array.isArray(e) ? e[0] : e;
+  t.eq(entry?.end, 100, "终点不变");
+  t.eq(entry?.events, 1, "余额 = 3 条 − 已折 2 条（seq 100 仍欠）");
+
+  // 回归二（inline-2，第三十二轮）：coveredSeqs 不保证连续（工具预算跳过中间消息）。消息在
+  // 1/3/5，折入 1 和 5（3 被内部跳过）⇒ 不能因最大已折序号到端点就删除条目。
+  const g2 = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 5, events: 3 }] },
+  };
+  m.applyOfflineFoldToGraph(g2, {
+    chunks: [{ start: 1, end: 5, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 5, coveredSeqs: [1, 5], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 5, now: 999 });
+  const e2 = g2.closeout.offlineUncoveredExtra;
+  t.ok(e2 !== undefined, "内部有未覆盖事件 ⇒ 条目保留不删除");
+  const entry2 = Array.isArray(e2) ? e2[0] : e2;
+  t.eq(entry2?.events, 1, "余额 = 3 − 2");
+};
+
+tests["C754 离线折叠返回 partial 与图状态一致：窗口外额外槽保留即未完成"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // CodeRabbit 第三十八轮（offline-fold.mjs:2440/2558）：窗口外额外槽条目被保留（kept>0）时
+  // graphRef.closeout.partial 置 true（2440），但返回值只看局部 partial（uncoveredHead/Tail/
+  // remainingGap）与 redoRanges——无 redo 时返回 partial:false，与图状态不一致。返回值须纳入
+  // graphRef.closeout.partial，确保调用方据返回值判断「是否还有欠账」时与图一致。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 100, events: 3 }] },
+  };
+  const out = m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 1, coveredEnd: 50, coveredSeqs: [1, 50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  t.eq(g.closeout.partial, true, "图状态：窗口外额外槽保留 ⇒ partial:true");
+  t.eq(out.partial, true, "返回值 partial 应为 true（与图状态一致，无 redo 也不例外）");
+};
+
+tests["C755 额外槽转移到尾槽继承 foldedSeqs（第三十九轮 #7）"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // CodeRabbit 第三十九轮（#7，offline-fold.mjs:2431）：推进后的额外槽 [eFrom,eEnd] 完整落入
+  // 新尾缺口时条目被删除（尾槽承担职责），但已折坐标证据 foldedSeqs 随条目丢弃。尾缺口后续
+  // 被重新定标时引擎无法排除已折消息、同一批消息再次送模型。尾槽须继承条目的 foldedSeqs。
+  // 场景：额外槽 [50,60]×2（消息 50/60），本轮折入 50 ⇒ 游标推进到 51、余额 1；
+  // 新尾缺口 [51,60]×1 恰好接住 ⇒ 转移分支触发。
+  const g = {
+    foldMarks: [],
+    closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 50, end: 60, events: 2 }] },
+  };
+  m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 50, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 50, coveredSeqs: [50], uncoveredHead: 0,
+    uncoveredTail: 1, uncoveredTailStart: 51, uncoveredTailEnd: 60,
+  }, { rangeStart: 1, rangeEnd: 100, now: 999 });
+  t.eq(g.closeout.offlineUncoveredExtra, undefined, "转移后额外槽删除（尾槽承担职责）");
+  t.ok(Array.isArray(g.closeout.offlineUncoveredTail?.foldedSeqs), "尾槽继承 foldedSeqs 数组");
+  t.eq(g.closeout.offlineUncoveredTail?.foldedSeqs?.includes(50), true, "尾槽 foldedSeqs 含已折消息 50");
+};
+
+tests["C751 额外槽 foldedSeqs 去重：重复折入同一消息不重复抵扣"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 镜像 PR #40 第三十三轮：collectMessages 不排除已折消息，同一条消息可能被重复折入。
+  // 消息 1/30/60、每轮预算 1 条：折 1、折 30 后再折 30 ⇒ 旧实现余额扣到零删槽，60 仍未折。
+  // foldedSeqs 持久化后只扣本轮新折入的消息，重复折入扣 0。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0, offlineUncoveredExtra: [{ from: 1, end: 60, events: 3 }] } };
+  const fold = (seqs) => m.applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 1, end: 60, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: Math.min(...seqs), coveredEnd: Math.max(...seqs), coveredSeqs: seqs, uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 1, rangeEnd: 60, now: 1 });
+  const entryOf = () => { const e = g.closeout.offlineUncoveredExtra; return Array.isArray(e) ? e[0] : e; };
+  fold([1]);
+  t.eq(entryOf()?.events, 2, "折 1 后余额 2");
+  fold([30]);
+  t.eq(entryOf()?.events, 1, "折 30 后余额 1");
+  fold([30]);
+  t.ok(g.closeout.offlineUncoveredExtra !== undefined, "重复折 30 不删槽（60 仍未折）");
+  t.eq(entryOf()?.events, 1, "重复折 30 不重复抵扣");
+  fold([60]);
+  t.eq(g.closeout.offlineUncoveredExtra, undefined, "折 60 后全部结清删槽");
+};
+
+tests["C752 collectMessages excludeSeqs 跳过已折消息"] = async (t) => {
+  const m = await import("../src/rooms/offline-fold.mjs");
+  // 镜像 PR #40 第三十五轮：额外槽恢复路径排除已折消息，窗口预算不再耗尽在已折消息上。
+  const events = [
+    { seq: 1, type: "user/message", data: { content: "alpha" } },
+    { seq: 4, type: "user/message", data: { content: "beta" } },
+    { seq: 8, type: "user/message", data: { content: "gamma" } },
+  ];
+  const all = m.collectMessages(events, { maxChars: 60_000 });
+  t.eq(all.messages.length, 3, "无排除选 3 条");
+  const excl = m.collectMessages(events, { maxChars: 60_000, excludeSeqs: [4] });
+  t.eq(excl.messages.length, 2, "排除 seq 4 后选 2 条");
+  const exclSet = m.collectMessages(events, { maxChars: 60_000, excludeSeqs: new Set([1, 8]) });
+  t.eq(exclSet.messages.length, 1, "Set 排除也生效");
+};

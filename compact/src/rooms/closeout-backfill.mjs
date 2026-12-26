@@ -87,7 +87,14 @@ export function closeoutSettles(closeout) {
 export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo = false } = {}) {
   const marks = Array.isArray(graph?.foldMarks) ? graph.foldMarks : [];
   const last = marks.filter((mark) => Number.isFinite(Number(mark?.seqEnd))).at(-1);
-  const lastFoldSeq = last === undefined ? null : Number(last.seqEnd);
+  // ★ 架构复审（minor，第九轮）：在线分段的提交游标（chunkedThrough）也是已折边界——
+  //   全部在线段已提交、只剩截断重做的会话，tail 必须按游标算 0，否则自动扫描把它当
+  //   普通尾债入队（占用排序/尝试名额后执行器 no-range 空转），延误真正有欠账的会话。
+  const onlineThrough = Number(graph?.closeout?.chunkedThrough);
+  const markFoldSeq = last === undefined ? null : Number(last.seqEnd);
+  const lastFoldSeq = Number.isFinite(onlineThrough) && onlineThrough > 0
+    ? (markFoldSeq === null ? onlineThrough : Math.max(markFoldSeq, onlineThrough))
+    : markFoldSeq;
   let maxSeq = 0;
   for (const node of Object.values(graph?.nodes ?? {})) {
     const seq = Number(node?.seq);
@@ -145,6 +152,14 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   const headGapEvents = Math.max(0, Number(graph?.closeout?.offlineUncoveredHead?.events ?? 0));
   // ★ C523：兼容两种历史写法（`from` 是新的，`start` 是脚本早期写的）—— 两种都要认，否则游标永远是 1
   const gapHead = graph?.closeout?.offlineUncoveredHead ?? {};
+  // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：带显式区间的头缺口与显式尾缺口/额外槽同口径
+  //   ——构成**独立入队条件**（不受 minEvents 门槛限制）。否则额外槽缺口被移入头槽后（写回清空
+  //   额外槽、retain 把早期缺口放进头槽）会失去自动恢复资格：事件数低于门槛、extra 又已清空，
+  //   会话从此不再被选中。
+  const headStart = Number(gapHead.from ?? gapHead.start);
+  const headEnd = Number(gapHead.end ?? gapHead.to);
+  const explicitHeadGap = headGapEvents > 0 && Number.isFinite(headStart)
+    && Number.isFinite(headEnd) && headStart > 0 && headEnd >= headStart;
   // 前缀日志折叠留下的未核实尾部带明确区间时必须进入筛选；普通尾巴（无区间）仍走 tail 门槛。
   const tailInfo = graph?.closeout?.offlineUncoveredTail ?? {};
   const tailGapEvents = Math.max(0, Number(tailInfo.events ?? 0));
@@ -156,25 +171,75 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     Number.isFinite(tailEnd) &&
     tailStart > 0 &&
     tailEnd >= tailStart;
+  // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：第三槽位的独立普通缺口同样计入欠账——
+  //   只因头/尾两槽被占而落入第三槽位的缺口，若不计入则既不触发补账也不会再被推导。
+  // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：多段列表逐段累计；任一有效段都构成**独立
+  //   入队条件**（与显式尾缺口同口径，不受入队门槛限制——低于门槛的未核实缺口仍需补折核销）。
+  const extraSlots = Array.isArray(graph?.closeout?.offlineUncoveredExtra)
+    ? graph.closeout.offlineUncoveredExtra
+    : (graph?.closeout?.offlineUncoveredExtra ? [graph.closeout.offlineUncoveredExtra] : []);
+  let extraGapEvents = 0;
+  // ★ CodeRabbit 第四十四轮（inline minor）：权重口径的额外缺口事件数——排除已完整落在派生尾债范围
+  //   [lastFoldSeq+1, maxSeq] 内的额外缺口。tail 已计入这些事件，rankDebts/estTokens 再把 tail 与
+  //   gapEvents 相加会对同一欠账重复计权、抬高排序权重与 token 估算。仅影响权重（gapEvents）；
+  //   explicitExtraGap 入队资格与 extraGapRange/firstExtraGap 目标区间仍用完整 extraGapEvents，
+  //   去重不影响实际补折目标。
+  let extraGapWeightEvents = 0;
+  let explicitExtraGap = false;
+  // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：记录额外缺口的真实包络——extra-only 会话
+  //   （只有第三槽位、无头/尾缺口）的 debt.gap 此前是 {from:1,events:0} 占位区间，archive-fold
+  //   直接拿 debt.gap.from 当起点、maxSeq 当终点，会把缺口之外的已折历史重送模型。
+  let extraGapMinFrom = Infinity;
+  let extraGapMaxEnd = -Infinity;
+  // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：debt.gap 指向**第一个实际额外缺口**而非统计
+  //   包络——包络 [10,150] 会让 closeoutTargets 的目标并集覆盖缺口之间的已折空洞 [61,99]，引擎
+  //   据此选消息把已折历史重送模型。其他独立区间继续由额外槽列表逐个传递。
+  let firstExtraGap = null;
+  const tailWeightFrom = lastFoldSeq === null ? 1 : lastFoldSeq + 1;
+  for (const extraInfo of extraSlots) {
+    const events = Math.max(0, Number(extraInfo?.events ?? 0));
+    if (events <= 0) continue;
+    const start = Number(extraInfo.from ?? extraInfo.start);
+    const end = Number(extraInfo.end ?? extraInfo.to);
+    if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end >= start) {
+      extraGapEvents += events;
+      // 完整落在尾债范围内（start >= tailWeightFrom 且 end <= maxSeq）→ 不计入权重（tail 已覆盖，避免重复计权）。
+      if (!(start >= tailWeightFrom && end <= maxSeq)) extraGapWeightEvents += events;
+      explicitExtraGap = true;
+      extraGapMinFrom = Math.min(extraGapMinFrom, start);
+      extraGapMaxEnd = Math.max(extraGapMaxEnd, end);
+      if (firstExtraGap === null) firstExtraGap = { from: start, end, events };
+    }
+  }
+  const extraOnly = explicitExtraGap && headGapEvents <= 0 && !explicitTailGap;
   // 权重口径：tail 已经覆盖了当前未折的尾部，显式尾部缺口若落在同一段里就不能再加一次；
   // 只有 tail 未覆盖到的额外尾部缺口才计入。独立的前段缺口始终额外计入。
   const tailGapExtra = explicitTailGap ? Math.max(0, tailGapEvents - tail) : 0;
-  const gapEvents = headGapEvents + tailGapExtra;
+  const gapEvents = headGapEvents + tailGapExtra + (explicitExtraGap ? extraGapWeightEvents : 0);
   // 截断折痕的独立重做区间：与常规未覆盖头/尾并存，任何区间都不因另一个区间存在而丢失。
   // ignoreRedo（自动补账选队列）：完全忽略重做区间——只有重做欠账的会话不占名额，
   // 但会话的常规头/尾欠账仍照常判定，不因存在重做区间而把整个会话剔除（架构意见）。
   const redoRanges = ignoreRedo ? [] : (Array.isArray(graph?.closeout?.redoRanges) ? graph.closeout.redoRanges : [])
     .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.end)) && Number(r.end) >= Number(r.from))
-    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)) }));
+    // ★ CodeRabbit 第四十五轮（major 1）：欠账读取携带每条重做记录的实发序号 seqs——目标规划
+    //   （closeoutTargets）与引擎采集据此把输入限制到真实成员，而不是外包区间；合并发送的不相邻
+    //   缺口之间的正文不会再随重做目标重送摘要端点。
+    .map((r) => ({ from: Number(r.from), end: Number(r.end), events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)), ...(Array.isArray(r.seqs) && r.seqs.length > 0 ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}), ...(Array.isArray(r.foldedSeqs) && r.foldedSeqs.length > 0 ? { foldedSeqs: r.foldedSeqs.map(Number).filter(Number.isFinite) } : {}) }));
   const redoEvents = redoRanges.reduce((sum, r) => sum + r.events, 0);
-  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : 0;
+  const gapRangeEvents = headGapEvents > 0 ? headGapEvents : explicitTailGap ? tailGapEvents : (extraOnly && firstExtraGap ? firstExtraGap.events : 0);
   const gapStart = headGapEvents > 0
     ? Number(gapHead.from ?? gapHead.start ?? 1) || 1
-    : explicitTailGap ? tailStart : 1;
+    : explicitTailGap ? tailStart : (extraOnly && firstExtraGap ? firstExtraGap.from : 1);
   const gapEnd = headGapEvents > 0
     ? Number(gapHead.end ?? gapHead.to)
-    : explicitTailGap ? tailEnd : NaN;
-  const hasGap = headGapEvents > 0 || explicitTailGap;
+    : explicitTailGap ? tailEnd : (extraOnly && firstExtraGap ? firstExtraGap.end : NaN);
+  const hasGap = headGapEvents > 0 || explicitTailGap || explicitExtraGap;
+  // ★ CodeRabbit CLI Round 49 (minor): standalone tail (no head) — debt.gap is the tail; carry
+  //   the tail slot's foldedSeqs so the exclusion evidence survives into closeoutTargets'
+  //   addGap(debt.gap) (otherwise folded messages between gaps re-enter the model).
+  const gapIsTail = headGapEvents <= 0 && explicitTailGap;
+  const gapFolded = gapIsTail && Array.isArray(tailInfo.foldedSeqs) && tailInfo.foldedSeqs.length > 0
+    ? tailInfo.foldedSeqs : null;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -196,7 +261,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // 已按段开始的补账即使只剩很短一段，也要能进入下一轮继续。
   const through = Number(graph?.closeout?.chunkedThrough);
   const resume = graph?.closeout?.partial === true && through > 0 && (hasGap || through < maxSeq);
-  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
+  const due = resume || (hasGap && gapEvents >= minEvents) || explicitTailGap || explicitExtraGap || explicitHeadGap || redoRanges.length > 0 || (!closedOut && tail >= minEvents);
   return {
     maxSeq,
     lastFoldSeq,
@@ -210,7 +275,8 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     // ★ T75（P0）：`gap.end` = 最后一个未覆盖可折事件的**真实 seq**。
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
-    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}) } } : {}),
+    ...(extraOnly ? { extraGapOnly: true, gapSource: "extra", extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}) } } : {}),
     due,
     ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };
