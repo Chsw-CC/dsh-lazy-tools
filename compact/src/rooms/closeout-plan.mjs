@@ -136,14 +136,14 @@ export function closeoutTargets(debt, closeout) {
     if (prevRedo !== rangeRedo) {
       normalParts = [];
       if (!prevRedo) {
-        normalParts.push(...(Array.isArray(prev.normalParts) ? prev.normalParts : [{ from: prev.from, end: prev.end, events: prev.events }]));
+        normalParts.push(...(Array.isArray(prev.normalParts) ? prev.normalParts : [{ from: prev.from, end: prev.end, events: prev.events, ...(Array.isArray(prev.foldedSeqs) && prev.foldedSeqs.length > 0 ? { foldedSeqs: prev.foldedSeqs } : {}) }]));
       } else if (Array.isArray(prev.normalParts)) {
         normalParts.push(...prev.normalParts);
       }
-      if (!rangeRedo) normalParts.push({ from: range.from, end: range.end, events: range.events });
+      if (!rangeRedo) normalParts.push({ from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}) });
     } else if (!rangeRedo && Array.isArray(prev.normalParts)) {
       // 混合目标继续并入普通区间：追加进普通责任子区间。
-      normalParts = [...prev.normalParts, { from: range.from, end: range.end, events: range.events }];
+      normalParts = [...prev.normalParts, { from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}) }];
     }
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
