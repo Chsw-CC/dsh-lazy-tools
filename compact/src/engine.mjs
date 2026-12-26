@@ -1027,9 +1027,17 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (stats === null || stats.readError === true || stats.unsupported === true
           || stats.foreignSessionHeader === true || Number(stats.badFrames) > 0 || Number(stats.badLines) > 0) continue;
         if (sid !== null && !sessionLogMatchesId(events, sid)) continue;
+        // ★ CodeRabbit Round 53 (inline major): only trust an EMPTY member set when the candidate
+        //   actually COVERS the target range. A clean candidate that ends before the range (e.g.
+        //   0..9 for target [10,90]) has in-range seqs [] but proves nothing - returning it would
+        //   drop the truncated segment's redo. Require the log to reach the range end; otherwise
+        //   keep looking at later candidates (all-unconfirmed -> null, preserving coordinate duty).
+        let logEnd = -Infinity;
+        for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && s > logEnd) logEnd = s; }
+        if (!(logEnd >= to)) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
-        return [...new Set(seqs)];  // first COMPLETE identity-matching candidate is authoritative
+        return [...new Set(seqs)];  // first COMPLETE identity-matching candidate that COVERS the range
       }
     } catch { /* fall through */ }
     return null;  // no COMPLETE candidate - members unconfirmable; caller preserves coordinate-range redo
