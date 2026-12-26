@@ -1535,6 +1535,12 @@ async function lateUsageReceipt(attempt, firstUsage, firstCalls) {
 export async function runOfflineFold({
   graph,
   events,
+  // ★ CodeRabbit Round 50 (inline minor): the coverage endpoint for debt computation
+  //   (uncoveredFoldable) uses the ORIGINAL unfiltered log; the summary input (collectMessages)
+  //   keeps the seqs member restriction. The engine passes member-filtered `events` plus the
+  //   unfiltered log here, so a fully-covering candidate isn't misjudged as a short log (which
+  //   would mint a spurious normal tail gap and re-send folded non-members). Defaults to `events`.
+  coverageEvents = null,
   rangeStart,
   rangeEnd,
   maxChars = 60_000,
@@ -1885,7 +1891,7 @@ export async function runOfflineFold({
   //   判据与 `collectMessages` **同源**（C481：`tool/result` 不进折叠输入 ⇒ 它也不算可折事件）。
   //   注意 `coverageOf` 的 uncovered 是**死值**（生产只用它的 start/end），所以必须在这里改。
   //   只算一次再复用：每段折完都要跑这两行，重复收集全量消息是纯浪费（子代理实测指出）。
-  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
+  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(coverageEvents ?? events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
 /** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */

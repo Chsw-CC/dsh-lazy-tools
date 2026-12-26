@@ -5769,6 +5769,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               return (Array.isArray(events) ? events : []).filter((e) => e !== null && typeof e === "object" && allowed.has(Number(e.seq)));
             })()
           : events,
+        // ★ CodeRabbit Round 50 (inline minor): uncoveredFoldable's coverage endpoint uses the
+        //   ORIGINAL unfiltered log (events), not the member-filtered summary input above — a
+        //   fully-covering candidate must not be misjudged as a short log.
+        coverageEvents: events,
         rangeStart,
         rangeEnd,
         excludeSeqs: excludeFoldedSeqs,
