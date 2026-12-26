@@ -1039,6 +1039,18 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         let logEnd = -Infinity;
         for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && s > logEnd) logEnd = s; }
         if (!(logEnd >= to)) continue;
+        // ★ CodeRabbit Round 54 (major): also require the log to cover the range START. A candidate
+        //   with a matching header but a missing prefix (e.g. only seq 50-90 for range [10,90]) passes
+        //   logEnd>=to, yet would become the authoritative member set and drop the start's messages
+        //   (seq 10) from redo responsibility. streamSessionEvents does not validate seq continuity,
+        //   so check it here: compute the first NON-HEADER seq (the session header is not a range
+        //   event) and require the log to start at or before the range.
+        let logStart = Infinity;
+        for (const e of events) {
+          if (e !== null && typeof e === "object" && e.type === "session") continue;
+          const s = Number(e?.seq); if (Number.isFinite(s) && s < logStart) logStart = s;
+        }
+        if (!(logStart <= from)) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
         return [...new Set(seqs)];  // first COMPLETE identity-matching candidate that COVERS the range

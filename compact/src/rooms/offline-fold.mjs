@@ -2530,7 +2530,13 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           continue;
         }
         if (cutSeqs) {
-          const inside = cutSeqs.filter((seq) => seq >= r.from && seq <= r.end);
+          // ★ CodeRabbit Round 54 (major): exclude coords already in foldedSeqs BEFORE computing the
+          //   deduction. The mixed-target path (closeout-plan strips redo-envelope exclusions) can
+          //   re-send an already-folded coord; without this, a repeated completion deducts the balance
+          //   a second time and repeated re-folds can drive it to zero while other members are still
+          //   unfinished. Only genuinely new coords deduct.
+          const alreadyFolded = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []);
+          const inside = cutSeqs.filter((seq) => seq >= r.from && seq <= r.end && !alreadyFolded.has(seq));
           if (inside.length === 0) { next.push(r); continue; }
           const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
           const remainEvents = Math.max(0, rEvents - inside.length);

@@ -173,20 +173,24 @@ export function closeoutTargets(debt, closeout) {
       //   target so the engine's member whitelist (seqs ∪ normalParts) works in BOTH merge orders.
       //   Order A (prev=redo) already kept prev.seqs; order B (prev=normal) dropped range.seqs with
       //   the range object, leaving the merged target seqs-less and the whitelist off - the redo
-      //   envelope's non-member body then entered the request. Chained merges union the seqs; any
-      //   redo side without seqs drops them (incomplete member evidence - same rule as the
-      //   both-redo branch above), falling back to range collection.
+      //   envelope's non-member body then entered the request.
+      // ★ CodeRabbit Round 54 (minor): a chained merge (R1+N then +R2) leaves prev as a mixed target
+      //   (pureRedo already deleted) that still carries R1's members - preserve them in the union
+      //   instead of overwriting with R2's, or R1's pending redo members get excluded by the whitelist.
+      //   And once ANY redo side lacked seqs the member evidence is incomplete: keep seqs dropped
+      //   (tracked via redoMembersIncomplete, which persists across the chain) so a later precise
+      //   range can't re-enable an incomplete whitelist.
       const prevHasSeqs = Array.isArray(prev.seqs) && prev.seqs.length > 0;
       const rangeHasSeqs = Array.isArray(range.seqs) && range.seqs.length > 0;
-      const redoHasSeqs = (prevRedo && prevHasSeqs) || (rangeRedo && rangeHasSeqs);
-      const redoMissingSeqs = (prevRedo && !prevHasSeqs) || (rangeRedo && !rangeHasSeqs);
-      if (redoHasSeqs && !redoMissingSeqs) {
+      const redoMissingSeqs = (prevRedo && !prevHasSeqs) || (rangeRedo && !rangeHasSeqs) || prev.redoMembersIncomplete === true;
+      if (redoMissingSeqs) {
+        delete prev.seqs;
+        prev.redoMembersIncomplete = true;
+      } else {
         const mergedSeqs = new Set();
-        if (prevRedo && prevHasSeqs) for (const s of prev.seqs) mergedSeqs.add(Number(s));
+        if (prevHasSeqs) for (const s of prev.seqs) mergedSeqs.add(Number(s));
         if (rangeRedo && rangeHasSeqs) for (const s of range.seqs) mergedSeqs.add(Number(s));
         prev.seqs = [...mergedSeqs].filter(Number.isFinite);
-      } else if (redoMissingSeqs) {
-        delete prev.seqs;
       }
     }
     if (normalParts) {
