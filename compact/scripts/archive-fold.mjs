@@ -118,7 +118,15 @@ export function resolveSessionLogFile(home, sessionDirName) {
  */
 export function logEventsTrusted(events, sessionDirName) {
   const first = Array.isArray(events) ? events[0] : null;
-  if (first === null || typeof first !== "object" || first.type !== "session") return true;
+  if (first === null || typeof first !== "object" || first.type !== "session") {
+    // ★ CodeRabbit Round 52 (arch major): a headless first event no longer means "trust blindly".
+    //   Scan the WHOLE log for a session header bound to a DIFFERENT session - a spliced or
+    //   misplaced copy carrying another session's header must not represent this session at the
+    //   summary endpoint (the old code only ran this check when the first event was a session
+    //   header). A genuine headless fixture (no foreign session header anywhere) stays trusted.
+    return !(Array.isArray(events) && events.some((e) => e !== null && typeof e === "object"
+      && e.type === "session" && typeof e.id === "string" && e.id !== "" && e.id !== sessionDirName));
+  }
   // 无 id 的会话型噪声（旧夹具/半截日志）不是有效会话头，不拦；真实日志首条必为
   // {type:"session", id}，外来会话日志的 id 会被引擎校验拦下。
   if (typeof first.id !== "string" || first.id === "") return true;
