@@ -3018,7 +3018,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
               //   later complete candidate refines it. Confirmed-but-empty -> nothing to redo.
               const redo = pendingSeqs !== null
                 ? (pendingSeqs.length > 0 ? { from: truncFrom, end: truncTo, events: pendingSeqs.length, seqs: pendingSeqs } : null)
-                : { from: truncFrom, end: truncTo, events: truncTo - truncFrom + 1 };
+                // ★ CodeRabbit Round 53 (inline minor): members unconfirmable (no complete candidate).
+                //   Keep the coordinate responsibility but mark it - the settlement must NOT message-
+                //   deduct this span (it isn't a message count; step coords would leave a phantom
+                //   balance that never settles). A later complete log refines seqs + balance.
+                : { from: truncFrom, end: truncTo, events: truncTo - truncFrom + 1, membersUnconfirmed: true };
               if (redo !== null) {
                 carried.redoRanges = [
                   ...(Array.isArray(carried.redoRanges) ? carried.redoRanges : []),

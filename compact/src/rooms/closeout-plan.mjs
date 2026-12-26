@@ -168,6 +168,26 @@ export function closeoutTargets(debt, closeout) {
       } else {
         delete prev.seqs;
       }
+    } else if (prevRedo !== rangeRedo) {
+      // ★ CodeRabbit Round 53 (arch minor): mixed merge - carry the redo side's seqs onto the merged
+      //   target so the engine's member whitelist (seqs ∪ normalParts) works in BOTH merge orders.
+      //   Order A (prev=redo) already kept prev.seqs; order B (prev=normal) dropped range.seqs with
+      //   the range object, leaving the merged target seqs-less and the whitelist off - the redo
+      //   envelope's non-member body then entered the request. Chained merges union the seqs; any
+      //   redo side without seqs drops them (incomplete member evidence - same rule as the
+      //   both-redo branch above), falling back to range collection.
+      const prevHasSeqs = Array.isArray(prev.seqs) && prev.seqs.length > 0;
+      const rangeHasSeqs = Array.isArray(range.seqs) && range.seqs.length > 0;
+      const redoHasSeqs = (prevRedo && prevHasSeqs) || (rangeRedo && rangeHasSeqs);
+      const redoMissingSeqs = (prevRedo && !prevHasSeqs) || (rangeRedo && !rangeHasSeqs);
+      if (redoHasSeqs && !redoMissingSeqs) {
+        const mergedSeqs = new Set();
+        if (prevRedo && prevHasSeqs) for (const s of prev.seqs) mergedSeqs.add(Number(s));
+        if (rangeRedo && rangeHasSeqs) for (const s of range.seqs) mergedSeqs.add(Number(s));
+        prev.seqs = [...mergedSeqs].filter(Number.isFinite);
+      } else if (redoMissingSeqs) {
+        delete prev.seqs;
+      }
     }
     if (normalParts) {
       // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：普通责任子区间写回前归并重叠段——混合合并
