@@ -1015,23 +1015,24 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         ? lookup.files : (lookup.file ? [lookup.file] : []);
       for (const file of candidates) {
         const events = [];
-        // A partial read (live-log tail mid-write) still yields the past-range events we need; use
-        // whatever was collected rather than discarding on throw.
         let stats = null;
         try { stats = streamSessionEvents(file, (event) => { events.push(event); }); } catch { stats = null; }
-        // ★ CodeRabbit Round 51 (inline major): validate the log's session identity before trusting
-        //   its seqs. #findLocalSessionLog only collects candidates by directory name; a misplaced
-        //   same-name log must not become this session's redo evidence. Apply the same identity check
-        //   the offline scan uses (foreignSessionHeader / sessionLogMatchesId), and on a mismatch
-        //   continue to the next candidate instead of persisting a mismatched log's seqs.
-        if (stats?.foreignSessionHeader === true) continue;
+        // ★ CodeRabbit Round 51 (inline major) + Round 52 (inline minor / arch major): validate session
+        //   identity AND candidate completeness. #findLocalSessionLog only collects by directory name,
+        //   so a misplaced same-name log must not become this session's redo evidence. AND a candidate
+        //   with bad frames/lines/read error/unsupported can't prove its member set is complete - using
+        //   its partial subset as authoritative seqs would silently drop messages (a bad frame missing
+        //   member 50 -> seqs [10,90], and 50 would be neither re-folded nor kept as debt). Skip
+        //   incomplete candidates and keep looking for a COMPLETE identity-matching one.
+        if (stats === null || stats.readError === true || stats.unsupported === true
+          || stats.foreignSessionHeader === true || Number(stats.badFrames) > 0 || Number(stats.badLines) > 0) continue;
         if (sid !== null && !sessionLogMatchesId(events, sid)) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
-        if (seqs.length > 0) return [...new Set(seqs)];
+        return [...new Set(seqs)];  // first COMPLETE identity-matching candidate is authoritative
       }
-    } catch { /* log unreadable */ }
-    return [];
+    } catch { /* fall through */ }
+    return null;  // no COMPLETE candidate - members unconfirmable; caller preserves coordinate-range redo
   }
 
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
@@ -3001,11 +3002,21 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             const truncFrom = Number(newMark.seqStart);
             const truncTo = Number(newMark.seqEnd);
             const pendingSeqs = this.#pendingFoldSeqsIn(session, truncFrom, truncTo);
-            if (pendingSeqs.length > 0 && Number.isFinite(truncFrom) && Number.isFinite(truncTo) && truncTo >= truncFrom) {
-              carried.redoRanges = [
-                ...(Array.isArray(carried.redoRanges) ? carried.redoRanges : []),
-                { from: truncFrom, end: truncTo, events: pendingSeqs.length, seqs: pendingSeqs },
-              ];
+            if (Number.isFinite(truncFrom) && Number.isFinite(truncTo) && truncTo >= truncFrom) {
+              // ★ CodeRabbit Round 52 (arch major): pendingSeqs is the seqs from a COMPLETE candidate,
+              //   or null when no candidate could confirm the members. Confirmed -> register with the
+              //   actual seqs. Unconfirmable -> still preserve the coordinate-range redo responsibility
+              //   (events = span) so the truncated segment isn't cancelled from the backfill queue; a
+              //   later complete candidate refines it. Confirmed-but-empty -> nothing to redo.
+              const redo = pendingSeqs !== null
+                ? (pendingSeqs.length > 0 ? { from: truncFrom, end: truncTo, events: pendingSeqs.length, seqs: pendingSeqs } : null)
+                : { from: truncFrom, end: truncTo, events: truncTo - truncFrom + 1 };
+              if (redo !== null) {
+                carried.redoRanges = [
+                  ...(Array.isArray(carried.redoRanges) ? carried.redoRanges : []),
+                  redo,
+                ];
+              }
             }
           }
         }

@@ -2319,6 +2319,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       end: Number(r.end),
       events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)),
       ...(Array.isArray(r.seqs) ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}),
+      // ★ CodeRabbit Round 52 (outside-diff major): preserve the old record's foldedSeqs when
+      //   rebuilding prior redo ranges - dropping them lost the exclusion evidence, so a later
+      //   budget-limited backfill could delete the redo responsibility for still-unfolded members.
+      ...(Array.isArray(r.foldedSeqs) ? { foldedSeqs: r.foldedSeqs.map(Number).filter(Number.isFinite) } : {}),
     }));
   delete base.redoRanges;
   delete base.truncatedRedo;
@@ -2492,6 +2496,19 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       const { seqs: _ignored, ...rest } = r;
       return rest;
     };
+    // ★ CodeRabbit Round 52 (outside-diff major): a shrink branch narrows the range to a
+    //   sub-window. Build the shrunk record dropping seqs and filtering foldedSeqs to the new
+    //   [from, end] so the record only carries exclusion evidence relevant to its own window
+    //   (window-outside coords would otherwise leak into the global exclusion set).
+    const shrunkRedo = (r, patch) => {
+      const { seqs: _s, foldedSeqs: _f, ...rest } = r;
+      const from = patch.from ?? rest.from;
+      const to = patch.end ?? rest.end;
+      const folded = Array.isArray(r.foldedSeqs)
+        ? [...new Set(r.foldedSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= from && s <= to))]
+        : [];
+      return { ...rest, ...patch, ...(folded.length > 0 ? { foldedSeqs: folded } : {}) };
+    };
     for (const cut of cuts) {
       if (!Number.isFinite(cut.start) || !Number.isFinite(cut.end) || cut.end < cut.start) continue;
       const cutSeqs = Array.isArray(cut.seqs) && cut.seqs.length > 0 ? cut.seqs : null;
@@ -2517,13 +2534,13 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           const maxCut = Math.max(...inside);
           const hasLeft = r.from < minCut;
           const hasRight = maxCut < r.end;
-          if (hasLeft && !hasRight) { next.push({ ...stripSeqs(r), end: minCut - 1, events: remainEvents }); continue; }
-          if (!hasLeft && hasRight) { next.push({ ...stripSeqs(r), from: maxCut + 1, events: remainEvents }); continue; }
+          if (hasLeft && !hasRight) { next.push(shrunkRedo(r, { end: minCut - 1, events: remainEvents })); continue; }
+          if (!hasLeft && hasRight) { next.push(shrunkRedo(r, { from: maxCut + 1, events: remainEvents })); continue; }
           if (hasLeft && hasRight) {
             const leftEvents = remainEvents > 1 ? Math.min(remainEvents - 1, Math.max(1, Math.ceil(remainEvents / 2))) : 0;
             const rightEvents = remainEvents - leftEvents;
-            if (leftEvents > 0) next.push({ ...stripSeqs(r), end: minCut - 1, events: leftEvents });
-            if (rightEvents > 0) next.push({ ...stripSeqs(r), from: maxCut + 1, events: rightEvents });
+            if (leftEvents > 0) next.push(shrunkRedo(r, { end: minCut - 1, events: leftEvents }));
+            if (rightEvents > 0) next.push(shrunkRedo(r, { from: maxCut + 1, events: rightEvents }));
             continue;
           }
           // ★ CodeRabbit Round 47 (inline major): cut coords clamp the whole old range but events
@@ -2532,7 +2549,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           //   remaining events, not discard).
           // ★ CodeRabbit Round 49 (inline minor): record the deducted coords (inside) as foldedSeqs
           //   so the next settlement excludes them instead of re-selecting already-folded messages.
-          next.push({ ...stripSeqs(r), events: remainEvents, ...(inside.length > 0 ? { foldedSeqs: [...new Set(inside)] } : {}) });
+          // ★ CodeRabbit Round 52 (outside-diff major): MERGE with the OLD record's foldedSeqs
+          //   (dedupe) instead of overwriting - prior rounds' completed members must keep their
+          //   exclusion evidence, or a later budget-limited backfill drops their redo responsibility.
+          const mergedFolded = [...new Set([...inside, ...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : [])])];
+          next.push({ ...stripSeqs(r), events: remainEvents, foldedSeqs: mergedFolded });
           continue;
         }
         // 没有 seq 元数据的历史区间：按重叠范围与事件数扣减（保守，不按跨度追加欠账）。
@@ -2546,9 +2567,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         const remainEvents = Math.max(0, rEvents - cutEvents);
         if (remainEvents === 0) continue;
         if (overlapFrom === r.from) {
-          next.push({ ...stripSeqs(r), from: overlapTo + 1, events: remainEvents });
+          next.push(shrunkRedo(r, { from: overlapTo + 1, events: remainEvents }));
         } else if (overlapTo === r.end) {
-          next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: remainEvents });
+          next.push(shrunkRedo(r, { end: overlapFrom - 1, events: remainEvents }));
         } else {
           const leftSpan = overlapFrom - r.from;
           const rightSpan = r.end - overlapTo;
@@ -2556,8 +2577,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ? Math.min(remainEvents - 1, Math.max(1, Math.round(remainEvents * leftSpan / Math.max(1, leftSpan + rightSpan))))
             : 0;
           const rightEvents = remainEvents - leftEvents;
-          if (leftEvents > 0) next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: leftEvents });
-          if (rightEvents > 0) next.push({ ...stripSeqs(r), from: overlapTo + 1, events: rightEvents });
+          if (leftEvents > 0) next.push(shrunkRedo(r, { end: overlapFrom - 1, events: leftEvents }));
+          if (rightEvents > 0) next.push(shrunkRedo(r, { from: overlapTo + 1, events: rightEvents }));
         }
       }
       out = next.filter((r) => r.end >= r.from && (r.events === undefined || r.events > 0));
