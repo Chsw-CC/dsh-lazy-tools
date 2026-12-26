@@ -243,6 +243,16 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     if (target.pureRedo === true) continue;
     expanded.push(...(Array.isArray(target.normalParts) ? target.normalParts : [target]));
   }
+  // ★ CodeRabbit Round 49 (inline minor): gap-slot rebuilds must carry foldedSeqs (exclusion
+  //   evidence) — otherwise folded messages between gaps lose their exclusion and re-enter the
+  //   model next round. keepFolded attaches a target's foldedSeqs to a rebuilt range;
+  //   unionFolded merges two slots' foldedSeqs when a range is merged into another.
+  const keepFolded = (range, folded) => (Array.isArray(folded) && folded.length > 0 ? { ...range, foldedSeqs: [...folded] } : range);
+  const unionFolded = (...lists) => {
+    const merged = [];
+    for (const l of lists) if (Array.isArray(l)) merged.push(...l);
+    return merged.length > 0 ? [...new Set(merged)] : null;
+  };
   for (const target of expanded) {
     // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：写回现在只删除被本轮覆盖的额外槽条目、
     //   保留窗口外条目——若 retain 再按同一目标重新登记就会双份记账。精确同区间的目标跳过。
@@ -266,16 +276,17 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
       if (!Number.isFinite(tFrom) || !Number.isFinite(tEnd) || tEnd < tFrom) continue;
       const head = next.offlineUncoveredHead;
       if (!head) {
-        next.offlineUncoveredHead = { from: tFrom, end: tEnd, events: tEvents };
+        next.offlineUncoveredHead = keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs);
         next.partial = true;
       } else if (Number(head.end) + 1 === tFrom) {
-        next.offlineUncoveredHead = { from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents };
+        const mergedHeadFolded = unionFolded(head.foldedSeqs, target.foldedSeqs);
+        next.offlineUncoveredHead = { from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents, ...(mergedHeadFolded ? { foldedSeqs: mergedHeadFolded } : {}) };
         next.partial = true;
       } else if (!next.offlineUncoveredTail) {
         // ★ 架构复审（Major，镜像 PR #40 第二十轮）：头槽已占用且新缺口不与头槽相邻时，用空闲
         //   尾槽保存第二个被跳过的缺口。此前这里直接 continue，第二个不相邻目标既不进尾槽也不
         //   另行记录，成功提交后永久漏记（尾槽此时仍为空）。
-        next.offlineUncoveredTail = { from: tFrom, end: tEnd, events: tEvents };
+        next.offlineUncoveredTail = keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs);
         next.partial = true;
       } else {
         // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：头/尾槽都被占用且都不相邻时不得静默丢弃。
@@ -290,8 +301,10 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
         if (adjacent) {
           adjacent.end = tEnd;
           adjacent.events = Number(adjacent.events) + tEvents;
+          const adjFolded = unionFolded(adjacent.foldedSeqs, target.foldedSeqs);
+          if (adjFolded) adjacent.foldedSeqs = adjFolded;
         } else {
-          list.push({ from: tFrom, end: tEnd, events: tEvents });
+          list.push(keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs));
         }
         next.offlineUncoveredExtra = list;
         next.partial = true;
@@ -303,7 +316,8 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     const events = Math.min(target.events, target.end - from + 1);
     const tail = next.offlineUncoveredTail;
     if (tail && tail.end + 1 === from) {
-      next.offlineUncoveredTail = { from: tail.from, end: target.end, events: tail.events + events };
+      const mergedTailFolded = unionFolded(tail.foldedSeqs, target.foldedSeqs);
+      next.offlineUncoveredTail = { from: tail.from, end: target.end, events: tail.events + events, ...(mergedTailFolded ? { foldedSeqs: mergedTailFolded } : {}) };
     } else {
       if (tail) {
         const head = next.offlineUncoveredHead;
@@ -320,8 +334,10 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
           if (adjacent) {
             adjacent.end = target.end;
             adjacent.events = Number(adjacent.events) + events;
+            const adjFolded = unionFolded(adjacent.foldedSeqs, target.foldedSeqs);
+            if (adjFolded) adjacent.foldedSeqs = adjFolded;
           } else {
-            list.push({ from, end: target.end, events });
+            list.push(keepFolded({ from, end: target.end, events }, target.foldedSeqs));
           }
           next.offlineUncoveredExtra = list;
           next.partial = true;
@@ -329,7 +345,7 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
         }
         if (!head) next.offlineUncoveredHead = tail;
       }
-      next.offlineUncoveredTail = { from, end: target.end, events };
+      next.offlineUncoveredTail = keepFolded({ from, end: target.end, events }, target.foldedSeqs);
     }
     next.partial = true;
   }
