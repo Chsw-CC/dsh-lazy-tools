@@ -1891,11 +1891,11 @@ export async function runOfflineFold({
   //   判据与 `collectMessages` **同源**（C481：`tool/result` 不进折叠输入 ⇒ 它也不算可折事件）。
   //   注意 `coverageOf` 的 uncovered 是**死值**（生产只用它的 start/end），所以必须在这里改。
   //   只算一次再复用：每段折完都要跑这两行，重复收集全量消息是纯浪费（子代理实测指出）。
-  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(coverageEvents ?? events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
+  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs, coverageEvents }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
 /** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */
-export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs = null }) {
+export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs = null, coverageEvents = null }) {
   // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：头尾债务计算排除已折消息——否则已在额外槽
   //   foldedSeqs 中的消息仍被计为头部或尾部债务，写回生成新的 offlineUncoveredHead/Tail 缺口。
   const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart, excludeSeqs }).messages;
@@ -1911,8 +1911,12 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
   // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
   // 与引擎选择候选日志的口径一致，step/end 等非消息事件也能证明日志已到达该处。
+  // ★ CodeRabbit Round 51 (inline minor): the coverage endpoint uses the ORIGINAL unfiltered log
+  //   (coverageEvents), while the foldable/debt above uses the member-filtered events - so a
+  //   fully-covering candidate isn't misjudged AND excluded non-members aren't re-registered as debt.
+  const coverageSource = Array.isArray(coverageEvents) ? coverageEvents : events;
   let logEnd = -Infinity;
-  for (const event of Array.isArray(events) ? events : []) {
+  for (const event of coverageSource) {
     if (event?.type === "session") continue;
     const seq = Number(event?.seq);
     if (Number.isFinite(seq) && seq > logEnd) logEnd = seq;

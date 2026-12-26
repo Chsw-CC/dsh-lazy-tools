@@ -1009,6 +1009,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    */
   #pendingFoldSeqsIn(session, from, to) {
     try {
+      const sid = typeof session?.id === "string" ? session.id : null;
       const lookup = this.#findLocalSessionLog(session);
       const candidates = Array.isArray(lookup.files) && lookup.files.length > 0
         ? lookup.files : (lookup.file ? [lookup.file] : []);
@@ -1016,7 +1017,15 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const events = [];
         // A partial read (live-log tail mid-write) still yields the past-range events we need; use
         // whatever was collected rather than discarding on throw.
-        try { streamSessionEvents(file, (event) => { events.push(event); }); } catch { /* partial */ }
+        let stats = null;
+        try { stats = streamSessionEvents(file, (event) => { events.push(event); }); } catch { stats = null; }
+        // ★ CodeRabbit Round 51 (inline major): validate the log's session identity before trusting
+        //   its seqs. #findLocalSessionLog only collects candidates by directory name; a misplaced
+        //   same-name log must not become this session's redo evidence. Apply the same identity check
+        //   the offline scan uses (foreignSessionHeader / sessionLogMatchesId), and on a mismatch
+        //   continue to the next candidate instead of persisting a mismatched log's seqs.
+        if (stats?.foreignSessionHeader === true) continue;
+        if (sid !== null && !sessionLogMatchesId(events, sid)) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
         if (seqs.length > 0) return [...new Set(seqs)];
@@ -3900,8 +3909,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const claimKey = `${session.id}:${start}:${end}`;
         if (this.externalFoldClaimsWaiting?.has(claimKey)) {
           if (this.externalFoldClaims.size >= 64) {
-            const oldest = this.externalFoldClaims.keys().next().value;
-            if (oldest !== undefined) this.externalFoldClaims.delete(oldest);
+            // ★ CodeRabbit Round 51 (inline minor): evict the oldest claim whose waiter is GONE
+            //   (already consumed/orphaned), never one that still has a waiter. Evicting a waiting
+            //   claim makes its caller see owned:false and return no-op despite the host committing
+            //   the segment (65 concurrent completions lost the first credential). If every claim
+            //   still has a waiter, grow past the soft cap rather than break a waiter - the map is
+            //   bounded by live concurrency and drained as waiters resume.
+            for (const key of this.externalFoldClaims.keys()) {
+              if (!this.externalFoldClaimsWaiting?.has(key)) { this.externalFoldClaims.delete(key); break; }
+            }
           }
           this.externalFoldClaims.set(claimKey, { at: budget.lastExternalFold.at, finishReason });
         }
@@ -5529,7 +5545,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const empty = { tier: "offline", folded: 0, chunks: 0, usage: null };
         if (this.activeSessions?.has?.(id)) return { ...empty, stopped: "session-active", partial: true };
         const previous = graph.closeout;
-        const next = { ...previous, offlineVerifiedThrough: verifiedEmptyTailRange.end, foldNote: "nothing-to-fold:empty" };
+        // ★ CodeRabbit Round 51 (inline minor): keep the LARGER verified-through boundary. The empty-tail
+        //   verification endpoint can be earlier than an existing one; overwriting it would let the
+        //   planner's Math.max(lastFoldSeq, through, offlineVerifiedThrough) regress the tail start and
+        //   rescan already-covered range. Monotonic update, matching the later write-back in this function.
+        const next = { ...previous, offlineVerifiedThrough: Math.max(Number(previous.offlineVerifiedThrough) || 0, verifiedEmptyTailRange.end), foldNote: "nothing-to-fold:empty" };
         delete next.offlineUncoveredTail;
         delete next.partial;
         delete next.foldError;
@@ -5791,8 +5811,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             if (redoSeqs !== null) {
               for (const seq of redoSeqs) set.delete(seq);
             } else {
+              // ★ CodeRabbit Round 51 (inline minor): preserve the target's OWN foldedSeqs (completed
+              //   members, e.g. the Fix C preserved balance) - removing the whole range would re-send
+              //   them. Only other coords in the range (other targets' exclusions blocking the redo
+              //   members) are removed; the target's own completed members stay excluded.
+              const ownFolded = new Set(Array.isArray(selectedTarget.foldedSeqs) ? selectedTarget.foldedSeqs.map(Number) : []);
               for (const seq of [...set]) {
-                if (seq >= redoFrom && seq <= redoEnd) set.delete(seq);
+                if (seq >= redoFrom && seq <= redoEnd && !ownFolded.has(seq)) set.delete(seq);
               }
             }
           }
