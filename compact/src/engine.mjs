@@ -5987,6 +5987,26 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const dirtySnapshot = peekDirty(graph);
       const candidate = fromJSON(toJSON(graph));
       applyDirtySnapshot(candidate, dirtySnapshot);
+      // ★ CodeRabbit Round 53 (inline minor): refine member-unconfirmed redo ranges BEFORE settlement.
+      //   A truncation registered with membersUnconfirmed (no complete candidate at registration time)
+      //   keeps a coordinate span, not a message count. Now that a complete, identity-matching candidate
+      //   log is in hand (chosenCoversRange), confirm the real members and rewrite the record with
+      //   seqs so subtractRedoCuts settles it member-by-member (both-seqs branch) instead of deducting
+      //   message counts from a span - which would leave a phantom balance (a step coord) that never
+      //   settles. Still-unconfirmable records keep their span (round-52 contract) and the marker.
+      if (chosenCoversRange && id !== null && Array.isArray(candidate.closeout?.redoRanges)) {
+        for (const r of candidate.closeout.redoRanges) {
+          if (!r || r.membersUnconfirmed !== true) continue;
+          const rFrom = Number(r.from);
+          const rTo = Number(r.end);
+          if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) continue;
+          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
+          if (members === null || members.length === 0) continue;  // still unconfirmable / nothing foldable
+          r.seqs = members;
+          r.events = members.length;
+          delete r.membersUnconfirmed;
+        }
+      }
       const applied = applyOfflineFoldToGraph(candidate, result, {
         rangeStart,
         rangeEnd,
