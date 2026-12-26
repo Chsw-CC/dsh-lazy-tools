@@ -1000,6 +1000,31 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     return { file: allHits[0] ?? null, files: allHits, complete: incompleteHomes.size === 0 };
   }
 
+  /**
+   * ★ CodeRabbit Round 50 (inline major): foldable messages' seqs inside [from, to] from the session
+   *   log. Used by the closeout write-back to register a truncated single-segment fold's redo with the
+   *   ACTUAL pending members (not a coordinate span). The range is in the past, so its events are fully
+   *   written - reading the log here is reliable. Returns [] when unreadable (conservative: no redo
+   *   registration, same as the old behavior, never worse).
+   */
+  #pendingFoldSeqsIn(session, from, to) {
+    try {
+      const lookup = this.#findLocalSessionLog(session);
+      const candidates = Array.isArray(lookup.files) && lookup.files.length > 0
+        ? lookup.files : (lookup.file ? [lookup.file] : []);
+      for (const file of candidates) {
+        const events = [];
+        // A partial read (live-log tail mid-write) still yields the past-range events we need; use
+        // whatever was collected rather than discarding on throw.
+        try { streamSessionEvents(file, (event) => { events.push(event); }); } catch { /* partial */ }
+        const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
+        const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
+        if (seqs.length > 0) return [...new Set(seqs)];
+      }
+    } catch { /* log unreadable */ }
+    return [];
+  }
+
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
   #historyFromSnapshot(session, cutoff) {
     if (typeof session?.snapshotEvents !== "function") return null;
@@ -2958,6 +2983,21 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           if (!isTruncatedFinish(newMark.finishReason)) {
             advanceGap(carried, "offlineUncoveredTail", covered, false);
             advanceGap(carried, "offlineUncoveredExtra", covered, false);
+          } else {
+            // ★ CodeRabbit Round 50 (inline major): single-segment max-tokens truncation. Register the
+            //   truncated interval as a redo range with the ACTUAL pending messages' seqs (not a
+            //   coordinate span), so the content isn't lost when there's no other gap and seqEnd
+            //   reaches maxSeq (zero tail debt would clear partial + settle the session). The range is
+            //   in the past - its events are fully written, so reading the log is reliable.
+            const truncFrom = Number(newMark.seqStart);
+            const truncTo = Number(newMark.seqEnd);
+            const pendingSeqs = this.#pendingFoldSeqsIn(session, truncFrom, truncTo);
+            if (pendingSeqs.length > 0 && Number.isFinite(truncFrom) && Number.isFinite(truncTo) && truncTo >= truncFrom) {
+              carried.redoRanges = [
+                ...(Array.isArray(carried.redoRanges) ? carried.redoRanges : []),
+                { from: truncFrom, end: truncTo, events: pendingSeqs.length, seqs: pendingSeqs },
+              ];
+            }
           }
         }
         const debt = debtOfGraph({ ...g, closeout: carried });
@@ -2965,8 +3005,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const extraBalance = Array.isArray(carried.offlineUncoveredExtra)
           ? carried.offlineUncoveredExtra.some((entry) => entry?.events > 0)
           : carried.offlineUncoveredExtra?.events > 0;
+        // ★ CodeRabbit Round 50 (inline major): unfinished redo (e.g. a truncated single-segment fold
+        //   registered above) must keep partial true so the session isn't settled while redo remains.
+        const unfinishedRedo = Array.isArray(carried.redoRanges)
+          && carried.redoRanges.some((r) => r && Number(r.end) >= Number(r.from));
         if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0
-          || extraBalance || (carried.partial && debt.tail > 0)) {
+          || extraBalance || (carried.partial && debt.tail > 0) || unfinishedRedo) {
           carried.partial = true;
         } else {
           for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) delete carried[key];
