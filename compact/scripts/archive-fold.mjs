@@ -358,7 +358,25 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       collected = { messages: perGapMessages, chars: perGapMessages.reduce((n, m) => n + (m.text?.length ?? 0), 0), dropped: perGapDropped };
     } else {
-      collected = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, idBySeq });
+      // ★ CodeRabbit Round 53 (arch minor): the NORMAL archive window selection must honour the
+      //   same exclusion convention the engine already uses. An independent explicit tail gap can
+      //   carry foldedSeqs (including coords the shared settler transferred from extra slots); the
+      //   old code only passed excludeSeqs in the extra-only branch, so when the same kifu switched
+      //   to normal archive windowing, previously-folded body text with exclusion records got
+      //   re-sent. Collect foldedSeqs from tail + extra + redo (mirroring the engine's
+      //   excludeFoldedSeqs) and pass them so folded coords stay excluded.
+      const excludeSeqs = (() => {
+        const set = new Set();
+        const closeout = graph?.closeout ?? {};
+        const extra = Array.isArray(closeout.offlineUncoveredExtra)
+          ? closeout.offlineUncoveredExtra : (closeout.offlineUncoveredExtra ? [closeout.offlineUncoveredExtra] : []);
+        const sources = [closeout.offlineUncoveredTail, ...extra, ...(Array.isArray(closeout.redoRanges) ? closeout.redoRanges : [])];
+        for (const src of sources) {
+          if (Array.isArray(src?.foldedSeqs)) for (const s of src.foldedSeqs) { const n = Number(s); if (Number.isFinite(n)) set.add(n); }
+        }
+        return set.size > 0 ? [...set] : null;
+      })();
+      collected = collectMessages(events, { maxChars, fromSeq: maxChunks > 1 || fromHead ? rangeStart : null, toSeq: clampSendEnd ? rangeEnd : null, excludeSeqs, idBySeq });
     }
     const messages = collected.messages;
     const chars = collected.chars;
