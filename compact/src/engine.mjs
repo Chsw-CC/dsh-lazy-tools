@@ -22,7 +22,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { BlockAssembler, LlmError, contentHasImage, createUserMessage } from "@deepseek-ai/dsh-llm";
 
-import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryPending, normalizeHistoryBoundary, normalizeHistoryHandoffs } from "./rooms/kifu-model.mjs";
+import { peekDirty, restoreFromSnapshot, fromJSON, toJSON, hashSet, mergeNodeInto, failureEdges, foldClosureOf, foldBoundaryOf, settleEdge, markEdgeDirty, applyDirtySnapshot, clearDirty, normalizeHistoryPending, normalizeHistoryBoundary, normalizeHistoryHandoffs, isTruncatedFinish } from "./rooms/kifu-model.mjs";
 import { writeBuildStamp } from "./rooms/build-stamp.mjs";
 import {
   observeEvent,
@@ -628,6 +628,13 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     this.archiveDecisions = new WeakSet();
     this.waitingArchives = new Map();
     this.manualCloseouts = new Map();
+    // ★ inline 复审（Minor，镜像 PR #39）：每次外部折叠的**专属归属记录**（键=会话+区间）。
+    //   共享的 lastExternalFold 槽在 await 恢复的微任务间隙可能被其他会话覆盖，专属键不会。
+    this.externalFoldClaims = new Map();
+    // ★ inline 复审（Minor + 架构，镜像 PR #40 第十五轮）：claim 只为**正在等待凭据的分段调用**
+    //   登记——waiting 集合是「确有接收者」的登记；pressure/tier-2/宿主直调不登记，
+    //   regionWork 结束（含异常）即清理，避免凭据随引擎运行时间跨会话累积。
+    this.externalFoldClaimsWaiting = new Set();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -991,6 +998,53 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       // 同时保持 home 优先级顺序（先发现的候选仍在 files 前面）。
     }
     return { file: allHits[0] ?? null, files: allHits, complete: incompleteHomes.size === 0 };
+  }
+
+  /**
+   * ★ CodeRabbit Round 50 (inline major): foldable messages' seqs inside [from, to] from the session
+   *   log. Used by the closeout write-back to register a truncated single-segment fold's redo with the
+   *   ACTUAL pending members (not a coordinate span). The range is in the past, so its events are fully
+   *   written - reading the log here is reliable.
+   * ★ CodeRabbit Round 51-53: returns null when NO complete, identity-matching candidate covers the
+   *   range (members unconfirmable - the caller preserves the coordinate-range redo responsibility and
+   *   marks it membersUnconfirmed); an empty array means a complete candidate confirmed there are no
+   *   foldable members in range (genuinely nothing to redo). Never returns a partial subset: a
+   *   candidate with bad frames/lines/read errors can't prove its member set is complete.
+   */
+  #pendingFoldSeqsIn(session, from, to) {
+    try {
+      const sid = typeof session?.id === "string" ? session.id : null;
+      const lookup = this.#findLocalSessionLog(session);
+      const candidates = Array.isArray(lookup.files) && lookup.files.length > 0
+        ? lookup.files : (lookup.file ? [lookup.file] : []);
+      for (const file of candidates) {
+        const events = [];
+        let stats = null;
+        try { stats = streamSessionEvents(file, (event) => { events.push(event); }); } catch { stats = null; }
+        // ★ CodeRabbit Round 51 (inline major) + Round 52 (inline minor / arch major): validate session
+        //   identity AND candidate completeness. #findLocalSessionLog only collects by directory name,
+        //   so a misplaced same-name log must not become this session's redo evidence. AND a candidate
+        //   with bad frames/lines/read error/unsupported can't prove its member set is complete - using
+        //   its partial subset as authoritative seqs would silently drop messages (a bad frame missing
+        //   member 50 -> seqs [10,90], and 50 would be neither re-folded nor kept as debt). Skip
+        //   incomplete candidates and keep looking for a COMPLETE identity-matching one.
+        if (stats === null || stats.readError === true || stats.unsupported === true
+          || stats.foreignSessionHeader === true || Number(stats.badFrames) > 0 || Number(stats.badLines) > 0) continue;
+        if (sid !== null && !sessionLogMatchesId(events, sid)) continue;
+        // ★ CodeRabbit Round 53 (inline major): only trust an EMPTY member set when the candidate
+        //   actually COVERS the target range. A clean candidate that ends before the range (e.g.
+        //   0..9 for target [10,90]) has in-range seqs [] but proves nothing - returning it would
+        //   drop the truncated segment's redo. Require the log to reach the range end; otherwise
+        //   keep looking at later candidates (all-unconfirmed -> null, preserving coordinate duty).
+        let logEnd = -Infinity;
+        for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && s > logEnd) logEnd = s; }
+        if (!(logEnd >= to)) continue;
+        const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
+        const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
+        return [...new Set(seqs)];  // first COMPLETE identity-matching candidate that COVERS the range
+      }
+    } catch { /* fall through */ }
+    return null;  // no COMPLETE candidate - members unconfirmable; caller preserves coordinate-range redo
   }
 
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
@@ -2827,7 +2881,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
             if (index < 0) return;
             const next = applyCloseoutOutcome(graph.closeout, {
               tier: "chunked", folded: 1, chunks: planned.chunks.length - index,
-              covered: [planned.chunks[index]], remaining: planned.remaining,
+              // ★ inline 复审（Major）：迟到提交也要带截断状态——宿主以 max-tokens 结束的段
+              //   不能被结算器当完整段核销（否则清除正常路径保留的重做责任）。
+              covered: [{ ...planned.chunks[index], truncated: host.chunkTruncated === true }], remaining: planned.remaining,
               tailThrough: planned.tailThrough, stopped: index + 1 < planned.chunks.length ? "deadline" : "done",
             });
             next.folded = next.chunkedFolded = index + 1;
@@ -2942,14 +2998,58 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (folded && !chunkedEvidence) {
         if (newMark) {
           const covered = [{ start: newMark.seqStart, end: newMark.seqEnd }];
-          advanceGap(carried, "offlineUncoveredTail", covered, false);
+          // ★ inline 复审（Major，镜像 PR #40 第三十一轮）：单段收尾也要先判截断——max-tokens
+          //   截断的折痕不是完成，按完整坐标推进/核销额外缺口与相邻尾缺口会把未完成摘要的责任
+          //   静默清掉（该分支不登记 redoRanges，普通尾债为零时责任直接退出补折队列）。截断时
+          //   保留缺口（不核销、不转移）；正常完成仍按现有逻辑结算。
+          if (!isTruncatedFinish(newMark.finishReason)) {
+            advanceGap(carried, "offlineUncoveredTail", covered, false);
+            advanceGap(carried, "offlineUncoveredExtra", covered, false);
+          } else {
+            // ★ CodeRabbit Round 50 (inline major): single-segment max-tokens truncation. Register the
+            //   truncated interval as a redo range with the ACTUAL pending messages' seqs (not a
+            //   coordinate span), so the content isn't lost when there's no other gap and seqEnd
+            //   reaches maxSeq (zero tail debt would clear partial + settle the session). The range is
+            //   in the past - its events are fully written, so reading the log is reliable.
+            const truncFrom = Number(newMark.seqStart);
+            const truncTo = Number(newMark.seqEnd);
+            const pendingSeqs = this.#pendingFoldSeqsIn(session, truncFrom, truncTo);
+            if (Number.isFinite(truncFrom) && Number.isFinite(truncTo) && truncTo >= truncFrom) {
+              // ★ CodeRabbit Round 52 (arch major): pendingSeqs is the seqs from a COMPLETE candidate,
+              //   or null when no candidate could confirm the members. Confirmed -> register with the
+              //   actual seqs. Unconfirmable -> still preserve the coordinate-range redo responsibility
+              //   (events = span) so the truncated segment isn't cancelled from the backfill queue; a
+              //   later complete candidate refines it. Confirmed-but-empty -> nothing to redo.
+              const redo = pendingSeqs !== null
+                ? (pendingSeqs.length > 0 ? { from: truncFrom, end: truncTo, events: pendingSeqs.length, seqs: pendingSeqs } : null)
+                // ★ CodeRabbit Round 53 (inline minor): members unconfirmable (no complete candidate).
+                //   Keep the coordinate responsibility but mark it - the settlement must NOT message-
+                //   deduct this span (it isn't a message count; step coords would leave a phantom
+                //   balance that never settles). A later complete log refines seqs + balance.
+                : { from: truncFrom, end: truncTo, events: truncTo - truncFrom + 1, membersUnconfirmed: true };
+              if (redo !== null) {
+                carried.redoRanges = [
+                  ...(Array.isArray(carried.redoRanges) ? carried.redoRanges : []),
+                  redo,
+                ];
+              }
+            }
+          }
         }
         const debt = debtOfGraph({ ...g, closeout: carried });
-        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账。
-        if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0 || (carried.partial && debt.tail > 0)) {
+        // 显式尾缺口可能已计入 tail，此时 gapEvents 为零也不能清账；第三槽位（多段列表）同理。
+        const extraBalance = Array.isArray(carried.offlineUncoveredExtra)
+          ? carried.offlineUncoveredExtra.some((entry) => entry?.events > 0)
+          : carried.offlineUncoveredExtra?.events > 0;
+        // ★ CodeRabbit Round 50 (inline major): unfinished redo (e.g. a truncated single-segment fold
+        //   registered above) must keep partial true so the session isn't settled while redo remains.
+        const unfinishedRedo = Array.isArray(carried.redoRanges)
+          && carried.redoRanges.some((r) => r && Number(r.end) >= Number(r.from));
+        if (debt.gap || Number(carried.offlineUncoveredTail?.events) > 0
+          || extraBalance || (carried.partial && debt.tail > 0) || unfinishedRedo) {
           carried.partial = true;
         } else {
-          for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail"]) delete carried[key];
+          for (const key of ["partial", "foldError", "foldNote", "chunkStopped", "chunkedThrough", "offlineCovered", "offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"]) delete carried[key];
         }
       }
     }
@@ -3356,6 +3456,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       this._lastSummaryProvider = undefined;
       this._lastSummaryModel = undefined;
       this._lastSummaryUsage = undefined;
+      // ★ inline 复审（Minor）：规则摘要是机械生成的，没有模型终止原因；清除陈旧的
+      //   `_lastSummaryFinishReason`，否则上一次模型摘要的 max-tokens 会串进本段
+      //   lastExternalFold.finishReason，使 chunkTruncated 把完整规则摘要误判为截断、
+      //   多记 redoRanges。真实模型截断的检测与取出后即清的模式（3800/5919）不受影响。
+      this._lastSummaryFinishReason = undefined;
       this.#stashSummaryDraft(session);
       return {
         summary: [{ type: "text", text }],
@@ -3824,6 +3929,26 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         boundary: foldBoundaryOf(g, range),
         quality: summaryText === "" ? null : safeMeasureFoldQuality({ graph: g, range, summaryText, modelText }),
       };
+      // ★ inline 复审（Minor + 架构，镜像 PR #40 第十五轮）：只有**正在等待凭据的分段调用**
+      //   （waiting 里有键）才登记 claim；pressure/tier-2/宿主直接折叠没有接收者，不写。
+      //   超容量时清最老的键，防御长期运行累积。
+      {
+        const claimKey = `${session.id}:${start}:${end}`;
+        if (this.externalFoldClaimsWaiting?.has(claimKey)) {
+          if (this.externalFoldClaims.size >= 64) {
+            // ★ CodeRabbit Round 51 (inline minor): evict the oldest claim whose waiter is GONE
+            //   (already consumed/orphaned), never one that still has a waiter. Evicting a waiting
+            //   claim makes its caller see owned:false and return no-op despite the host committing
+            //   the segment (65 concurrent completions lost the first credential). If every claim
+            //   still has a waiter, grow past the soft cap rather than break a waiter - the map is
+            //   bounded by live concurrency and drained as waiters resume.
+            for (const key of this.externalFoldClaims.keys()) {
+              if (!this.externalFoldClaimsWaiting?.has(key)) { this.externalFoldClaims.delete(key); break; }
+            }
+          }
+          this.externalFoldClaims.set(claimKey, { at: budget.lastExternalFold.at, finishReason });
+        }
+      }
       this.#persistLedgerBudget();
     } catch (error) {
       if (process.env.GOKIFU_DEBUG_C198 === "1") console.error("[C198] record failed:", error);
@@ -3950,10 +4075,34 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 );
               };
               const beforeStamp = ourStamp();
+              const claimKey = `${foldSession?.id ?? ""}:${start}:${end}`;
+              this.externalFoldClaimsWaiting?.add(claimKey);
               const regionWork = (async () => {
                 try {
-                  return { ok: true, value: await this.compactRegion(start, end, this.#asAgent(target), controller.signal) };
+                  const value = await this.compactRegion(start, end, this.#asAgent(target), controller.signal);
+                  // ★ inline 复审（Major）：宿主提交可能在超时宽限期（waitForCancellation 1500ms）之后才返回，
+                  //   走 release 迟到补账路径——那里按 planned.chunks 构造 covered，没有截断状态，会把
+                  //   迟到的截断提交当完整段核销、清除重做责任。这里在 compactRegion 返回后**就地**记录
+                  //   截断状态，随结果带回给 release；归属不匹配时保守视为截断（宁可重折，不可漏折）。
+                  // ★ inline 复审（Minor，镜像 PR #39）：归属判定读**本次调用的专属 claim**（会话+区间键），
+                  //   不读共享的 lastExternalFold——await 恢复的微任务间隙里共享槽可能已被其他会话覆盖，
+                  //   把完整提交误判成截断、多记 redo 并重折该段。读后删除，防止陈旧累积。
+                  this.externalFoldClaimsWaiting?.delete(claimKey);
+                  const claim = this.externalFoldClaims?.get(claimKey) ?? null;
+                  this.externalFoldClaims?.delete(claimKey);
+                  // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
+                  // 回退到共享槽指纹判定——真宿主走 claim 通道，不受微任务间隙影响。
+                  const lefFallback = claim === null ? this.ledgerBudget?.lastExternalFold ?? null : null;
+                  const ownedLate = claim !== null
+                    ? Number(claim.at ?? 0) >= foldStartedAt
+                    : ourStamp();
+                  // ★ inline 复审（Minor，镜像 PR #39 第十六轮）：把本次调用的归属判定（ownedLate）
+                  //   随结果带回，普通成功路径据此判定提交凭据，不再重读共享槽。
+                  return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason), owned: ownedLate };
                 } catch (error) {
+                  // 异常路径同样清理等待登记与残留 claim（正常路径在读后/写时已清）。
+                  this.externalFoldClaimsWaiting?.delete(claimKey);
+                  this.externalFoldClaims?.delete(claimKey);
                   return { ok: false, error };
                 }
               })();
@@ -3969,10 +4118,18 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 throw settled.error;
               }
               const out = settled.value;
+              // ★ inline 复审（Major）：以 max-tokens 截断结束的在线段不能当“完成”去扣重做区间 / 推进头尾缺口。
+              //   runChunkedCloseout 把截断状态带进 covered，applyCloseoutOutcome 只用未截断段扣减。
+              // ★ inline 复审（Minor，第十轮）：截断状态直接用 regionWork 在 compactRegion 返回后
+              //   就地记录的结果（归属校验 + isTruncatedFinish 都在 wrapper 内）——不在返回后再读
+              //   共享账本槽：两次读取之间的微任务间隙可能被另一会话覆盖，把已完成段误标截断、
+              //   多登记重做并重折该段。
+              const chunkTruncated = settled.chunkTruncated === true;
+              const withTrunc = out !== null && typeof out === "object" ? { ...out, chunkTruncated } : out;
               if (raced === "timeout") {
                 // 宽限期内成功仍须验证凭据。即使并发覆盖了账本指纹，也可核对本次宿主返回的区间。
                 chunkOfflineFallbackAllowed = out?.folded === false;
-                if (out?.folded === true || (out?.shadowedRange?.start === start && out.shadowedRange.end === end)) return out;
+                if (out?.folded === true || (out?.shadowedRange?.start === start && out.shadowedRange.end === end)) return withTrunc;
               }
               const g1 = (() => {
                 try {
@@ -3982,17 +4139,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 }
               })();
               const afterFolds = Number(g1?.foldCount ?? 0);
-              const afterStamp = ourStamp();
-              // 成功证据只有两种：① 我们这一段被登记进 lastExternalFold（带新鲜度）；
-              // ② 图的 foldCount 涨了（单段路径）。**不再看全局计数差**。
-              const stamped = afterStamp === true && beforeStamp === false;
+              // 成功证据只有两种：① 我们这一段被登记（带新鲜度）；② 图的 foldCount 涨了
+              // （单段路径）。**不再看全局计数差**。
+              // ★ inline 复审（Minor，镜像 PR #39 第十六轮）：① 的凭据改用 regionWork 就地记录
+              //   的专属 claim 归属（settled.owned），不再重读共享 lastExternalFold——await 恢复后
+              //   的微任务间隙里共享槽可能被另一会话覆盖，把已提交段误判为 no-op。beforeStamp
+              //   仍保留，排除折叠开始前就已存在的陈旧指纹。
+              const stamped = settled.owned === true && beforeStamp === false;
               if (afterFolds === beforeFolds && stamped === false) {
                 if (Number(this.ledgerBudget?.externalFolds ?? 0) > beforeExternal) {
                   this.ctx.logger?.debug?.(`chess-context: 外部折叠计数变化，但未找到本段 ${start}-${end} 的提交凭据`);
                 }
                 return { folded: false, skipped: "no-op" };
               }
-              return out;
+              return withTrunc;
             } finally {
               if (timer !== null) clearTimeout(timer);
             }
@@ -4006,7 +4166,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           );
         }
         // 说清"这次折到哪儿、还剩多少" —— 大到 6 段装不下的尾巴需要**再调一次**才能折完
-        const covered = chunks.slice(0, folded);
+        // ★ inline 复审（Major）：用 runChunkedCloseout 带回截断状态的 covered（每段 {start,end,events,truncated}）。
+        const covered = Array.isArray(outcome.covered) ? outcome.covered : chunks.slice(0, folded);
         const remaining = planned.remaining;
         const unplanned = remaining?.reduce((sum, range) => sum + range.events, 0) ?? "未知";
         this.ctx.logger?.info?.(
@@ -5121,37 +5282,33 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       // 与在线分段共用剩余区间。compactRegion 只写 chunkedThrough，最后一条折痕可能远早于它。
       const { targets, resume } = closeoutTargets(debt, graph.closeout);
       if (!targets.length) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
-      const rangeStart = targets[0].from;
-      // ★ C575（第二轮复核 P1）：**有缺口时范围要夹到缺口末端**。
-      //   否则 `fromHead` 从头向前填，会把缺口**之后已经折过的尾巴**一起塞进同一个 prompt：
-      //   实测 gap{from:21,events:30} + 已有 mark[51,100] ⇒ 本次 chunk = [21,100]，重叠 50 个事件、
-      //   写出第二条重叠的 foldMark ——「每段只摘要一次」这条核心承诺被破坏，而且按整段重新付钱。
       const gapFromForEnd = Number(debt?.gap?.from ?? 0);
       const gapEventsForEnd = Number(debt?.gap?.events ?? 0);
-      // ★ T75（P0）：**优先用真实 seq 终点**。`gap.events` 是「可折条数」不是跨度，
-      //   `from + events - 1` 在混合非消息事件时会把窗口算小 ⇒ 某些 seq 永久漏折。
-      //   新记录带 `gap.end`（最后一个未覆盖可折事件的真实 seq）；老记录没有时回退到旧公式。
+      // ★ T75（P0）：优先用真实 seq 终点（gap.end），老记录回退 from+events-1。
       const gapEndReal = Number(debt?.gap?.end);
       const gapEnd = Number.isFinite(gapEndReal) && gapEndReal > 0
         ? gapEndReal
         : (gapFromForEnd > 0 && gapEventsForEnd > 0 ? gapFromForEnd + gapEventsForEnd - 1 : 0);
-      // 显式尾缺口必须独立核实，即使只有一条 step/end，也不能被后续追加的消息掩盖。
       const tailGap = graph.closeout?.offlineUncoveredTail;
-      const checkingTail = !(graph.closeout?.offlineUncoveredHead?.events > 0) && tailGap?.events > 0 &&
-        Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
-      // 无普通缺口且非续折时，窗口终点也必须夹到首个目标（如重做区间 [1,50]），
-      // 否则会一直扩到 maxSeq 并把已折后缀重复送去摘要；小缺口合并仍走下方 gapWorthFolding 分支。
-      const rangeEndRaw = Math.min(debt.maxSeq, resume || gapEnd === 0 ? targets[0].end : Infinity, checkingTail ? gapEnd : Infinity);
-      // ★ T63：**缺口不够一次调用的门槛时不许拿它当窗口**。C575 的夹取本意是「别把缺口**之后
-      //   已折过**的尾巴塞进同一个 prompt」，可它无条件生效 ⇒ `gap{from:9,events:7}` 把窗口压成
-      //   7 个事件；模型因 `fromHead` 不设上界照样读完整段会话（实测 p50 读 637 个事件），账上只记
-      //   几个 ⇒ 区间外 id 全被 `sanitizeSummaryIds` 抹成 `n?`（小窗口可定位率 0.058 vs 0.787）。
-      //   判据与 `closeoutMinEvents` 同源：缺口 < 门槛 ⇒ **合并**（`rangeEnd = maxSeq`，一次折完、
-      //   账也诚实）；缺口 ≥ 门槛 ⇒ 逐字走 C575 原逻辑（C519 的大缺口语义一个字都不动）。
+      const headGapEvents = Number(graph.closeout?.offlineUncoveredHead?.events ?? 0);
+      // ★ 架构复审（Major，镜像 PR #40 第十八轮）：首个目标是重做区间时，它可能没有可折正文
+      //   （截断在首条消息之前，或那些消息已滚出日志）。把窗口钉死在它上面会让手动补折永远
+      //   empty-log、后方缺口始终不可达，重试仍选同一个前段。按目标顺序扫描，用日志真正能喂饱
+      //   的第一个目标；后续目标是独立窗口（夹到自身终点），绝不借 gapEnd>0 的 Infinity 分支
+      //   跨过已折历史扩窗（第九轮夹取对首目标原样保留）。未经核实的 redo 原样留在 redoRanges。
+      const firstTargetIsRedo = Array.isArray(debt.redoRanges) && debt.redoRanges.some(
+        (r) => Number(r?.from) === Number(targets[0].from),
+      );
+      // ★ T63：缺口不够一次调用门槛时不拿它当窗口（合并走 maxSeq、够门槛逐字走 C575 夹取）。
       const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);
-      const rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
-      if (rangeEnd < rangeStart) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
-
+      // ★ 架构复审（Major，镜像 PR #40 第二十八轮）：额外缺口获得独立入队资格后，无输入的早期
+      //   缺口可能排在可恢复目标之前——scanLimit=1 会让引擎本轮零产出、下轮原样重选（饿死）。
+      //   循环本就在找到可折输入时 break，摘要预筛又压住了无输入目标的扫描成本，故放开到全部
+      //   目标：无法恢复的区间保留待办，不阻断同会话可独立恢复的区间。
+      const scanLimit = targets.length;
+      let rangeStart = targets[0].from;
+      let rangeEnd = 0;
+      let checkingTail = false;
       let logFile = null;
       let logStats = null;
       let events = [];
@@ -5163,99 +5320,259 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let sawCorrupt = false;
       let sawReadError = false;
       let sawHeaderOnly = false;
-      for (const candidate of logCandidates) {
-        if (!allowFreshLog) {
-          try {
-            if ((Date.now() - nodeFs.statSync(candidate).mtimeMs) / 60_000 < 5) {
-              this.ctx?.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志刚刚更新仍在写入（${candidate}）`);
-              return { tier: "offline", folded: 0, chunks: 0, stopped: "live-log", partial: true };
+      // ★ 架构复审（minor，镜像 PR #39 第二十一轮）：跨目标扫描共享已解析的日志数据。目标扫描会
+      //   对每个目标重跑日志循环，streamSessionEvents（读文件 + zstd 解压）是这段同步工作的大头；
+      //   用候选路径做缓存，同一份日志在一次补折里只解析一次，避免重复同步解析拖延共享引擎处理
+      //   其他会话。单次补折内日志不变（活文件由上方 5 分钟 mtime 守卫拦截），缓存安全。
+      const offlineLogEventCache = new Map();
+      const offlineLogRejectCache = new Map();
+      const offlineLogSummaryCache = new Map();
+      // ★ 架构复审（Major，镜像 PR #40 第二十七轮）：空尾核验证据**跨目标保留**。核验发生在
+      //   checkingTail 目标上，而外层循环会继续扫后续目标并在入口重置逐目标标志——旧实现里
+      //   后续目标无输入时循环结束，已取得的「尾缺口逐序为空」证明被清掉，调用返回未完成，
+      //   原样重试丢掉同一份证明（基线只扫首目标所以没踩中）。记录核验区间，空尾写回用它。
+      let verifiedEmptyTailRange = null;
+      // ★ inline 复审（Major，镜像 PR #39 第三十七轮）：追踪选中的目标，用于纯 redo 时调整排除集。
+      let selectedTarget = null;
+      for (let ti = 0; ti < scanLimit; ti += 1) {
+        const target = targets[ti];
+        logFile = null;
+        logStats = null;
+        events = [];
+        chosenCoversRange = false;
+        prefixFallback = null;
+        hasFullTailSequence = false;
+        // ★ 架构复审（Major，镜像 PR #40 第二十八轮）：sawTailInput 不在这里重置——它是对同一
+        //   尾缺口的**正文反证**，与跨目标保留的空覆盖证据配对授权空尾写回；逐目标重置会让
+        //   「有正文的副本」被后续无输入目标抹掉，空尾写回错删真实欠账。
+        sawRangeIncomplete = false;
+        sawCorrupt = false;
+        sawReadError = false;
+        sawHeaderOnly = false;
+        rangeStart = target.from;
+        // 注意：verifiedEmptyTailRange 不在这里清——它是**跨目标**保留的核验证据（第二十七轮）。
+        if (ti === 0) {
+          // 显式尾缺口必须独立核实；首目标窗口终点夹取沿用第九轮/T63 原逻辑。
+          checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
+            Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === gapEnd;
+          // ★ inline 复审（Major，镜像 PR #40 第二十八/二十九轮）：低于门槛的显式头缺口
+          //   （explicitHeadGap 新入队的会话）不得扩窗到 maxSeq——那会把已提交历史重新送进模型。
+          //   窗口钳在缺口自身终点：有有效 gapEnd 时按 gapEnd 钳（第二十九轮补上带终点缺口漏网），
+          //   无终点旧记录保留现有兼容行为。只有真正连续且未提交的尾债才合并进窗口。
+          const headOnlySubThreshold = !resume && !firstTargetIsRedo && !gapWorthFolding && headGapEvents > 0;
+          // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：首窗口按**当前目标**钳制终点——首目标
+          //   可能是排在前面的额外缺口而 debt.gap 指向别处的头缺口，此时扩到 gapEnd 会跨过已折
+          //   历史重送模型。只有当前目标本身等于 debt.gap 的区间（合并结果确认连续）时才允许扩到
+          //   缺口终点；resume / 无 gapEnd / redo 首目标维持原逻辑。
+          const targetIsGap = debt.gap != null && Number(target.from) === Number(debt.gap.from)
+            && Number(target.end) === Number(debt.gap.end);
+          // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：额外缺口目标的窗口钳到自身终点——
+          //   extra-only 会话 debt.gap 即额外缺口，targetIsGap 为真时旧逻辑扩到 Infinity⇒maxSeq，
+          //   已折历史重送模型。gapSource==="extra" 时一律按 target.end 钳（小缺口入队资格保留）。
+          let rangeEndRaw = Math.min(
+            debt.maxSeq,
+            resume || gapEnd === 0 || firstTargetIsRedo || headOnlySubThreshold ? target.end : (targetIsGap && debt.gapSource !== "extra" ? Infinity : target.end),
+            checkingTail ? gapEnd : Infinity,
+          );
+          if (headOnlySubThreshold && Number.isFinite(gapEnd) && gapEnd > 0) rangeEndRaw = Math.min(rangeEndRaw, gapEnd);
+          rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;
+        } else {
+          // 后续目标 = 独立窗口：夹到自身终点与 maxSeq，绝不跨已折历史扩窗。
+          const independentEnd = Math.min(target.end, debt.maxSeq);
+          checkingTail = !(headGapEvents > 0) && tailGap?.events > 0 &&
+            Number(tailGap.from ?? tailGap.start) === rangeStart && Number(tailGap.end ?? tailGap.to) === independentEnd;
+          rangeEnd = independentEnd;
+        }
+        if (rangeEnd < rangeStart) {
+          if (ti === 0) return { tier: "offline", folded: 0, chunks: 0, stopped: "no-range", partial: false };
+          continue;
+        }
+        for (const candidate of logCandidates) {
+          if (!allowFreshLog) {
+            try {
+              if ((Date.now() - nodeFs.statSync(candidate).mtimeMs) / 60_000 < 5) {
+                this.ctx?.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志刚刚更新仍在写入（${candidate}）`);
+                return { tier: "offline", folded: 0, chunks: 0, stopped: "live-log", partial: true };
+              }
+            } catch {
+              /* stat 失败就交给读取结果判断 */
             }
-          } catch {
-            /* stat 失败就交给读取结果判断 */
+          }
+          // ★ 架构复审（minor，镜像 PR #39 第二十三轮）：解析结果**先不进缓存**——读取错误、
+          //   他时会话、损坏候选会在下方校验被拒，它们的整份解析事件不得为复用而保留（峰值内存
+          //   回到基线的逐份处理水平）。通过全部校验后才入缓存，并按容量淘汰最旧条目。
+          // ★ 架构复审（minor，镜像 PR #40 第二十四轮）：被拒候选改为**缓存拒绝状态**（仅 stats、
+          //   无事件数组）——多 redo 目标扫描会反复遇到同一组无正文日志，逐目标重复读取、解压、
+          //   解析的成本随目标数增长；缓存状态后后续目标直接按已知结局跳过。
+          // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：已有摘要且确定无输入的**非尾部核验**
+          //   目标，在重新读取/解压/解析之前直接跳过候选——容量 3 的事件 FIFO 在多候选多目标下
+          //   会循环淘汰，摘要缓存独立于事件槽，正承担这层否性预筛。显式尾缺口的逐序核验需要
+          //   完整事件数组，不走这条捷径。
+          const summaryPeek = offlineLogSummaryCache.get(candidate);
+          if (summaryPeek !== undefined && !(checkingTail && rangeEnd === gapEnd)
+            && !summaryPeek.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd)) {
+            continue;
+          }
+          let attemptEvents;
+          let stats;
+          let cacheHit = offlineLogEventCache.get(candidate);
+          let rejectHit = offlineLogRejectCache.get(candidate);
+          if (rejectHit !== undefined) {
+            stats = rejectHit.stats;
+            if (rejectHit.reason === "read-error") sawReadError = true;
+            else if (rejectHit.reason === "corrupt") sawCorrupt = true;
+            logStats = stats;
+            continue;
+          }
+          if (cacheHit !== undefined) {
+            attemptEvents = cacheHit.attemptEvents;
+            stats = cacheHit.stats;
+          } else {
+            attemptEvents = [];
+            stats = streamSessionEvents(candidate, (event) => {
+              attemptEvents.push(event);
+            });
+          }
+          if (stats.unsupported === true) {
+            this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：当前 Node 不支持 zstd 解压（${stats.error ?? ""}）`);
+            return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
+          }
+          if (stats.readError === true) {
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "read-error", stats });
+            sawReadError = true;
+            logStats = stats;
+            continue;
+          }
+          if (stats.foreignSessionHeader === true || !sessionLogMatchesId(attemptEvents, id)) {
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "foreign", stats });
+            logStats = stats;
+            continue;
+          }
+          const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
+          if (corrupt) {
+            // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
+            if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "corrupt", stats });
+            sawCorrupt = true;
+            logStats = stats;
+            continue;
+          }
+          // 全部校验通过：这份候选值得跨目标复用，才占用缓存槽位（容量 3，淘汰最旧）。
+          if (cacheHit === undefined) {
+            if (offlineLogEventCache.size >= 3) {
+              offlineLogEventCache.delete(offlineLogEventCache.keys().next().value);
+            }
+            offlineLogEventCache.set(candidate, { attemptEvents, stats });
+          }
+          // ★ inline 复审（Minor，镜像 PR #40 第二十五轮）：区间无关的紧凑摘要（全部消息 seq）
+          //   单独缓存、不随事件缓存槽淘汰——多目标扫描先用它做否性预筛，无消息落入目标区间的
+          //   候选直接判无输入，省去逐目标重复执行带预算的消息选取。预筛只短路「肯定无输入」，
+          //   语义与逐目标预算选取一致；候选可能为后续目标提供消息（区间不同），故不缓存无输入结论。
+          let summaryHit = offlineLogSummaryCache.get(candidate);
+          if (summaryHit === undefined) {
+            const allMessages = collectMessages(attemptEvents, { maxChars: Number.POSITIVE_INFINITY });
+            summaryHit = { messageSeqs: allMessages.messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq)) };
+            offlineLogSummaryCache.set(candidate, summaryHit);
+          }
+          // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
+          const foldableEvents = attemptEvents.filter(
+            (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
+          );
+          let candidateMinSeq = Number.POSITIVE_INFINITY;
+          let candidateMaxSeq = Number.NEGATIVE_INFINITY;
+          for (const event of foldableEvents) {
+            const seq = Number(event.seq);
+            if (seq < candidateMinSeq) candidateMinSeq = seq;
+            if (seq > candidateMaxSeq) candidateMaxSeq = seq;
+          }
+          const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
+          // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
+          // 直接收工，错过另一个真正含该区间消息的候选。
+          // 先用区间无关摘要做否性预筛：没有任何消息落在欠账区间 ⇒ 预算选取必为空，跳过。
+          const anyMessageInRange = summaryHit.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：预选也要排除已折消息——否则只含
+          //   已折消息的候选被判「有输入」提前停止搜索，实际折叠阶段排除后输入为空，回退路径
+          //   又没有 toSeq 上界，窗口外消息可能进入模型。
+          const preExclude = Array.isArray(target?.foldedSeqs) && target.foldedSeqs.length > 0 ? target.foldedSeqs : null;
+          // ★ CodeRabbit CLI Round 49 (major) + Round 47 (inline major): pure-redo targets with
+          //   seqs restrict pre-selection to the same members as formal collection. The member
+          //   filter must run BEFORE the char budget (matching formal collection, which filters
+          //   events first) — otherwise a non-member (e.g. 20) can exhaust the budget and exclude
+          //   a member (e.g. 100) from provisional, rejecting the only log candidate even though
+          //   formal collection could drop the non-member and redo the member. Legacy targets
+          //   without seqs keep range behavior.
+          // ★ CodeRabbit Round 53 (arch minor): a merged target (precise redo + normal gap) has
+          //   pureRedo deleted but keeps seqs (redo members) + normalParts (normal responsibility).
+          //   The member whitelist must still apply, constrained to seqs ∪ normalParts, so body in
+          //   the redo envelope that is neither a precise member nor a normal gap stays excluded.
+          const hasTargetSeqs = Array.isArray(target?.seqs) && target.seqs.length > 0;
+          const mergedNormalRanges = (target?.pureRedo !== true && hasTargetSeqs && Array.isArray(target?.normalParts) && target.normalParts.length > 0)
+            ? target.normalParts : null;
+          const redoMemberSeqs = ((target?.pureRedo === true || mergedNormalRanges !== null) && hasTargetSeqs)
+            ? new Set(target.seqs.map(Number)) : null;
+          const provisionalEvents = redoMemberSeqs !== null
+            ? attemptEvents.filter((e) => {
+                if (e === null || typeof e !== "object") return false;
+                const s = Number(e.seq);
+                if (redoMemberSeqs.has(s)) return true;
+                if (mergedNormalRanges) return mergedNormalRanges.some((p) => s >= Number(p.from) && s <= Number(p.end));
+                return false;
+              })
+            : attemptEvents;
+          const provisional = anyMessageInRange
+            ? collectMessages(provisionalEvents, {
+              maxChars: Number(this.chess.offlineMaxChars) || 60_000,
+              fromSeq: rangeStart,
+              toSeq: rangeEnd,
+              excludeSeqs: preExclude,
+            }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq))
+            : [];
+          // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
+          const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          if (!providesInput) {
+            // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
+            // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
+            if (checkingTail && rangeEnd === gapEnd) {
+              const seen = new Set();
+              for (const event of foldableEvents) {
+                const seq = Number(event.seq);
+                if (seq < rangeStart || seq > rangeEnd) continue;
+                // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
+                if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
+                if (Number.isInteger(seq) && event.type) seen.add(seq);
+              }
+              if (coversRange && seen.size === rangeEnd - rangeStart + 1) {
+                hasFullTailSequence = true;
+                verifiedEmptyTailRange = { from: rangeStart, end: rangeEnd };
+              } else sawRangeIncomplete = true;
+            } else sawHeaderOnly = true;
+            logStats = stats;
+            continue;
+          }
+          if (checkingTail) sawTailInput = true;
+          // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
+          // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
+          // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
+          if (coversRange) {
+            // 找到完整且含可折事件的候选：绑定并停止搜索。
+            logFile = candidate;
+            logStats = stats;
+            events = foldableEvents;
+            chosenCoversRange = true;
+            break;
+          }
+          if (candidateMinSeq <= rangeStart) {
+            // 只覆盖前缀：可保留该段折痕，但后面必须标 partial，不能据此结清整个欠账。
+            if (prefixFallback === null) prefixFallback = { candidate, stats, events: foldableEvents };
+          } else {
+            // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
+            sawRangeIncomplete = true;
+            logStats = stats;
           }
         }
-        const attemptEvents = [];
-        const stats = streamSessionEvents(candidate, (event) => {
-          attemptEvents.push(event);
-        });
-        if (stats.unsupported === true) {
-          this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：当前 Node 不支持 zstd 解压（${stats.error ?? ""}）`);
-          return { tier: "offline", folded: 0, chunks: 0, stopped: "unsupported-zstd", partial: true, error: stats.error ?? null };
-        }
-        if (stats.readError === true) {
-          sawReadError = true;
-          logStats = stats;
-          continue;
-        }
-        if (stats.foreignSessionHeader === true || !sessionLogMatchesId(attemptEvents, id)) {
-          logStats = stats;
-          continue;
-        }
-        const corrupt = (Number(stats.badFrames) || 0) > 0 || (Number(stats.badLines) || 0) > 0;
-        if (corrupt) {
-          // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
-          sawCorrupt = true;
-          logStats = stats;
-          continue;
-        }
-        // 文件头只用于身份校验。步骤和工具事件也能证明日志覆盖范围，消息另由 collectMessages 选取。
-        const foldableEvents = attemptEvents.filter(
-          (event) => event !== null && typeof event === "object" && event.type !== "session" && Number.isFinite(Number(event.seq)),
-        );
-        let candidateMinSeq = Number.POSITIVE_INFINITY;
-        let candidateMaxSeq = Number.NEGATIVE_INFINITY;
-        for (const event of foldableEvents) {
-          const seq = Number(event.seq);
-          if (seq < candidateMinSeq) candidateMinSeq = seq;
-          if (seq > candidateMaxSeq) candidateMaxSeq = seq;
-        }
-        const coversRange = candidateMinSeq <= rangeStart && candidateMaxSeq >= rangeEnd;
-        // I13：候选日志还必须能为本次欠账区间提供输入；否则先选中的标准日志会让编排器拿到空输入而
-        // 直接收工，错过另一个真正含该区间消息的候选。
-        const provisional = collectMessages(attemptEvents, {
-          maxChars: Number(this.chess.offlineMaxChars) || 60_000,
-          fromSeq: rangeStart,
-          toSeq: rangeEnd,
-        }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq));
-        // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
-        const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
-        if (!providesInput) {
-          // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
-          // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
-          if (checkingTail && rangeEnd === gapEnd) {
-            const seen = new Set();
-            for (const event of foldableEvents) {
-              const seq = Number(event.seq);
-              if (seq < rangeStart || seq > rangeEnd) continue;
-              // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
-              if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
-              if (Number.isInteger(seq) && event.type) seen.add(seq);
-            }
-            if (coversRange && seen.size === rangeEnd - rangeStart + 1) hasFullTailSequence = true;
-            else sawRangeIncomplete = true;
-          } else sawHeaderOnly = true;
-          logStats = stats;
-          continue;
-        }
-        if (checkingTail) sawTailInput = true;
-        // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
-        // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
-        // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
-        if (coversRange) {
-          // 找到完整且含可折事件的候选：绑定并停止搜索。
-          logFile = candidate;
-          logStats = stats;
-          events = foldableEvents;
-          chosenCoversRange = true;
+        // 该目标的日志能喂饱（找到完整候选或前缀兜底）就停止扫描，进入折叠。
+        if (logFile !== null || events.length > 0 || prefixFallback !== null) {
+          selectedTarget = target;
           break;
-        }
-        if (candidateMinSeq <= rangeStart) {
-          // 只覆盖前缀：可保留该段折痕，但后面必须标 partial，不能据此结清整个欠账。
-          if (prefixFallback === null) prefixFallback = { candidate, stats, events: foldableEvents };
-        } else {
-          // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
-          sawRangeIncomplete = true;
-          logStats = stats;
         }
       }
       if (logFile === null && prefixFallback !== null) {
@@ -5264,16 +5581,20 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         events = prefixFallback.events;
         chosenCoversRange = false;
       }
-      if (logFile === null && hasFullTailSequence && !sawTailInput) {
+      if (logFile === null && verifiedEmptyTailRange !== null && !sawTailInput) {
         const empty = { tier: "offline", folded: 0, chunks: 0, usage: null };
         if (this.activeSessions?.has?.(id)) return { ...empty, stopped: "session-active", partial: true };
         const previous = graph.closeout;
-        const next = { ...previous, offlineVerifiedThrough: rangeEnd, foldNote: "nothing-to-fold:empty" };
+        // ★ CodeRabbit Round 51 (inline minor): keep the LARGER verified-through boundary. The empty-tail
+        //   verification endpoint can be earlier than an existing one; overwriting it would let the
+        //   planner's Math.max(lastFoldSeq, through, offlineVerifiedThrough) regress the tail start and
+        //   rescan already-covered range. Monotonic update, matching the later write-back in this function.
+        const next = { ...previous, offlineVerifiedThrough: Math.max(Number(previous.offlineVerifiedThrough) || 0, verifiedEmptyTailRange.end), foldNote: "nothing-to-fold:empty" };
         delete next.offlineUncoveredTail;
         delete next.partial;
         delete next.foldError;
         if (!Number(next.folded)) delete next.folded;
-        const partial = retainOfflineTargets(next, targets, rangeEnd);
+        const partial = retainOfflineTargets(next, targets, verifiedEmptyTailRange.end);
         // 同步写回，失败时恢复欠账。核验不产生折痕、模型用量或新增折叠计数。
         graph.closeout = next;
         let committed = false;
@@ -5506,14 +5827,76 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         const key = foldMarkKey(mark);
         marksBeforeKeys.set(key, (marksBeforeKeys.get(key) ?? 0) + 1);
       }
+      // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：把额外槽目标的 foldedSeqs 并集作为
+      //   excludeSeqs 传入——collectMessages 跳过已折坐标，窗口预算不再耗尽在已折消息上，
+      //   未折的最后一条能被选入（否则同一批已折消息反复送模型、余额无法清零）。
+      // ★ inline 复审（Major，镜像 PR #39 第三十七轮）：纯 redo 目标的坐标不应被其他目标的
+      //   foldedSeqs 排除——否则待重做消息被排除后输入变空，窗口外消息反而进入模型。
+      const excludeFoldedSeqs = (() => {
+        const set = new Set();
+        for (const t of Array.isArray(targets) ? targets : []) {
+          if (Array.isArray(t?.foldedSeqs)) for (const seq of t.foldedSeqs) set.add(Number(seq));
+        }
+        if (set.size === 0) return null;
+        // 纯 redo 目标：移除其责任坐标，让待重做消息能被选中。
+        if (selectedTarget?.pureRedo === true) {
+          const redoFrom = Number(selectedTarget.from);
+          const redoEnd = Number(selectedTarget.end);
+          if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
+            // ★ CodeRabbit 第四十五轮（major 1）：redo 目标携带实发序号 seqs 时，只把这些坐标移出
+            //   排除集（而非整个 [from,end]）——合并不相邻缺口之间的已折正文留在排除集里被拦住，
+            //   只有真正需要重做的消息进入模型。无 seqs 的历史记录维持区间移除。
+            const redoSeqs = Array.isArray(selectedTarget.seqs) && selectedTarget.seqs.length > 0
+              ? selectedTarget.seqs.map(Number) : null;
+            if (redoSeqs !== null) {
+              for (const seq of redoSeqs) set.delete(seq);
+            } else {
+              // ★ CodeRabbit Round 51 (inline minor): preserve the target's OWN foldedSeqs (completed
+              //   members, e.g. the Fix C preserved balance) - removing the whole range would re-send
+              //   them. Only other coords in the range (other targets' exclusions blocking the redo
+              //   members) are removed; the target's own completed members stay excluded.
+              const ownFolded = new Set(Array.isArray(selectedTarget.foldedSeqs) ? selectedTarget.foldedSeqs.map(Number) : []);
+              for (const seq of [...set]) {
+                if (seq >= redoFrom && seq <= redoEnd && !ownFolded.has(seq)) set.delete(seq);
+              }
+            }
+          }
+        }
+        return set.size > 0 ? [...set] : null;
+      })();
       let result = await Promise.race([
         runOfflineFold({
           deadline: foldDeadline,
           maxTokensCap: offlineTokens,
         graph,
-        events,
+        // ★ CodeRabbit 第四十六轮（inline minor）：纯 redo 目标带有效 seqs 时，把采集限制到实发成员——
+        //   redo 区间内的非成员坐标（如合并不相邻缺口 1,100 之间已折的 50）不再重送模型；无 seqs 的
+        //   历史记录保留区间兼容行为。
+        events: (() => {
+          // ★ CodeRabbit Round 53 (arch minor): a merged target (precise redo + normal gap) has
+          //   pureRedo deleted but keeps seqs (redo members) + normalParts (normal responsibility).
+          //   The member whitelist must still apply, constrained to seqs ∪ normalParts, so body in
+          //   the redo envelope that is neither a precise member nor a normal gap stays excluded.
+          const hasSelSeqs = Array.isArray(selectedTarget?.seqs) && selectedTarget.seqs.length > 0;
+          const selNormalRanges = (selectedTarget?.pureRedo !== true && hasSelSeqs && Array.isArray(selectedTarget?.normalParts) && selectedTarget.normalParts.length > 0)
+            ? selectedTarget.normalParts : null;
+          if (!((selectedTarget?.pureRedo === true || selNormalRanges !== null) && hasSelSeqs)) return events;
+          const allowed = new Set(selectedTarget.seqs.map(Number));
+          return (Array.isArray(events) ? events : []).filter((e) => {
+            if (e === null || typeof e !== "object") return false;
+            const s = Number(e.seq);
+            if (allowed.has(s)) return true;
+            if (selNormalRanges) return selNormalRanges.some((p) => s >= Number(p.from) && s <= Number(p.end));
+            return false;
+          });
+        })(),
+        // ★ CodeRabbit Round 50 (inline minor): uncoveredFoldable's coverage endpoint uses the
+        //   ORIGINAL unfiltered log (events), not the member-filtered summary input above — a
+        //   fully-covering candidate must not be misjudged as a short log.
+        coverageEvents: events,
         rangeStart,
         rangeEnd,
+        excludeSeqs: excludeFoldedSeqs,
         maxChars: Number(this.chess.offlineMaxChars) || 60_000,
         maxChunks: 1,
         // ★ C522/C532：有前段缺口、**或者一次都没折过**时，必须**从头取**。
@@ -5608,20 +5991,100 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       const dirtySnapshot = peekDirty(graph);
       const candidate = fromJSON(toJSON(graph));
       applyDirtySnapshot(candidate, dirtySnapshot);
+      // ★ CodeRabbit Round 53 (inline minor): refine member-unconfirmed redo ranges BEFORE settlement.
+      //   A truncation registered with membersUnconfirmed (no complete candidate at registration time)
+      //   keeps a coordinate span, not a message count. Now that a complete, identity-matching candidate
+      //   log is in hand (chosenCoversRange), confirm the real members and rewrite the record with
+      //   seqs so subtractRedoCuts settles it member-by-member (both-seqs branch) instead of deducting
+      //   message counts from a span - which would leave a phantom balance (a step coord) that never
+      //   settles. Still-unconfirmable records keep their span (round-52 contract) and the marker.
+      if (chosenCoversRange && id !== null && Array.isArray(candidate.closeout?.redoRanges)) {
+        for (const r of candidate.closeout.redoRanges) {
+          if (!r || r.membersUnconfirmed !== true) continue;
+          const rFrom = Number(r.from);
+          const rTo = Number(r.end);
+          if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) continue;
+          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
+          if (members === null || members.length === 0) continue;  // still unconfirmable / nothing foldable
+          r.seqs = members;
+          r.events = members.length;
+          delete r.membersUnconfirmed;
+        }
+      }
       const applied = applyOfflineFoldToGraph(candidate, result, {
         rangeStart,
         rangeEnd,
         // ★ C522：把"旧缺口有多大"告诉写回方 —— 它要按这次真压掉的量把游标往前推
         // 未核实尾缺口的 events 包括步骤事件，不能拿它减去消息数来推算前段缺口。
-        previousGapEvents: !checkingTail && debt.gap != null ? Number(debt.gap.events) : undefined,
+        // ★ inline 复审（Minor）：只有本轮窗口确实 reaching 缺口末端（补齐了对应普通缺口）才传
+        //   previousGapEvents；首目标是重做区间、窗口被夹在缺口之前时（arch1 修复），独立尾缺口
+        //   应原样留给后续轮次，否则写回方会按本轮终点伪造一个不属于原尾缺口的头缺口。
+        // ★ 架构复审（Major，镜像 PR #40 第十九轮）：只有本次窗口真的覆盖头缺口（起点不晚于缺口
+        //   起点、终点不早于缺口终点）才传 previousGapEvents。目标扫描改折更晚目标时 rangeEnd 也会
+        //   ≥ gapEnd，但头缺口这次根本没被折——仅凭 rangeEnd >= gapEnd 会拿尾段折掉的消息去扣减
+        //   一个没处理过的头缺口，把它误销账。
+        previousGapEvents: !checkingTail && debt.gap != null && rangeStart <= gapFromForEnd && rangeEnd >= gapEnd ? Number(debt.gap.events) : undefined,
         provider: target0.provider,
         model: target0.model,
       });
       // 完整日志确认本段之后只有非消息事件时，这些步骤也已核实；短日志与裁剪输入不能这样推进。
       const through = chosenCoversRange && result.uncoveredTail === 0 ? rangeEnd : result.coveredEnd;
-      outcome.partial = retainOfflineTargets(candidate.closeout, targets, through);
+      // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：移除基于 through（覆盖终点）的额外槽
+      //   对账——它与 applyOfflineFoldToGraph 的 coveredSeqs 精确结算冲突：工具预算跳过中间消息
+      //   时 coveredEnd 仍可抵达条目终点，本块会按坐标把 coveredSeqs 已保留余额的条目整条删除。
+      //   额外槽结算现以 coveredSeqs 逐消息证据为唯一权威；纯步骤尾条目会保留（安全方向，
+      //   宁可多扫不漏账）。
+      // ★ foldStart=rangeStart：早于本次折叠窗口起点的目标是扫描跳过的（无输入），这次没折，
+      //   retainOfflineTargets 必须独立保留它们，不得因 end ≤ through 当作已覆盖跳过。
+      // ★ inline 复审（Minor，镜像 PR #40 第二十九轮）：后续目标成功折叠时也要**消费**已取得的
+      //   空尾核验——被证明逐序为空的尾缺口若留在目标列表/槽里，retain 会把它当跳过的早期目标
+      //   复活到头槽，已核实的区间继续显示欠账并触发后续补折。删除同区间目标与尾槽并推进核实
+      //   边界；保留现有对该证明的核实条件（只在确实取得核验时生效）。
+      // ★ inline 复审（Major，镜像 PR #40 第三十轮）：与空尾写回分支同一套证据条件——正文反证
+      //   （sawTailInput，跨目标保留）存在时不得核销：候选 B 在尾区间有正文但不覆盖窗口起点时，
+      //   只设反证不会被选中，随后成功折叠的独立目标不得凭候选 A 的空覆盖证据删掉真实欠账。
+      if (verifiedEmptyTailRange !== null && !sawTailInput) {
+        const vFrom = Number(verifiedEmptyTailRange.from);
+        const vEnd = Number(verifiedEmptyTailRange.end);
+        // ★ CodeRabbit Round 48 (inline minor): the verified empty range may match a mixed target's
+        //   normalParts sub-interval (not the whole target endpoints). Remove the matching normalPart
+        //   (its normal responsibility is settled); when no normalParts remain, drop the target too —
+        //   its redo responsibility lives in redoRanges, so it must not be re-registered as a gap.
+        //   The body counter-evidence guard (sawTailInput) still applies.
+        for (let ti = targets.length - 1; ti >= 0; ti -= 1) {
+          const target = targets[ti];
+          if (Array.isArray(target.normalParts) && target.normalParts.length > 0) {
+            const matchIdx = target.normalParts.findIndex((p) => Number(p.from) === vFrom && Number(p.end) === vEnd);
+            if (matchIdx >= 0) {
+              target.normalParts.splice(matchIdx, 1);
+              if (target.normalParts.length === 0) {
+                delete target.normalParts;
+                targets.splice(ti, 1);
+              }
+            }
+          }
+        }
+        const vIdx = targets.findIndex((target) => Number(target?.from) === vFrom && Number(target?.end) === vEnd);
+        if (vIdx >= 0) targets.splice(vIdx, 1);
+        const tailNow = candidate.closeout.offlineUncoveredTail;
+        const tFrom = Number(tailNow?.from ?? tailNow?.start);
+        const tEnd = Number(tailNow?.end ?? tailNow?.to);
+        if (tFrom === verifiedEmptyTailRange.from && tEnd === verifiedEmptyTailRange.end) {
+          delete candidate.closeout.offlineUncoveredTail;
+          candidate.closeout.offlineVerifiedThrough = Math.max(
+            Number(candidate.closeout.offlineVerifiedThrough) || 0, verifiedEmptyTailRange.end,
+          );
+        }
+      }
+      outcome.partial = retainOfflineTargets(candidate.closeout, targets, through, rangeStart);
       // 补独立前段时，新折痕的终点可能比原来的更早。续折不得重新读取中间已折过的区间。
-      const verified = Math.max(through, debt.lastFoldSeq ?? 0, candidate.closeout.offlineVerifiedThrough ?? 0);
+      // ★ 架构复审（minor，第九轮）：写回前的在线提交游标（chunkedThrough）也是已验证边界——
+      //   离线补完重做区间结清后 chunkedThrough/partial 可能被清掉，若 verified 不纳入它，
+      //   提交边界会丢、后续规划从更早折痕重建尾部、重发已提交后缀。
+      const verified = Math.max(
+        through, debt.lastFoldSeq ?? 0, candidate.closeout.offlineVerifiedThrough ?? 0,
+        Number(candidate.closeout.chunkedThrough) || 0,
+      );
       if (verified > result.coveredEnd) candidate.closeout.offlineVerifiedThrough = verified;
       else delete candidate.closeout.offlineVerifiedThrough;
       const lastChunk = result.chunks[result.chunks.length - 1];

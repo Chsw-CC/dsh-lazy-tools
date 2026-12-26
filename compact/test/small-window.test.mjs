@@ -271,9 +271,12 @@ tests["T63 ⑧ 写回：合并后 closeout 不再留小缺口（否则下一轮�
 tests["T63 ⑨ 反回退：src/engine.mjs 的 rangeEnd 夹取必须带「缺口 ≥ 门槛」闸门"] = (t) => {
   const source = nodeFs.readFileSync(nodePath.join(REPO, "src", "engine.mjs"), "utf8");
   t.includes(source, "const gapWorthFolding = gapEventsForEnd >= (Number(this.chess.closeoutMinEvents) || 40);", "闸门表达式在（改回 min 就会红）");
+  // ★ 架构复审（Major，镜像 PR #40 第十八轮）：窗口选择重构为「首目标 / 后续目标」扫描后，
+  //   rangeEnd 改为跨分支 let 赋值，T63 闸门表达式原样保留在首目标（ti===0）分支；后续目标是
+  //   独立窗口（夹到自身终点），不涉缺口夹取，故不带该闸门。
   t.includes(
     source,
-    "const rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;",
+    "rangeEnd = gapEnd > 0 && gapWorthFolding ? Math.min(rangeEndRaw, gapEnd) : rangeEndRaw;",
     "rangeEnd 只在「缺口够大」时才夹取",
   );
 };

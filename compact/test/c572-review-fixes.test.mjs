@@ -147,7 +147,10 @@ tests["C586 并发安全的空转判定：用 lastExternalFold 指纹，而不�
   const src = engine();
   t.includes(src, "const ourStamp = () =>", "要有指纹判据");
   t.includes(src, "lef.seqStart", "指纹要比对区间");
-  t.includes(src, "const stamped = afterStamp === true && beforeStamp === false", "只有我们的这一段被登记才算折了");
+  // ★ inline 复审（Minor，镜像 PR #39 第十六轮）：凭据改用 regionWork 就地记录的专属 claim
+  //   归属（settled.owned，缺失时回退 ourStamp 共享槽指纹）——仍是「只有我们这一段被登记才算
+  //   折了」的逐段指纹判定，但不再在 await 恢复后重读共享槽（并发覆盖会把已提交段误判 no-op）。
+  t.includes(src, "const stamped = settled.owned === true && beforeStamp === false", "只有我们的这一段被登记才算折了");
 };
 
 tests["C588 面板补账通道不许引用不存在的变量（bridge0 曾让整条通道 100% 不可用）"] = (t) => {
