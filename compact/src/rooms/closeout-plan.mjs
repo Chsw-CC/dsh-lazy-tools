@@ -96,8 +96,9 @@ export function closeoutTargets(debt, closeout) {
   // ★ CodeRabbit CLI Round 49 (minor): pass debt.gap's foldedSeqs (standalone tail carries the
   //   tail slot's exclusion evidence via debtOfGraph) so addGap keeps it.
   addGap(debt.gap, false, Array.isArray(debt.gap?.foldedSeqs) ? debt.gap.foldedSeqs : null);
-  // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。
-  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true, null, Array.isArray(redo?.seqs) ? redo.seqs : null);
+  // 截断部分折痕的独立重做区间：与头尾未覆盖区间一起进入目标并集。foldedSeqs（已扣坐标）传入
+  // 引擎排除集——保留余额的区间不再重选已折消息（CodeRabbit Round 49 inline minor）。
+  for (const redo of Array.isArray(debt?.redoRanges) ? debt.redoRanges : []) addGap(redo, true, Array.isArray(redo?.foldedSeqs) ? redo.foldedSeqs : null, Array.isArray(redo?.seqs) ? redo.seqs : null);
   // 同时有头尾缺口时，debt.gap 只给出前者。
   const tail = closeout?.offlineUncoveredTail;
   if (closeout?.offlineUncoveredHead?.events > 0 && (tail?.end ?? tail?.to) != null) addGap(tail, false, tail.foldedSeqs);

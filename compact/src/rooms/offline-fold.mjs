@@ -2520,7 +2520,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           //   remain — don't drop the balance. Keep the old range shape with the remaining event
           //   count so the redo responsibility survives to the next settlement (reviewer: preserve
           //   remaining events, not discard).
-          next.push({ ...stripSeqs(r), events: remainEvents });
+          // ★ CodeRabbit Round 49 (inline minor): record the deducted coords (inside) as foldedSeqs
+          //   so the next settlement excludes them instead of re-selecting already-folded messages.
+          next.push({ ...stripSeqs(r), events: remainEvents, ...(inside.length > 0 ? { foldedSeqs: [...new Set(inside)] } : {}) });
           continue;
         }
         // 没有 seq 元数据的历史区间：按重叠范围与事件数扣减（保守，不按跨度追加欠账）。
