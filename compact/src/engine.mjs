@@ -1004,8 +1004,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    * ★ CodeRabbit Round 50 (inline major): foldable messages' seqs inside [from, to] from the session
    *   log. Used by the closeout write-back to register a truncated single-segment fold's redo with the
    *   ACTUAL pending members (not a coordinate span). The range is in the past, so its events are fully
-   *   written - reading the log here is reliable. Returns [] when unreadable (conservative: no redo
-   *   registration, same as the old behavior, never worse).
+   *   written - reading the log here is reliable.
+   * ★ CodeRabbit Round 51-53: returns null when NO complete, identity-matching candidate covers the
+   *   range (members unconfirmable - the caller preserves the coordinate-range redo responsibility and
+   *   marks it membersUnconfirmed); an empty array means a complete candidate confirmed there are no
+   *   foldable members in range (genuinely nothing to redo). Never returns a partial subset: a
+   *   candidate with bad frames/lines/read errors can't prove its member set is complete.
    */
   #pendingFoldSeqsIn(session, from, to) {
     try {

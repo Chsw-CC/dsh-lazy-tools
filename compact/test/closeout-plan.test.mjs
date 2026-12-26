@@ -364,6 +364,42 @@ tests["closeoutTargets 混合合并记录普通责任子区间 normalParts"] = (
   t.eq(merged?.normalParts?.[0]?.end, 90, "子区间终点 = 普通缺口终点");
 };
 
+tests["closeoutTargets 混合合并序 A（redo 在前）merged 目标同时携带 seqs 与 normalParts"] = (t) => {
+  // ★ CodeRabbit Round 53 (arch minor): order A - the redo starts first, so prev=redo and the merged
+  //   target keeps prev.seqs. The engine's member whitelist (df89ce2) needs seqs AND normalParts to
+  //   coexist on a merged target; pin the contract so a later "cleanup" can't silently drop seqs.
+  const debt = { gap: { from: 49, end: 90, events: 42 }, redoRanges: [{ from: 1, end: 100, events: 2, seqs: [1, 100] }], maxSeq: 100, lastFoldSeq: 100, tokensPerEvent: null };
+  const merged = closeoutTargets(debt, {}).targets.find((r) => r.from === 1 && r.end === 100);
+  t.eq(JSON.stringify(merged?.seqs), "[1,100]", "order A merged target keeps the redo seqs");
+  t.eq(merged?.normalParts?.length, 1, "normal responsibility recorded");
+  t.eq(merged?.pureRedo, undefined, "mixed merge drops pureRedo");
+};
+
+tests["closeoutTargets 混合合并序 B（普通缺口在前）merged 目标携带 redo 侧 seqs"] = (t) => {
+  // ★ CodeRabbit Round 53 (arch minor): order B - the normal gap starts before the redo, so prev=normal
+  //   and range=redo. Before caf200e the merged target dropped range.seqs with the range object, so the
+  //   engine's member whitelist never engaged and the redo envelope's non-member body entered the
+  //   request. The merged target must carry the redo side's seqs.
+  const debt = { gap: { from: 1, end: 60, events: 60 }, redoRanges: [{ from: 40, end: 80, events: 3, seqs: [41, 45, 50] }], maxSeq: 80, lastFoldSeq: 80, tokensPerEvent: null };
+  const merged = closeoutTargets(debt, {}).targets.find((r) => r.from === 1 && r.end === 80);
+  t.ok(merged, "merged target exists");
+  t.eq(merged?.pureRedo, undefined, "mixed merge drops pureRedo");
+  t.eq(JSON.stringify(merged?.seqs), "[41,45,50]", "order B carries the redo seqs onto the merged target");
+  t.eq(merged?.normalParts?.length, 1, "normal responsibility recorded");
+  t.eq(merged?.normalParts?.[0]?.from, 1, "normal part starts at the normal gap");
+  t.eq(merged?.normalParts?.[0]?.end, 60, "normal part ends at the normal gap");
+};
+
+tests["closeoutTargets 混合合并任一侧 redo 无 seqs 时删除 seqs 回退区间采集"] = (t) => {
+  // ★ CodeRabbit Round 53 (arch minor): a redo side without seqs (legacy / online-truncated record)
+  //   means incomplete member evidence - drop seqs so the engine falls back to range collection,
+  //   matching the both-redo branch's rule (round 45/47).
+  const debt = { gap: { from: 1, end: 60, events: 60 }, redoRanges: [{ from: 40, end: 80, events: 3 }], maxSeq: 80, lastFoldSeq: 80, tokensPerEvent: null };
+  const merged = closeoutTargets(debt, {}).targets.find((r) => r.from === 1 && r.end === 80);
+  t.eq(merged?.seqs, undefined, "redo side without seqs -> merged target has no seqs (range collection)");
+  t.eq(merged?.normalParts?.length, 1, "normal responsibility still recorded");
+};
+
 tests["retainOfflineTargets 混合目标只保留普通子区间，不登记整个包络"] = (t) => {
   // 扫描跳过混合目标 [1,100]（无输入）、改折更晚区间（foldStart=150）时，写回只保留普通子区间
   // [49,90]——重做部分已由 redoRanges 承载，登记整包络会让自动补折白折重做内容（额外费用）。

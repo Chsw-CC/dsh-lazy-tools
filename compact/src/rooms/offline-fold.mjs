@@ -2521,7 +2521,12 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           const remain = rSeqs.filter((seq) => !cutSet.has(seq));
           if (remain.length === rSeqs.length) { next.push(r); continue; }
           if (remain.length === 0) continue;
-          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain });
+          // ★ CodeRabbit Round 53 (review 3a): record the cut-away members in foldedSeqs so the next
+          //   round excludes them. Without this, a folded member sitting between min(remain) and
+          //   max(remain) has no exclusion record - and once a mixed merge drops pureRedo (so the
+          //   engine's member whitelist no longer constrains the window), it gets re-sent to the model.
+          const cutFolded = [...new Set([...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []), ...rSeqs.filter((s) => cutSet.has(s))])];
+          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain, foldedSeqs: cutFolded });
           continue;
         }
         if (cutSeqs) {
