@@ -212,7 +212,7 @@ tests["宽限期外的成功和失败都交回绝对累计账单，未知用量�
   }
 };
 
-tests["完整折痕只覆盖旧重做区间的一部分时，扣除已完成子区间、只保留未覆盖碎片"] = async (t) => {
+tests["完整折痕只覆盖旧重做区间的一部分时，保留原窗口并以 foldedSeqs 排除已完成子区间"] = async (t) => {
   const graph = fixture();
   const events = [];
   for (let seq = 1; seq <= 50; seq += 1) events.push(message(seq));
@@ -220,13 +220,20 @@ tests["完整折痕只覆盖旧重做区间的一部分时，扣除已完成子�
     graph, events, rangeStart: 1, rangeEnd: 50,
     callModel: async () => ({ text: "前半段摘要，完整收尾。", finish: "stop" }),
   });
-  // 旧重做区间 [1,100]：本次 [1,50] 的完整折痕只覆盖其前半，应扣除后只留 [51,100]。
+  // 旧重做区间 [1,100]（无 seqs）：本次 [1,50] 的完整折痕只覆盖其前半。
+  // ★ CodeRabbit Round 53 (inline major)：无 seqs 区间不能按已发送端点收缩（toolCap 跳过的
+  //   工具行后方文本仍被接纳，minCut/maxCut 间可能有未发送成员）。改为保留原窗口 [1,100] +
+  //   把已发送的 [1..50] 合并进 foldedSeqs；下轮采集排除已折、只收 [51,100]，未折成员坐标责任不丢。
   graph.closeout = { redoRanges: [{ from: 1, end: 100, events: 100 }] };
   applyOfflineFoldToGraph(graph, result, { rangeStart: 1, rangeEnd: 50 });
   const redos = graph.closeout?.redoRanges ?? [];
-  t.eq(redos.length, 1, "扣除后只剩一个未覆盖碎片");
-  t.eq(redos[0].from, 51, "已完成子区间 [1,50] 被扣除，碎片从 51 开始");
-  t.eq(redos[0].end, 100, "碎片仍延伸到原重做区间终点 100");
+  t.eq(redos.length, 1, "保留一个重做记录");
+  t.eq(redos[0].from, 1, "保留原窗口起点（不按端点收缩）");
+  t.eq(redos[0].end, 100, "保留原窗口终点");
+  t.eq(redos[0].events, 50, "余额是未折消息条数 50（[51,100]）");
+  const folded = Array.isArray(redos[0].foldedSeqs) ? redos[0].foldedSeqs : [];
+  t.eq(folded.length, 50, "已完成子区间 [1..50] 全部记入 foldedSeqs");
+  t.ok(folded.includes(1) && folded.includes(50), "foldedSeqs 含已折端点 1 和 50");
 };
 
 tests["重做区间按真实可折 seq 扣减：步骤事件不算欠账，纯步骤碎片被移除"] = async (t) => {

@@ -2530,28 +2530,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
           const remainEvents = Math.max(0, rEvents - inside.length);
           if (remainEvents === 0) continue;
-          const minCut = Math.min(...inside);
-          const maxCut = Math.max(...inside);
-          const hasLeft = r.from < minCut;
-          const hasRight = maxCut < r.end;
-          if (hasLeft && !hasRight) { next.push(shrunkRedo(r, { end: minCut - 1, events: remainEvents })); continue; }
-          if (!hasLeft && hasRight) { next.push(shrunkRedo(r, { from: maxCut + 1, events: remainEvents })); continue; }
-          if (hasLeft && hasRight) {
-            const leftEvents = remainEvents > 1 ? Math.min(remainEvents - 1, Math.max(1, Math.ceil(remainEvents / 2))) : 0;
-            const rightEvents = remainEvents - leftEvents;
-            if (leftEvents > 0) next.push(shrunkRedo(r, { end: minCut - 1, events: leftEvents }));
-            if (rightEvents > 0) next.push(shrunkRedo(r, { from: maxCut + 1, events: rightEvents }));
-            continue;
-          }
-          // ★ CodeRabbit Round 47 (inline major): cut coords clamp the whole old range but events
-          //   remain — don't drop the balance. Keep the old range shape with the remaining event
-          //   count so the redo responsibility survives to the next settlement (reviewer: preserve
-          //   remaining events, not discard).
-          // ★ CodeRabbit Round 49 (inline minor): record the deducted coords (inside) as foldedSeqs
-          //   so the next settlement excludes them instead of re-selecting already-folded messages.
-          // ★ CodeRabbit Round 52 (outside-diff major): MERGE with the OLD record's foldedSeqs
-          //   (dedupe) instead of overwriting - prior rounds' completed members must keep their
-          //   exclusion evidence, or a later budget-limited backfill drops their redo responsibility.
+          // ★ CodeRabbit Round 53 (inline major): a no-seqs redo range can't be shrunk by the
+          //   sent members' endpoints - toolCap-skipped tool lines' following text is still
+          //   accepted, so unsent members may sit between minCut and maxCut. Preserve the whole
+          //   window and merge the sent coords (inside) into foldedSeqs instead, so the unsent
+          //   members keep their coordinate responsibility and the next round excludes the sent ones.
           const mergedFolded = [...new Set([...inside, ...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : [])])];
           next.push({ ...stripSeqs(r), events: remainEvents, foldedSeqs: mergedFolded });
           continue;
