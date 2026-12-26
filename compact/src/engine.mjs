@@ -6011,17 +6011,24 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   message counts from a span - which would leave a phantom balance (a step coord) that never
       //   settles. Still-unconfirmable records keep their span (round-52 contract) and the marker.
       if (chosenCoversRange && id !== null && Array.isArray(candidate.closeout?.redoRanges)) {
+        const keptRedo = [];
         for (const r of candidate.closeout.redoRanges) {
-          if (!r || r.membersUnconfirmed !== true) continue;
+          if (!r || r.membersUnconfirmed !== true) { keptRedo.push(r); continue; }
           const rFrom = Number(r.from);
           const rTo = Number(r.end);
-          if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) continue;
+          if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { keptRedo.push(r); continue; }
           const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
-          if (members === null || members.length === 0) continue;  // still unconfirmable / nothing foldable
+          if (members === null) { keptRedo.push(r); continue; }  // still unconfirmable - keep the span + marker
+          // ★ CodeRabbit Round 54 (minor): a complete log confirmed NO foldable members in the range -
+          //   there is nothing to redo. Drop the record so it can't persist as zero-output dead debt
+          //   (otherwise a later pre-selection keeps returning empty-log and the balance never clears).
+          if (members.length === 0) continue;
           r.seqs = members;
           r.events = members.length;
           delete r.membersUnconfirmed;
+          keptRedo.push(r);
         }
+        candidate.closeout.redoRanges = keptRedo;
       }
       const applied = applyOfflineFoldToGraph(candidate, result, {
         rangeStart,
