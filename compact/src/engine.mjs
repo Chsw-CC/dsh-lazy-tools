@@ -5406,25 +5406,28 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           //   已折消息的候选被判「有输入」提前停止搜索，实际折叠阶段排除后输入为空，回退路径
           //   又没有 toSeq 上界，窗口外消息可能进入模型。
           const preExclude = Array.isArray(target?.foldedSeqs) && target.foldedSeqs.length > 0 ? target.foldedSeqs : null;
+          // ★ CodeRabbit CLI Round 49 (major) + Round 47 (inline major): pure-redo targets with
+          //   seqs restrict pre-selection to the same members as formal collection. The member
+          //   filter must run BEFORE the char budget (matching formal collection, which filters
+          //   events first) — otherwise a non-member (e.g. 20) can exhaust the budget and exclude
+          //   a member (e.g. 100) from provisional, rejecting the only log candidate even though
+          //   formal collection could drop the non-member and redo the member. Legacy targets
+          //   without seqs keep range behavior.
+          const redoMemberSeqs = (target?.pureRedo === true && Array.isArray(target?.seqs) && target.seqs.length > 0)
+            ? new Set(target.seqs.map(Number)) : null;
+          const provisionalEvents = redoMemberSeqs !== null
+            ? attemptEvents.filter((e) => e !== null && typeof e === "object" && redoMemberSeqs.has(Number(e.seq)))
+            : attemptEvents;
           const provisional = anyMessageInRange
-            ? collectMessages(attemptEvents, {
+            ? collectMessages(provisionalEvents, {
               maxChars: Number(this.chess.offlineMaxChars) || 60_000,
               fromSeq: rangeStart,
               toSeq: rangeEnd,
               excludeSeqs: preExclude,
             }).messages.map((m) => m.seq).filter((seq) => Number.isFinite(seq))
             : [];
-          // ★ CodeRabbit 第四十七轮（inline major）：纯 redo 目标带 seqs 时，预选同步正式采集的成员
-          //   限制——只含非成员正文的候选不能通过预选而停止搜索（否则正式采集按 seqs 过滤后空产出、
-          //   不再尝试含重做成员的下一份副本，欠账无法核销、同序重试不能推进）。无 seqs 的历史目标
-          //   保留区间兼容行为。
-          const redoMemberSeqs = (target?.pureRedo === true && Array.isArray(target?.seqs) && target.seqs.length > 0)
-            ? new Set(target.seqs.map(Number)) : null;
-          const provisionalMembers = redoMemberSeqs !== null
-            ? provisional.filter((seq) => redoMemberSeqs.has(Number(seq)))
-            : provisional;
           // 先把消息限定在欠账区间内再按字符预算选取（与摘要输入同源），避免区间外消息挤占预算。
-          const providesInput = provisionalMembers.some((seq) => seq >= rangeStart && seq <= rangeEnd);
+          const providesInput = provisional.some((seq) => seq >= rangeStart && seq <= rangeEnd);
           if (!providesInput) {
             // 无消息不能证明日志完整。只有同一份干净日志逐序覆盖旧尾缺口，才可免模型核销。
             // 仍查找含消息的完整副本，避免空候选遮住更好的日志。
