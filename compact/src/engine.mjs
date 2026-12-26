@@ -5492,10 +5492,23 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           //   a member (e.g. 100) from provisional, rejecting the only log candidate even though
           //   formal collection could drop the non-member and redo the member. Legacy targets
           //   without seqs keep range behavior.
-          const redoMemberSeqs = (target?.pureRedo === true && Array.isArray(target?.seqs) && target.seqs.length > 0)
+          // ★ CodeRabbit Round 53 (arch minor): a merged target (precise redo + normal gap) has
+          //   pureRedo deleted but keeps seqs (redo members) + normalParts (normal responsibility).
+          //   The member whitelist must still apply, constrained to seqs ∪ normalParts, so body in
+          //   the redo envelope that is neither a precise member nor a normal gap stays excluded.
+          const hasTargetSeqs = Array.isArray(target?.seqs) && target.seqs.length > 0;
+          const mergedNormalRanges = (target?.pureRedo !== true && hasTargetSeqs && Array.isArray(target?.normalParts) && target.normalParts.length > 0)
+            ? target.normalParts : null;
+          const redoMemberSeqs = ((target?.pureRedo === true || mergedNormalRanges !== null) && hasTargetSeqs)
             ? new Set(target.seqs.map(Number)) : null;
           const provisionalEvents = redoMemberSeqs !== null
-            ? attemptEvents.filter((e) => e !== null && typeof e === "object" && redoMemberSeqs.has(Number(e.seq)))
+            ? attemptEvents.filter((e) => {
+                if (e === null || typeof e !== "object") return false;
+                const s = Number(e.seq);
+                if (redoMemberSeqs.has(s)) return true;
+                if (mergedNormalRanges) return mergedNormalRanges.some((p) => s >= Number(p.from) && s <= Number(p.end));
+                return false;
+              })
             : attemptEvents;
           const provisional = anyMessageInRange
             ? collectMessages(provisionalEvents, {
@@ -5851,12 +5864,24 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         // ★ CodeRabbit 第四十六轮（inline minor）：纯 redo 目标带有效 seqs 时，把采集限制到实发成员——
         //   redo 区间内的非成员坐标（如合并不相邻缺口 1,100 之间已折的 50）不再重送模型；无 seqs 的
         //   历史记录保留区间兼容行为。
-        events: (selectedTarget?.pureRedo === true && Array.isArray(selectedTarget.seqs) && selectedTarget.seqs.length > 0)
-          ? (() => {
-              const allowed = new Set(selectedTarget.seqs.map(Number));
-              return (Array.isArray(events) ? events : []).filter((e) => e !== null && typeof e === "object" && allowed.has(Number(e.seq)));
-            })()
-          : events,
+        events: (() => {
+          // ★ CodeRabbit Round 53 (arch minor): a merged target (precise redo + normal gap) has
+          //   pureRedo deleted but keeps seqs (redo members) + normalParts (normal responsibility).
+          //   The member whitelist must still apply, constrained to seqs ∪ normalParts, so body in
+          //   the redo envelope that is neither a precise member nor a normal gap stays excluded.
+          const hasSelSeqs = Array.isArray(selectedTarget?.seqs) && selectedTarget.seqs.length > 0;
+          const selNormalRanges = (selectedTarget?.pureRedo !== true && hasSelSeqs && Array.isArray(selectedTarget?.normalParts) && selectedTarget.normalParts.length > 0)
+            ? selectedTarget.normalParts : null;
+          if (!((selectedTarget?.pureRedo === true || selNormalRanges !== null) && hasSelSeqs)) return events;
+          const allowed = new Set(selectedTarget.seqs.map(Number));
+          return (Array.isArray(events) ? events : []).filter((e) => {
+            if (e === null || typeof e !== "object") return false;
+            const s = Number(e.seq);
+            if (allowed.has(s)) return true;
+            if (selNormalRanges) return selNormalRanges.some((p) => s >= Number(p.from) && s <= Number(p.end));
+            return false;
+          });
+        })(),
         // ★ CodeRabbit Round 50 (inline minor): uncoveredFoldable's coverage endpoint uses the
         //   ORIGINAL unfiltered log (events), not the member-filtered summary input above — a
         //   fully-covering candidate must not be misjudged as a short log.
