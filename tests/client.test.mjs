@@ -11,13 +11,13 @@ const loaderWindow = { __ModuleLoader__: { load: value => { spec = value } } }
 new Function('window', code)(loaderWindow)
 assert.equal(typeof spec.factory, 'function')
 
-test('the manifest admits both tested DSH hosts and keeps the next minor out', () => {
+test('the manifest admits tested DSH hosts through 0.4.0-alpha.1 and keeps 0.5 out', () => {
   const range = pkg.engines.dsh
   assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], range)
-  for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.3.0-rc.1', '0.3.0', pkg.devDependencies['@deepseek-ai/dsh-tools']]) {
+  for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.3.0-rc.1', '0.3.0', '0.4.0-alpha.1', '0.4.0', pkg.devDependencies['@deepseek-ai/dsh-tools']]) {
     assert.ok(Bun.semver.satisfies(version, range), version)
   }
-  for (const version of ['0.2.2-rc.2', '0.3.0-beta.1', '0.4.0-rc.1', '0.4.0']) {
+  for (const version of ['0.2.2-rc.2', '0.3.0-beta.1', '0.5.0']) {
     assert.equal(Bun.semver.satisfies(version, range), false, version)
   }
 })

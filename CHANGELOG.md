@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.1
+
+- Accept DSH 0.4.0 hosts: extend `engines.dsh` and every `@deepseek-ai/dsh-*` peer range with `|| >=0.4.0-alpha.1 <0.5.0-0`. Purely additive — every host accepted before stays accepted. Verified against a 0.4.0-alpha.1 host smoke test; none of the APIs removed in 0.4.0 are used by this plugin.
+- The bundled kifu compact backend gets the same widened `engines.dsh` and peer ranges.
+- Document the DSH 0.4.0 dotted-key normalization at the panel admission inject: the `['connection', 'connection.authentication']` array keeps working on 0.3.x and 0.4.x hosts alike.
+
 ## 2.4.0
 
 - Add 「调用统计 → 一键收纳」: hint share above 50% or deferral-restricted tools stay direct; above 35% uses the existing usage-frequency recommendation; the rest are deferred. The bulk plan validates unique known names and writes only the current scope.

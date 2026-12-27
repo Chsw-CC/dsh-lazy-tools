@@ -47,7 +47,7 @@ const PATCH = read("cordis.patch.yml");
  * `includePrerelease: true`，所以装得上；但任何按默认语义读 `engines` 的工具都会判「不支持当前宿主」。
  * 第二段把 core 落在 0.2.2，专门盖住这条现在还活着的 rc 线。
  */
-const HOST_RANGE = ">=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0";
+const HOST_RANGE = ">=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0";
 const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
   "@deepseek-ai/dsh-compaction-basic",
@@ -75,17 +75,20 @@ tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.
   t.eq(satisfies("0.3.0-rc.3", HOST_RANGE), true, "本次最新版适配目标（0.3.0-rc.3）");
   t.eq(satisfies("0.3.0", HOST_RANGE), true, "0.3 正式版要在窗口内");
   t.eq(satisfies("0.1.9", HOST_RANGE), false, "0.1 线不支持");
-  t.eq(satisfies("0.4.0", HOST_RANGE), false, "0.4 线未验证，不许静默接纳");
+  t.eq(satisfies("0.4.0-alpha.1", HOST_RANGE), true, "0.4.0-alpha.1 冒烟通过，必须接纳");
+  t.eq(satisfies("0.4.0", HOST_RANGE), true, "0.4 正式版在窗口内");
+  t.eq(satisfies("0.5.0", HOST_RANGE), false, "0.5 线未验证，不许静默接纳");
 
   // 两种语义都要过：宿主闸用 includePrerelease，别的工具用默认语义。
   // 只过前者 = 装得上但声明面有洞（C707 就是被维护者的实测挑出这一处）。
   for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.2.1"]) {
     t.eq(satisfies(v, HOST_RANGE, { includePrerelease: false }), true, `${v} 在标准 semver 下也必须满足（缺 core 相同的比较子会判 false）`);
   }
-  t.eq(satisfies("0.4.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.4 线同样不许进");
+  t.eq(satisfies("0.4.0-alpha.1", HOST_RANGE, { includePrerelease: false }), true, "标准语义下 0.4.0-alpha.1 也须满足");
+  t.eq(satisfies("0.5.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.5 线同样不许进");
 
   // 用安装校验器的完整清单判据逐版本过闸（不只是字符串 satisfies）：rc.3 与 rc.1 都应零问题、零 pre-release 警告。
-  for (const host of ["0.2.2-rc.2", "0.3.0-rc.1", "0.3.0-rc.3"]) {
+  for (const host of ["0.2.2-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.4.0-alpha.1"]) {
     const verdict = evaluateManifest(PKG, { hostVersion: host });
     t.eq(verdict.ok, true, `${host} 完整清单过闸：${JSON.stringify(verdict)}`);
     t.eq(verdict.metadataWarnings ?? [], [], `${host} 在严格语义下也零警告`);
