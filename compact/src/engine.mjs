@@ -1089,7 +1089,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { kept.push(r); continue; }
         const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
         if (members === null) { kept.push(r); continue; }
-        if (members.length === 0) { clearedAny = true; continue; }
+        // ★ CodeRabbit Round 60 (minor): exclude already-folded coords (foldedSeqs) before the empty
+        //   check. A short log may have folded the only message (e.g. seq=5, recorded in foldedSeqs);
+        //   when the complete log later arrives, input collection excludes seq=5 so the member
+        //   refinement path never runs and members would still read [5] - the record must be
+        //   recognized as fully folded and cleared, not kept as unconfirmable dead debt.
+        const foldedSet = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number) : []);
+        const remaining = members.filter((seq) => !foldedSet.has(seq));
+        if (remaining.length === 0) { clearedAny = true; continue; }
         kept.push(r);
       }
       if (!clearedAny) return none;

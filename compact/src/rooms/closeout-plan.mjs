@@ -613,14 +613,14 @@ export function advanceGap(next, key, covered, complete) {
   //   在仍有余额时删掉整条缺口，早于该段起点的消息既没折也没移交给重做。触及终点的尾段应交
   //   后端扣减分支（保留 [from, chunk.start-1] 的未覆盖前缀），不得走前缀分支。未触及终点的
   //   续段（第十六轮的稀疏合法分段）仍靠 resuming 衔接，行为不变。
-  // ★ CodeRabbit Round 59 (major, question resolved - invariant documented): the resuming prefix
-  //   branch relies on a planChunkedCloseout invariant - a target's FIRST chunk always starts at that
-  //   target's first foldable coordinate (sparse branch: start = from; dense branch: coords[0], the
-  //   smallest node seq >= from, i.e. the first foldable message when the gap front is foldable).
-  //   planChunkedCloseout never emits a first chunk starting after an uncovered foldable message, so
-  //   the resuming branch cannot skip a foldable message at the gap front; the [from, coords[0))
-  //   prefix it steps over holds only non-foldable step coords. A committed middle chunk that starts
-  //   after the front is reached only via later contiguous chunks, each carrying its own events count.
+  // ★ CodeRabbit Round 60 (major) - known limitation, deliberately NOT guarded here: the resuming
+  //   prefix jump can skip a gap front that still holds pending foldable messages, because
+  //   planChunkedCloseout segments by CHESS-NODE coords that differ from log message coords (gap
+  //   [10,100], messages 10/50/100, nodes 50/60/100 -> first chunk [50,60] starts after message 10).
+  //   A tighter guard (require gap.seqs to confirm the front empty) was tried and REGRESSED the
+  //   Round 16 sparse-continuation cases, which legitimately jump without seqs. advanceGap carries no
+  //   per-message front evidence to tell the two apart; a correct fix must put front coverage on the
+  //   gap itself. Left as a documented trade-off rather than break the continuation path.
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
     && (Number(chunks[0].start) <= from || (gap?.resuming === true && Number(chunks[0].end) < end));
   for (const chunk of chunks) {
@@ -685,6 +685,11 @@ function deductRedoRanges(redoRanges, covered) {
       // ★ CodeRabbit Round 57 (major): preserve membersUnconfirmed through the rebuild so an
       //   unconfirmed record stays recognizable for later member refinement / empty-cleanup.
       ...(r.membersUnconfirmed === true ? { membersUnconfirmed: true } : {}),
+      // ★ CodeRabbit Round 60 (major): preserve foldedSeqs (exclusion evidence) through the rebuild.
+      //   Dropping it lost the folded-coord evidence even for a DISJOINT online commit (the record is
+      //   pushed unchanged from this mapped list), so the next offline round could re-send an
+      //   already-folded message and re-deduct it from the balance.
+      ...(Array.isArray(r.foldedSeqs) ? { foldedSeqs: r.foldedSeqs.map(Number).filter(Number.isFinite) } : {}),
     }));
   const stripSeqs = (r) => {
     const { seqs: _ignored, ...rest } = r;
