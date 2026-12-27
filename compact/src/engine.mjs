@@ -1077,8 +1077,9 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   records are preserved (never drop a coordinate duty we cannot disprove).
    */
   #settleConfirmedEmptyRedo(id, session, graph) {
+    const none = { committed: false, clearedAny: false, debtFree: false };
     try {
-      if (!Array.isArray(graph?.closeout?.redoRanges)) return false;
+      if (!Array.isArray(graph?.closeout?.redoRanges)) return none;
       const kept = [];
       let clearedAny = false;
       for (const r of graph.closeout.redoRanges) {
@@ -1091,7 +1092,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         if (members.length === 0) { clearedAny = true; continue; }
         kept.push(r);
       }
-      if (!clearedAny) return false;
+      if (!clearedAny) return none;
       const previous = graph.closeout;
       graph.closeout = { ...previous, redoRanges: kept };
       let committed = false;
@@ -1101,8 +1102,16 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       } finally {
         if (!committed) graph.closeout = previous;
       }
-      return committed;
-    } catch { return false; }
+      // ★ CodeRabbit Round 59 (minor): report whether the committed cleanup left the closeout
+      //   debt-free (no remaining redo range + no head/tail/extra gap balance), so the give-up path
+      //   can return a completed result instead of a false failure when this was the last work.
+      const gapDebt = ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"].some((key) => {
+        const v = graph.closeout[key];
+        if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
+        return Number(v?.events) > 0;
+      });
+      return { committed, clearedAny, debtFree: committed && kept.length === 0 && !gapDebt };
+    } catch { return none; }
   }
 
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
@@ -5690,7 +5699,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ CodeRabbit Round 56 (minor): before giving up with empty input, settle any
           //   member-unconfirmed redo range a complete log now confirms has only step events - the
           //   fold-success refinement never runs here, so it would otherwise persist as dead debt.
-          this.#settleConfirmedEmptyRedo(id, session, graph);
+          // ★ CodeRabbit Round 59 (minor): if that settle committed and left no other debt, report a
+          //   completed/verified-empty result (mirroring the verifiedEmptyTailRange path) instead of
+          //   a false empty-log failure that runBackfillSubagentOnce would surface as an error.
+          const settled = this.#settleConfirmedEmptyRedo(id, session, graph);
+          if (settled.debtFree) {
+            return { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
+          }
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
         }
@@ -5698,7 +5713,12 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   no-input candidate, losing the first target's confirmed-empty state. Settle any
         //   member-unconfirmed redo range a complete log confirmed has only step events before
         //   giving up, so confirmed-empty records don't persist as dead debt across retries.
-        if (sawEmptyInputAny) this.#settleConfirmedEmptyRedo(id, session, graph);
+        // ★ CodeRabbit Round 59 (minor): if that settle committed and left no other debt, report a
+        //   completed/verified-empty result instead of a false wrong-log failure.
+        const settledEmpty = sawEmptyInputAny ? this.#settleConfirmedEmptyRedo(id, session, graph) : null;
+        if (settledEmpty?.debtFree) {
+          return { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
+        }
         this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：所有候选日志头会话身份不匹配或无有效事件`);
         return { tier: "offline", folded: 0, chunks: 0, stopped: "wrong-log", partial: true };
       }
