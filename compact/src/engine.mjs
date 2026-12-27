@@ -5378,6 +5378,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       let sawCorrupt = false;
       let sawReadError = false;
       let sawHeaderOnly = false;
+      // ★ CodeRabbit Round 58 (minor): cross-target record that ANY target confirmed the log has
+      //   only step events. sawHeaderOnly is reset per target, so a later no-input target that skips
+      //   a cached candidate would otherwise lose the empty confirmation and skip the empty-redo
+      //   settle (falling through to wrong-log with confirmed-empty redo records still persisting).
+      let sawEmptyInputAny = false;
       // ★ 架构复审（minor，镜像 PR #39 第二十一轮）：跨目标扫描共享已解析的日志数据。目标扫描会
       //   对每个目标重跑日志循环，streamSessionEvents（读文件 + zstd 解压）是这段同步工作的大头；
       //   用候选路径做缓存，同一份日志在一次补折里只解析一次，避免重复同步解析拖延共享引擎处理
@@ -5602,7 +5607,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 hasFullTailSequence = true;
                 verifiedEmptyTailRange = { from: rangeStart, end: rangeEnd };
               } else sawRangeIncomplete = true;
-            } else sawHeaderOnly = true;
+            } else { sawHeaderOnly = true; sawEmptyInputAny = true; }
             logStats = stats;
             continue;
           }
@@ -5689,6 +5694,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
         }
+        // ★ CodeRabbit Round 58 (minor): a later target can reset sawHeaderOnly and skip a cached
+        //   no-input candidate, losing the first target's confirmed-empty state. Settle any
+        //   member-unconfirmed redo range a complete log confirmed has only step events before
+        //   giving up, so confirmed-empty records don't persist as dead debt across retries.
+        if (sawEmptyInputAny) this.#settleConfirmedEmptyRedo(id, session, graph);
         this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：所有候选日志头会话身份不匹配或无有效事件`);
         return { tier: "offline", folded: 0, chunks: 0, stopped: "wrong-log", partial: true };
       }

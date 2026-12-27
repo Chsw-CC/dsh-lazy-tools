@@ -958,7 +958,12 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           const overlaps = committedRanges
             .filter((r) => (key === "offlineUncoveredExtra"
               ? r.start >= gFrom && r.end <= gEnd
-              : r.end >= gFrom && r.start <= gEnd))
+              // ★ CodeRabbit Round 58 (major): head/tail must apply the same containment check the
+              //   extra slot already has. Plain intersection re-accepts a partial-overlap segment that
+              //   gapCovered just rejected; deducting its full events then deletes the gap and orphans
+              //   the uncovered message (e.g. gap [40,80] msgs 40/80 hit by segment [1,51]x2). Settle
+              //   only a segment that fully contains the gap or lies fully within it.
+              : (r.start <= gFrom && r.end >= gEnd) || (r.start >= gFrom && r.end <= gEnd)))
             .sort((a, b) => a.start - b.start);
           if (overlaps.length === 0) continue;
           // ★ 架构复审（major，镜像 PR #39 第十六轮）：重叠段必须从缺口**起点**起就有着落才
@@ -1033,10 +1038,18 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       //   先按坐标切掉相交部分再追加本段——否则旧 [1,40] + 新段 [1,60] 会累计出 100 条
       //   重做事件（实际并集只有 60）。用坐标切割而非 deductRedoRanges：截断段不是
       //   已完成覆盖，事件比例估算会把不相交部分的稀疏责任整条吞掉。
+      // ★ CodeRabbit Round 58 (major): a truncated online segment carries no member seqs, so its
+      //   planned event count is NOT a foldable-message balance. Register the coordinate
+      //   responsibility with membersUnconfirmed (mirroring the single-segment and offline
+      //   truncation paths) so a later complete log can confirm the members and settle it -
+      //   otherwise the span is deducted as a message count and the record never clears.
       const chunkEvents = Number(chunk.events) || (to - from + 1);
+      const chunkSeqs = Array.isArray(chunk.seqs) && chunk.seqs.length > 0 ? chunk.seqs.map(Number).filter(Number.isFinite) : null;
       remainingRedo = [
         ...cutRedoByCoordinates(remainingRedo, from, to),
-        { from, end: to, events: chunkEvents },
+        chunkSeqs !== null
+          ? { from, end: to, events: chunkSeqs.length, seqs: chunkSeqs }
+          : { from, end: to, events: chunkEvents, membersUnconfirmed: true },
       ];
     }
     delete next.redoRanges;

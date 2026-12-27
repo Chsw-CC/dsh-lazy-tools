@@ -2345,6 +2345,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   //   否则一次「覆盖了全部缺口」的折叠之后，旧的 `offlineUncoveredHead` 与 `partial:true` 还留着
   //   ⇒ `debtOfGraph` 永远 `due:true`（tail=0 也一样）⇒ 同一段被**无限重复补账**。
   delete base.partial;
+  // ★ CodeRabbit Round 58 (minor): preserve the old head slot's foldedSeqs before deleting it - the
+  //   writeback only carried the old tail's exclusion evidence, so a head gap's folded coords were
+  //   dropped on rebuild and the message re-sent next round. Filtered to the rebuilt ranges below.
+  const priorHeadFolded = Array.isArray(base.offlineUncoveredHead?.foldedSeqs) ? base.offlineUncoveredHead.foldedSeqs : [];
   delete base.offlineUncoveredHead;
   // ★ CodeRabbit 第四十六轮（inline minor）：删除旧尾槽前保存其 foldedSeqs——额外槽转移（下方
   //   2436-2438）会把它们合并进新尾槽，但下一次写回会删除旧尾槽并按 result 重建、不复制
@@ -2365,6 +2369,12 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     ...(() => {
       const prevGap = prevGapEvents;
       const gapFrom = Number(meta?.rangeStart ?? 1) || 1;
+      // ★ CodeRabbit Round 58 (minor): keep the old head slot's foldedSeqs that fall inside the
+      //   rebuilt head range so the exclusion evidence survives the rebuild (was tail-only).
+      const keepHeadFolded = (lo, hi) => {
+        const kept = priorHeadFolded.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+        return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
+      };
       const covered = coveredCount;
       // 有旧缺口 ⇒ 扣掉这次真压掉的事件，游标推到 coveredEnd+1
       const remaining = remainingGap;
@@ -2384,12 +2394,12 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         //   带 resuming 计划前缀证据。稀疏缺口按真实节点切段时首段起点可晚于缺口起点
         //   （缺口起点是日志消息坐标、首段是节点坐标），没有该证据 advanceGap 会拒绝前缀
         //   推进，下一轮重折已提交区间。
-        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true } };
+        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true, ...keepHeadFolded(actualHeadFrom, actualHeadTo) } };
       }
       const fallbackFrom = Number.isFinite(prevGap) && prevGap > 0 ? Math.max(gapFrom, Number(result?.coveredEnd ?? gapFrom) + 1) : gapFrom;
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       // ★ inline 复审（Major，镜像 PR #39 第十六轮）：同上，续折缺口带 resuming 前缀证据。
-      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true } };
+      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true, ...keepHeadFolded(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY) } };
     })(),
     ...(uncoveredTail > 0
       ? {
@@ -2399,16 +2409,20 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             events: uncoveredTail,
             // ★ CodeRabbit 第四十六轮（inline minor）：保留旧尾槽 foldedSeqs（过滤到新尾区间内）——
             //   额外槽转移的排除证据在写回重建后得以延续，缺口间已折消息不会再次入模。
-            ...(priorTailFolded.length > 0
-              ? (() => {
-                  const tFrom = Number(result?.uncoveredTailStart);
-                  const tEnd = Number(result?.uncoveredTailEnd);
-                  const kept = Number.isFinite(tFrom) && Number.isFinite(tEnd)
-                    ? priorTailFolded.map(Number).filter((s) => Number.isFinite(s) && s >= tFrom && s <= tEnd)
-                    : priorTailFolded.map(Number).filter(Number.isFinite);
-                  return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
-                })()
-              : {}),
+            // ★ CodeRabbit 第四十六轮 + Round 58 (minor): preserve the old tail slot's foldedSeqs
+            //   (filtered to the new tail range) AND carry the old head slot's foldedSeqs too - a
+            //   split gap can leave a folded head coord inside the tail range. Exclusion evidence
+            //   survives the rebuild so folded messages are not re-sent.
+            ...(() => {
+              const allFolded = [...priorTailFolded, ...priorHeadFolded];
+              if (allFolded.length === 0) return {};
+              const tFrom = Number(result?.uncoveredTailStart);
+              const tEnd = Number(result?.uncoveredTailEnd);
+              const kept = Number.isFinite(tFrom) && Number.isFinite(tEnd)
+                ? allFolded.map(Number).filter((s) => Number.isFinite(s) && s >= tFrom && s <= tEnd)
+                : allFolded.map(Number).filter(Number.isFinite);
+              return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
+            })(),
           },
         }
       : {}),
