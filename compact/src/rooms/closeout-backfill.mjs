@@ -90,7 +90,13 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // ★ 架构复审（minor，第九轮）：在线分段的提交游标（chunkedThrough）也是已折边界——
   //   全部在线段已提交、只剩截断重做的会话，tail 必须按游标算 0，否则自动扫描把它当
   //   普通尾债入队（占用排序/尝试名额后执行器 no-range 空转），延误真正有欠账的会话。
-  const onlineThrough = Number(graph?.closeout?.chunkedThrough);
+  // ★ CodeRabbit Round 63 (minor): offlineVerifiedThrough is also a committed/verified boundary -
+  //   closeout-plan transfers chunkedThrough there once online chunks all complete; ignoring it
+  //   here re-counts the verified span as tail debt (tail 180 instead of 0) and skews the weight
+  //   and token estimate. Events after the verified boundary remain real new tail debt.
+  const verifiedThrough = Number(graph?.closeout?.offlineVerifiedThrough);
+  const onlineThrough = Math.max(Number(graph?.closeout?.chunkedThrough) || 0,
+    Number.isFinite(verifiedThrough) && verifiedThrough > 0 ? verifiedThrough : 0);
   const markFoldSeq = last === undefined ? null : Number(last.seqEnd);
   const lastFoldSeq = Number.isFinite(onlineThrough) && onlineThrough > 0
     ? (markFoldSeq === null ? onlineThrough : Math.max(markFoldSeq, onlineThrough))
@@ -251,6 +257,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   //   onto debt.gap the same way, or closeoutTargets can never pass the front evidence on.
   const gapPending = gapFoldedSource && Array.isArray(gapFoldedSource.pendingSeqs) && gapFoldedSource.pendingSeqs.length > 0
     ? [...new Set(gapFoldedSource.pendingSeqs.map(Number).filter(Number.isFinite))].sort((a, b) => a - b) : null;
+  const gapPendingIncomplete = gapPending !== null && gapFoldedSource?.pendingIncomplete === true;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -287,7 +294,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
     ...(extraOnly ? { extraGapOnly: true, gapSource: "extra", extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
-    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}), ...(gapPending ? { pendingSeqs: gapPending } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}), ...(gapPending ? { pendingSeqs: gapPending, ...(gapPendingIncomplete ? { pendingIncomplete: true } : {}) } : {}) } } : {}),
     due,
     ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };

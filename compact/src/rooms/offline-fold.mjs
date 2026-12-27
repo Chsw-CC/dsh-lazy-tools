@@ -2386,10 +2386,14 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       // ★ CodeRabbit Round 60 (major) / data-format fix: persist the exact pending foldable
       //   message coords on the rebuilt head gap. advanceGap can then refuse a resuming jump that
       //   would step over an unprocessed front message (online chunks use chess-node coords).
-      const keepHeadPending = (lo, hi) => {
+      // ★ CodeRabbit Round 63 (major 3): when the member list does NOT cover the full balance
+      //   (events from a legacy count-based prev gap can exceed the log-known coords), mark
+      //   pendingIncomplete so the settle path keeps the legacy planned deduction instead of
+      //   re-deriving the balance from members alone.
+      const keepHeadPending = (lo, hi, events) => {
         const kept = (Array.isArray(result?.headSeqs) ? result.headSeqs : [])
           .map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
-        return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) } : {};
+        return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b), ...(kept.length < events ? { pendingIncomplete: true } : {}) } : {};
       };
       const covered = coveredCount;
       // 有旧缺口 ⇒ 扣掉这次真压掉的事件，游标推到 coveredEnd+1
@@ -2410,12 +2414,12 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         //   带 resuming 计划前缀证据。稀疏缺口按真实节点切段时首段起点可晚于缺口起点
         //   （缺口起点是日志消息坐标、首段是节点坐标），没有该证据 advanceGap 会拒绝前缀
         //   推进，下一轮重折已提交区间。
-        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true, ...keepHeadFolded(actualHeadFrom, actualHeadTo), ...keepHeadPending(actualHeadFrom, actualHeadTo) } };
+        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true, ...keepHeadFolded(actualHeadFrom, actualHeadTo), ...keepHeadPending(actualHeadFrom, actualHeadTo, Math.max(uncoveredHead, remaining)) } };
       }
       const fallbackFrom = Number.isFinite(prevGap) && prevGap > 0 ? Math.max(gapFrom, Number(result?.coveredEnd ?? gapFrom) + 1) : gapFrom;
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
       // ★ inline 复审（Major，镜像 PR #39 第十六轮）：同上，续折缺口带 resuming 前缀证据。
-      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true, ...keepHeadFolded(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY), ...keepHeadPending(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY) } };
+      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true, ...keepHeadFolded(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY), ...keepHeadPending(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY, remaining) } };
     })(),
     ...(uncoveredTail > 0
       ? {
@@ -2441,13 +2445,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             })(),
             // ★ CodeRabbit Round 60 (major) / data-format fix: exact pending foldable coords on
             //   the tail slot as well, so the same front-evidence guard applies to tail gaps.
+            // ★ CodeRabbit Round 63 (major 3): the tail balance = known members + the unverified
+            //   span beyond the log. Only a member set covering the FULL balance (log reached the
+            //   range end) is complete; otherwise mark pendingIncomplete.
             ...(() => {
               const tFrom = Number(result?.uncoveredTailStart);
               const tEnd = Number(result?.uncoveredTailEnd);
               const kept = (Array.isArray(result?.tailSeqs) ? result.tailSeqs : [])
                 .map(Number).filter((s) => Number.isFinite(s)
                   && (!Number.isFinite(tFrom) || s >= tFrom) && (!Number.isFinite(tEnd) || s <= tEnd));
-              return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) } : {};
+              return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b), ...(kept.length < uncoveredTail ? { pendingIncomplete: true } : {}) } : {};
             })(),
           },
         }

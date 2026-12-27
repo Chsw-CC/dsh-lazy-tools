@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C757 | pendingIncomplete 完整性标记与游标钳制（Round 63 审查修复） |
 | C756 | pendingSeqs 全链贯通与逐段守卫（Round 62 审查修复） |
 | C755 | 缺口携带逐消息前部证据（pendingSeqs）：在线分段不得越过缺口前部消息 |
 | C754 | GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交 |
@@ -684,6 +685,14 @@
 # 更新记录
 
 ## 未发布
+
+### C757 · pendingIncomplete 完整性标记与游标钳制（Round 63 审查修复）
+
+- **完整性标记**：尾缺口余额 = 已知成员 + 日志未及的未核实跨度；成员集不覆盖全部余额时写 `pendingIncomplete: true`，结算器对不完整证据保持旧计划扣减，未核实跨度不再被「按成员数清余额」吞掉（截断段覆盖唯一已知成员的例子不再删除整条缺口）。
+- **游标钳制**：结算的截断跳段游标不得越过剩余成员——被跳过的成员钳住游标，写回区间保留全部剩余证据（`from:61` 丢消息 50 的路径消除）。
+- **子区间归并**：normalParts 重建与合并分支归并 pendingSeqs 并集 + 完整性标志（retainOfflineTargets 展开时证据不再丢失）。
+- **标志全链传播**：addGap、目标合并（OR 语义）、partPending、attachPending（重建助手合一）、debtOfGraph gap 全部携带 pendingIncomplete。
+- **offlineVerifiedThrough 入边**：debtOfGraph 的 lastFoldSeq 纳入该已核实边界——在线段提交终点转存后尾巴不再重复计权（tail 180→0），其后真实新尾债保留。
 
 ### C756 · pendingSeqs 全链贯通与逐段守卫（Round 62 审查修复）
 

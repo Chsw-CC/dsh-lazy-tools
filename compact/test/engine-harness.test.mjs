@@ -3667,7 +3667,7 @@ tests["R3 短日志与字符预算截断均按已覆盖终点推进，核实过�
     //   该字段后与旧契约逐字相同，再单独校验坐标全部落在「已核实终点之后、日志终点之前」。
     const tailPending = Array.isArray(closeout.offlineUncoveredTail?.pendingSeqs)
       ? closeout.offlineUncoveredTail.pendingSeqs : [];
-    t.eq({ ...closeout.offlineUncoveredTail, pendingSeqs: undefined }, { from: through + 1, end: 210, events: 210 - through });
+    t.eq({ ...closeout.offlineUncoveredTail, pendingSeqs: undefined, pendingIncomplete: undefined }, { from: through + 1, end: 210, events: 210 - through });
     // 折叠消费到日志终点时剩余尾段是「日志未及的未核实跨度」——没有已知成员，pendingSeqs 为空
     // 是正确语义；非空时坐标必须全部落在「已核实终点之后、日志终点之前」。
     t.ok(tailPending.every((s) => s > through && s <= 150),

@@ -106,3 +106,59 @@ tests["Round 62 major 4：pendingSeqs 贯通 debtOfGraph 与 closeoutTargets"] =
   const plan = closeoutTargets(debt, g.closeout);
   t.eq(plan.targets[0]?.pendingSeqs, [10, 50, 100], "closeoutTargets 目标携带精确坐标");
 };
+
+tests["Round 63 minor：offlineVerifiedThrough 计入已提交边界"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 20, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 200 } },
+    closeout: { partial: true, chunkedFolded: 1, offlineVerifiedThrough: 200 },
+  };
+  t.eq(debtOfGraph(g).tail, 0, "在线段提交终点转存 offlineVerifiedThrough 后尾巴必须归零");
+  const g2 = { ...g, closeout: { ...g.closeout, offlineVerifiedThrough: 100 } };
+  t.eq(debtOfGraph(g2).tail, 100, "核实边界之后的仍是真实新尾债");
+};
+
+tests["Round 63 major 1：结算游标不得越过剩余成员（截断跳段钳制）"] = (t) => {
+  const base = { offlineUncoveredHead: { from: 10, end: 150, events: 4, pendingSeqs: [10, 50, 60, 150] } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 2, chunks: 2,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "消息 50 未被覆盖 ⇒ 缺口保留");
+  t.eq(head.from, 50, "游标钳制到被跳过的成员 50，不得写 from:61 丢掉它");
+  t.eq(head.pendingSeqs, [50, 150], "剩余成员证据完整");
+};
+
+tests["Round 63 major 3：不完整成员集不得按成员数清余额（未核实跨度保留）"] = (t) => {
+  // 尾缺口余额 = 已知成员 40 + 日志未及的 51-100 未核实跨度（events 51, pendingSeqs [40], 标记不完整）。
+  const base = { offlineUncoveredTail: { from: 40, end: 100, events: 51, pendingSeqs: [40], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 1, chunks: 1,
+    covered: [{ start: 40, end: 40, events: 1, truncated: true }],
+  });
+  const tail = out.offlineUncoveredTail;
+  t.ok(tail !== undefined, "唯一已知成员被截断段覆盖也不得删除整条缺口");
+  t.ok(tail.events >= 50, `未核实跨度必须保留（events=${tail.events}）`);
+  t.ok(out.redoRanges?.some((r) => Number(r.from) <= 40 && Number(r.end) >= 40), "成员 40 由截断 redo 承接");
+};
+
+tests["Round 63 major 2：普通子区间归并保留 pendingSeqs"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 150 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 150, events: 4, pendingSeqs: [10, 50, 60, 150] },
+      redoRanges: [{ from: 40, end: 70, events: 2 }],
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const mixed = plan.targets.find((target) => Array.isArray(target.normalParts));
+  t.ok(mixed !== undefined, "普通缺口与 redo 合并出混合目标");
+  t.eq(mixed.normalParts?.[0]?.pendingSeqs, [10, 50, 60, 150], "normalParts 重建保留成员证据");
+};
