@@ -674,6 +674,9 @@ function deductRedoRanges(redoRanges, covered) {
       end: Number(r.end),
       events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)),
       ...(Array.isArray(r.seqs) ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}),
+      // ★ CodeRabbit Round 57 (major): preserve membersUnconfirmed through the rebuild so an
+      //   unconfirmed record stays recognizable for later member refinement / empty-cleanup.
+      ...(r.membersUnconfirmed === true ? { membersUnconfirmed: true } : {}),
     }));
   const stripSeqs = (r) => {
     const { seqs: _ignored, ...rest } = r;

@@ -2323,6 +2323,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       //   rebuilding prior redo ranges - dropping them lost the exclusion evidence, so a later
       //   budget-limited backfill could delete the redo responsibility for still-unfolded members.
       ...(Array.isArray(r.foldedSeqs) ? { foldedSeqs: r.foldedSeqs.map(Number).filter(Number.isFinite) } : {}),
+      // ★ CodeRabbit Round 57 (major): preserve membersUnconfirmed. Dropping it left an
+      //   unconfirmed record unable to be member-refined or empty-cleaned in later rounds - a
+      //   prefix-only backfill rebuilt the balance as a plain message count and the record could
+      //   never settle or be recognized as unconfirmed again.
+      ...(r.membersUnconfirmed === true ? { membersUnconfirmed: true } : {}),
     }));
   delete base.redoRanges;
   delete base.truncatedRedo;
