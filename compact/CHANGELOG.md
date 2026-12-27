@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C755 | 缺口携带逐消息前部证据（pendingSeqs）：在线分段不得越过缺口前部消息 |
 | C754 | GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交 |
 | C753 | GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算 |
 | C752 | GOkifu 第三十五轮审查修复：额外槽恢复路径排除已折消息（excludeSeqs 贯穿） |
@@ -682,6 +683,12 @@
 # 更新记录
 
 ## 未发布
+
+### C755 · 缺口携带逐消息前部证据（pendingSeqs）：在线分段不得越过缺口前部消息
+
+- **数据格式层补证**：`uncoveredFoldable` 输出 `headSeqs` / `tailSeqs` 精确坐标；离线写回（引擎与 `scripts/archive-fold.mjs` 两条生产者）把 `pendingSeqs` 写入重建的 `offlineUncoveredHead` / `offlineUncoveredTail`。
+- **advanceGap 守卫**：带 `pendingSeqs` 的缺口禁止 resuming 前缀跳跃越过任何未提交的前部消息，结清前重新核对剩余 `pendingSeqs`；旧格式（无此字段）维持 Round 16 稀疏续段语义，向前兼容。
+- **索引生成 CRLF 兼容**：`scripts/changelog-index.mjs` 切行后去掉 `\r`，CRLF 检出也能解析出全部 C 轮条目。
 
 ### C754 · GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交
 
@@ -18327,4 +18334,3 @@ preset 的 `cordis.patch.yml` 与 profile 的 `package.json` 里的引用已同�
 持久化 `version: 1` 两张契约面加快照；`gate.mjs` 首次 9/9 全绿。
 
 全量测试 2597 passed / 2 skipped / 0 failed（254 个测试文件）。
-

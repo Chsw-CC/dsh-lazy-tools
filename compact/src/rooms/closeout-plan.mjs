@@ -613,16 +613,26 @@ export function advanceGap(next, key, covered, complete) {
   //   在仍有余额时删掉整条缺口，早于该段起点的消息既没折也没移交给重做。触及终点的尾段应交
   //   后端扣减分支（保留 [from, chunk.start-1] 的未覆盖前缀），不得走前缀分支。未触及终点的
   //   续段（第十六轮的稀疏合法分段）仍靠 resuming 衔接，行为不变。
-  // ★ CodeRabbit Round 60 (major) - known limitation, deliberately NOT guarded here: the resuming
-  //   prefix jump can skip a gap front that still holds pending foldable messages, because
-  //   planChunkedCloseout segments by CHESS-NODE coords that differ from log message coords (gap
-  //   [10,100], messages 10/50/100, nodes 50/60/100 -> first chunk [50,60] starts after message 10).
-  //   A tighter guard (require gap.seqs to confirm the front empty) was tried and REGRESSED the
-  //   Round 16 sparse-continuation cases, which legitimately jump without seqs. advanceGap carries no
-  //   per-message front evidence to tell the two apart; a correct fix must put front coverage on the
-  //   gap itself. Left as a documented trade-off rather than break the continuation path.
+  // ★ CodeRabbit Round 60 (major) / data-format fix: `pendingSeqs` on the gap carries the exact
+  //   pending foldable message coords from the offline log (written by offline-fold.mjs). The
+  //   resuming prefix jump must NOT step over any pending coord, because planChunkedCloseout
+  //   segments by CHESS-NODE coords that differ from log message coords (gap [10,100], messages
+  //   10/50/100, nodes 50/60/100 -> first chunk [50,60] starts after message 10). Legacy gaps
+  //   without pendingSeqs keep the Round 16 sparse-continuation behavior (additive format change).
+  const pendingSeqs = Array.isArray(gap?.pendingSeqs)
+    ? gap.pendingSeqs.map(Number).filter(Number.isFinite) : null;
+  const hasPending = Array.isArray(pendingSeqs) && pendingSeqs.length > 0;
+  const remainingPending = (lo, hi) => hasPending
+    ? pendingSeqs.filter((s) => s >= lo && s <= hi) : [];
+  const frontBlocked = hasPending
+    && remainingPending(from, Number(chunks[0]?.start) - 1).length > 0;
+  const settlePending = (lo, hi, currentEvents) => {
+    const left = remainingPending(lo, hi);
+    return left.length > 0 ? Math.max(1, currentEvents, left.length) : Math.max(0, currentEvents);
+  };
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
-    && (Number(chunks[0].start) <= from || (gap?.resuming === true && Number(chunks[0].end) < end));
+    && (Number(chunks[0].start) <= from
+      || (gap?.resuming === true && Number(chunks[0].end) < end && !frontBlocked));
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;
@@ -641,7 +651,7 @@ export function advanceGap(next, key, covered, complete) {
       cursor = chunk.end + 1;
       prefixStarted = true;
       touched = true;
-      if (cursor > end || events <= 0) {
+      if (cursor > end || (events <= 0 && remainingPending(cursor, end).length === 0)) {
         delete next[key];
         return;
       }
@@ -654,7 +664,7 @@ export function advanceGap(next, key, covered, complete) {
       events -= Math.max(0, backEvents);
       end = chunk.start - 1;
       touched = true;
-      if (events <= 0 || end < cursor) {
+      if ((events <= 0 && remainingPending(cursor, end).length === 0) || end < cursor) {
         delete next[key];
         return;
       }
@@ -662,7 +672,11 @@ export function advanceGap(next, key, covered, complete) {
   }
   if (touched || cursor > from || end < originalEnd) {
     if (events <= 0 || cursor > end) delete next[key];
-    else next[key] = { ...gap, from: cursor, end, events: Math.max(1, events), resuming: true };
+    else {
+      const left = remainingPending(cursor, end);
+      next[key] = { ...gap, from: cursor, end, events: settlePending(cursor, end, events), resuming: true,
+        ...(left.length > 0 ? { pendingSeqs: [...new Set(left)].sort((a, b) => a - b) } : {}) };
+    }
   }
 }
 

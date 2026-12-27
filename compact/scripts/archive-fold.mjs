@@ -403,7 +403,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const end = cov.end;
     const facts = renderFacts(graph, { start, end });
     const prompt = buildOfflinePrompt({ facts, messages, range: { start, end } });
-    const { uncoveredHead, uncoveredTail } = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
+    const foldableStatus = uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart: start, coveredEnd: end });
+    const { uncoveredHead, uncoveredTail } = foldableStatus;
     console.log(
       `  段 ${start}-${end}（欠账区间 ${rangeStart}-${rangeEnd}` +
         `${uncoveredHead > 0 ? `，**前段 ${rangeStart}-${start - 1} 未覆盖（${uncoveredHead} 事件）**` : ""}` +
@@ -511,6 +512,15 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         coveredSeqs: seqs,
         uncoveredHead,
         uncoveredTail,
+        // ★ CodeRabbit Round 60 (major) / Round 61 (major 1): pass the same per-message front
+        //   evidence the engine writeback produces, so script-side folds also write pendingSeqs
+        //   and online advanceGap cannot jump past an uncovered front message.
+        headSeqs: foldableStatus.headSeqs,
+        tailSeqs: foldableStatus.tailSeqs,
+        headFrom: foldableStatus.headFrom,
+        headTo: foldableStatus.headTo,
+        uncoveredTailStart: foldableStatus.uncoveredTailStart,
+        uncoveredTailEnd: foldableStatus.uncoveredTailEnd,
       },
       { rangeStart, rangeEnd, previousGapEvents: debt.gap !== undefined && debt.gap !== null ? Number(debt.gap.events) : undefined, provider: "magpie", model: result.model },
     );
