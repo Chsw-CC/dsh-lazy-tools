@@ -237,9 +237,16 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   // ★ CodeRabbit CLI Round 49 (minor): standalone tail (no head) — debt.gap is the tail; carry
   //   the tail slot's foldedSeqs so the exclusion evidence survives into closeoutTargets'
   //   addGap(debt.gap) (otherwise folded messages between gaps re-enter the model).
+  // ★ CodeRabbit Round 56 (minor): the head gap can ALSO carry foldedSeqs (retainOfflineTargets
+  //   writes normal responsibility with foldedSeqs into the head slot). Only preserving the tail's
+  //   dropped a head gap's exclusion evidence - a later budget-limited round could re-send an
+  //   already-folded message instead of the remaining one. Copy foldedSeqs from whichever slot the
+  //   gap actually came from (head when present, else tail).
+  const gapIsHead = headGapEvents > 0;
   const gapIsTail = headGapEvents <= 0 && explicitTailGap;
-  const gapFolded = gapIsTail && Array.isArray(tailInfo.foldedSeqs) && tailInfo.foldedSeqs.length > 0
-    ? tailInfo.foldedSeqs : null;
+  const gapFoldedSource = gapIsHead ? gapHead : (gapIsTail ? tailInfo : null);
+  const gapFolded = gapFoldedSource && Array.isArray(gapFoldedSource.foldedSeqs) && gapFoldedSource.foldedSeqs.length > 0
+    ? gapFoldedSource.foldedSeqs : null;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`

@@ -1051,12 +1051,58 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           const s = Number(e?.seq); if (Number.isFinite(s) && s < logStart) logStart = s;
         }
         if (!(logStart <= from)) continue;
+        // ★ CodeRabbit Round 56 (major): endpoint checks don't prove the log is COMPLETE within the
+        //   range. A clean log missing a middle seq (e.g. 50 for [10,90]) passes logStart/logEnd yet
+        //   would become the authoritative member set, dropping that message's redo responsibility -
+        //   later backfill filters the input by the member whitelist, so even a recovered complete
+        //   log could not re-add it. DSH logs are consecutive from 0, so require every seq in
+        //   [from, to] to be present; a gap means an incomplete candidate - keep looking at later
+        //   candidates (all-unconfirmed -> null, preserving the unconfirmed coordinate duty).
+        const inRangeSeqs = new Set();
+        for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && s >= from && s <= to) inRangeSeqs.add(s); }
+        if (inRangeSeqs.size !== to - from + 1) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
         return [...new Set(seqs)];  // first COMPLETE identity-matching candidate that COVERS the range
       }
     } catch { /* fall through */ }
     return null;  // no COMPLETE candidate - members unconfirmable; caller preserves coordinate-range redo
+  }
+
+  /**
+   * ★ CodeRabbit Round 56 (minor): settle member-unconfirmed redo ranges that a complete log now
+   *   confirms have NO foldable members (only step events). Called from the empty-log give-up path -
+   *   the fold-success refinement can't run there, so without this the record persists as zero-output
+   *   dead debt (every manual backfill re-selects it, the balance never clears). Unconfirmable
+   *   records are preserved (never drop a coordinate duty we cannot disprove).
+   */
+  #settleConfirmedEmptyRedo(id, session, graph) {
+    try {
+      if (!Array.isArray(graph?.closeout?.redoRanges)) return false;
+      const kept = [];
+      let clearedAny = false;
+      for (const r of graph.closeout.redoRanges) {
+        if (!r || r.membersUnconfirmed !== true) { kept.push(r); continue; }
+        const rFrom = Number(r.from);
+        const rTo = Number(r.end);
+        if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { kept.push(r); continue; }
+        const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
+        if (members === null) { kept.push(r); continue; }
+        if (members.length === 0) { clearedAny = true; continue; }
+        kept.push(r);
+      }
+      if (!clearedAny) return false;
+      const previous = graph.closeout;
+      graph.closeout = { ...previous, redoRanges: kept };
+      let committed = false;
+      try {
+        const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
+        committed = written?.ok === true || written?.baselineReplaced === true;
+      } finally {
+        if (!committed) graph.closeout = previous;
+      }
+      return committed;
+    } catch { return false; }
   }
 
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
@@ -5636,6 +5682,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         }
         if (sawTailInput) return { tier: "offline", folded: 0, chunks: 0, stopped: "input-budget", partial: true };
         if (sawHeaderOnly) {
+          // ★ CodeRabbit Round 56 (minor): before giving up with empty input, settle any
+          //   member-unconfirmed redo range a complete log now confirms has only step events - the
+          //   fold-success refinement never runs here, so it would otherwise persist as dead debt.
+          this.#settleConfirmedEmptyRedo(id, session, graph);
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
         }

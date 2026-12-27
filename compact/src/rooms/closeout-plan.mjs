@@ -203,14 +203,24 @@ export function closeoutTargets(debt, closeout) {
         const pFrom = Number(part.from);
         const pEnd = Number(part.end);
         const pEvents = Number(part.events) || 0;
+        const partFolded = Array.isArray(part.foldedSeqs) ? [...new Set(part.foldedSeqs.map(Number).filter(Number.isFinite))] : [];
         const last = mergedParts.at(-1);
         if (last && pFrom <= Number(last.end)) {
           const lEnd = Number(last.end);
           const overlapSpan = Math.min(lEnd, pEnd) - Math.max(Number(last.from), pFrom) + 1;
           last.end = Math.max(lEnd, pEnd);
           last.events = Math.max(Number(last.events) || 0, pEvents, (Number(last.events) || 0) + pEvents - Math.max(0, overlapSpan));
+          // ★ CodeRabbit Round 56 (minor): union the foldedSeqs when merging overlapping sub-intervals -
+          //   dropping them lost the exclusion evidence, so retainOfflineTargets rebuilding the gap
+          //   slot would re-send already-folded messages.
+          if (partFolded.length > 0) {
+            const lastFolded = Array.isArray(last.foldedSeqs) ? last.foldedSeqs.map(Number).filter(Number.isFinite) : [];
+            last.foldedSeqs = [...new Set([...lastFolded, ...partFolded])];
+          }
         } else {
-          mergedParts.push({ from: part.from, end: part.end, events: part.events });
+          // ★ CodeRabbit Round 56 (minor): carry foldedSeqs into the new sub-interval (was dropped,
+          //   losing the exclusion evidence when the write-back rebuilds the gap slot).
+          mergedParts.push({ from: part.from, end: part.end, events: part.events, ...(partFolded.length > 0 ? { foldedSeqs: partFolded } : {}) });
         }
       }
       prev.normalParts = mergedParts;
