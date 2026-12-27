@@ -2426,8 +2426,9 @@ tests["R2 单段收尾按新增折痕推进旧的尾缺口，保留未覆盖部�
   const { Engine, graphDir } = await load();
   const { debtOfGraph } = await import("../src/rooms/closeout-backfill.mjs");
   for (const [start, end, expected] of [
-    [101, 140, undefined], [101, 120, { from: 121, end: 140, events: 20 }],
-    [121, 140, { from: 101, end: 120, events: 20 }], [141, 150, { from: 101, end: 140, events: 40 }],
+    // ★ resuming（分段推进痕迹）随 advanceGap 写回，是下一轮衔接判定的计划前缀证据。
+    [101, 140, undefined], [101, 120, { from: 121, end: 140, events: 20, resuming: true }],
+    [121, 140, { from: 101, end: 120, events: 20, resuming: true }], [141, 150, { from: 101, end: 140, events: 40 }],
   ]) {
     const dir = nodePath.join(graphDir, `r2-gap-${start}-${end}`);
     const ctx = makeCtx();
@@ -2723,6 +2724,11 @@ tests["独立归档在手动分段超时后接续，迟到提交只结算实际�
     calls.push([start, end]);
     if (calls.length === 1) await new Promise(resolve => setTimeout(resolve, 1750));
     else { second.resolve(); await release.promise; }
+    // 宿主成功提交的证据链：真宿主 compactRegion 会写 lastExternalFold 指纹（C587 空转判定靠它），
+    // 桩必须同步补上——否则迟到记账的归属校验拿不到证据，保守判截断、追加 redo，归档接续会重折本段。
+    engine.ledgerBudget.lastExternalFold = {
+      at: Date.now(), session: session.id, seqStart: start, seqEnd: end, finishReason: null,
+    };
     return { shadowedRange: { start, end }, shadowedSeqs: [start, end] };
   };
   const first = await engine.closeoutNow({ session });
@@ -3275,8 +3281,10 @@ tests["C524 自动补账：默认开、限量、跳过活会话、失败只 warn
 tests["C525 自动补账要无头：不传 sessionId、必须落盘"] = async (t) => {
   const src = nodeFs.readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
   // ① 无头：离线补折调用模型时**不许**带真实 sessionId（宿主会为它建/激活 surface ⇒ 会话被弹出来）
-  // 函数在本轮整体审查修复后超出原来的 26000 单元窗口；扩到 36000 仍只覆盖本函数到落盘调用。
-  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 36000);
+  // 函数在本轮整体审查修复后超出原来的 26000 单元窗口；逐轮扩窗（…→36000→45000→50000→60000）以覆盖到落盘
+  // 调用——Round 51 在函数内新增的注释/代码（offlineVerifiedThrough 单调更新、纯 redo 自身 foldedSeqs
+  // 保留）把落盘调用再往后推，窗口同步放大。needle 本身仍在函数内。
+  const offlineCall = src.slice(src.indexOf("async #offlineCloseoutFold"), src.indexOf("async #offlineCloseoutFold") + 60000);
   // ★ C597：真因是 `routedTarget` 拿到合成会话就抛，不是宿主缺壳 ⇒ 保持 C525 的无头契约
   t.eq(offlineCall.includes("sessionId: id"), false, "不许把真实 sessionId 传给 llm.stream（会把会话弹出来）");
 
@@ -3655,7 +3663,15 @@ tests["R3 短日志与字符预算截断均按已覆盖终点推进，核实过�
     t.ok(end >= 101 && end < 150);
     const through = extra.stepsFrom ? 150 : end;
     t.eq(closeout.offlineUncoveredHead, undefined);
-    t.eq(closeout.offlineUncoveredTail, { from: through + 1, end: 210, events: 210 - through });
+    // ★ C755（pendingSeqs 数据格式）：剩余尾槽额外携带日志已知的真实待折坐标 —— 形状断言剥离
+    //   该字段后与旧契约逐字相同，再单独校验坐标全部落在「已核实终点之后、日志终点之前」。
+    const tailPending = Array.isArray(closeout.offlineUncoveredTail?.pendingSeqs)
+      ? closeout.offlineUncoveredTail.pendingSeqs : [];
+    t.eq({ ...closeout.offlineUncoveredTail, pendingSeqs: undefined, pendingIncomplete: undefined }, { from: through + 1, end: 210, events: 210 - through });
+    // 折叠消费到日志终点时剩余尾段是「日志未及的未核实跨度」——没有已知成员，pendingSeqs 为空
+    // 是正确语义；非空时坐标必须全部落在「已核实终点之后、日志终点之前」。
+    t.ok(tailPending.every((s) => s > through && s <= 150),
+      `pendingSeqs 必须是日志内剩余待折坐标，实际 ${JSON.stringify(tailPending)}`);
     t.eq(closeout.partial, true);
     t.eq(closeoutTargets(debtOfGraph(graphs[spec.id]), closeout).targets, [closeout.offlineUncoveredTail]);
   }
@@ -3671,7 +3687,7 @@ tests["R3 头尾各有缺口并追加新尾时，短窗口不会丢掉中间的�
   const end = graph.foldMarks.at(-1).seqEnd;
   t.ok(end < 50);
   t.eq(closeoutTargets(debtOfGraph(graph), graph.closeout).targets, [
-    { from: end + 1, end: 50, events: 50 - end }, spec.closeout.offlineUncoveredTail, { from: 201, end: 210, events: 10 },
+    { from: end + 1, end: 50, events: 50 - end }, spec.closeout.offlineUncoveredTail, { from: 201, end: 210, events: 10, derivedTail: true },
   ]);
 };
 

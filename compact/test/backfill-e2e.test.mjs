@@ -146,3 +146,83 @@ tests["C598 自动补账端到端：合成 target 也能真的折出 foldMark"] 
     nodeFs.rmSync(home, { recursive: true, force: true });
   }
 };
+
+tests["R18 手动补折：首个 redo 无可折正文时改扫后方缺口，不卡死 empty-log"] = async (t) => {
+  // ★ 架构复审（Major，镜像 PR #40 第十八轮）：redo [1,10] 在日志里没有可折正文（截断在首条
+  //   消息之前 / 消息已滚出），后方缺口 [40,100] 才有。旧行为把窗口钉死在 redo [1,10] 上、
+  //   永远 empty-log、后方缺口不可达。窗口选择改为首目标/后续目标扫描后：扫到后方缺口并折掉它，
+  //   未经核实的 redo 原样保留。
+  const { load, makeCtx } = await harness();
+  const { Engine } = await load();
+  const home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "bf-r18-"));
+  const sid = "bf-r18";
+  const previousProfile = process.env.DSH_PROFILE;
+  let realFetch = null;
+  process.env.DSH_PROFILE = "desktop";
+  try {
+    // ① 会话日志：只有 [40,80] 有可折消息，[1,10]（redo 区间）没有任何消息。
+    const logDir = nodePath.join(home, "sessions", "--ws--", `session-${sid}`);
+    nodeFs.mkdirSync(logDir, { recursive: true });
+    const events = [{ type: "session", version: 4, id: `session-${sid}` }];
+    for (let i = 40; i <= 80; i += 1) {
+      events.push({ seq: i, type: i % 2 ? "user/message" : "assistant/message", data: { message: { content: [{ type: "text", text: `尾段第 ${i} 步：压缩这段历史` }] } } });
+    }
+    nodeFs.writeFileSync(
+      nodePath.join(logDir, "session.v4.jsonl.zstd"),
+      zlib.zstdCompressSync(Buffer.from(events.map((e) => JSON.stringify(e)).join(String.fromCharCode(10)) + String.fromCharCode(10))),
+    );
+    const old = (Date.now() - 10 * 60_000) / 1000;
+    nodeFs.utimesSync(nodePath.join(logDir, "session.v4.jsonl.zstd"), old, old);
+    // ② 默认模型。
+    const prof = nodePath.join(home, "profiles", "desktop");
+    nodeFs.mkdirSync(prof, { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(prof, "cordis.patch.yml"), ["- id: agent-default-model", "  provider: mock", "  model: mock-model", ""].join(String.fromCharCode(10)));
+    // ③ 棋谱：redo [1,10]（无正文）+ 已核实到 39 ⇒ 尾段目标 [40,100]（有正文）。无 chunkedThrough。
+    const graphDir = nodePath.join(home, "chess-context");
+    const gdir = nodePath.join(graphDir, "sessions", sid);
+    nodeFs.mkdirSync(gdir, { recursive: true });
+    const now = Date.now();
+    nodeFs.writeFileSync(
+      nodePath.join(gdir, "graph.json"),
+      JSON.stringify({
+        version: 1,
+        rootUserNodeIds: ["n1"],
+        nodes: {
+          n1: { id: "n1", kind: "user", seq: 1, text: "把构建跑通", constraints: ["不许动 prod 配置"], ts: now },
+          n2: { id: "n2", kind: "agent", seq: 100, text: "末", ts: now },
+        },
+        edges: {},
+        order: ["n1", "n2"],
+        foldMarks: [],
+        closeout: { partial: true, redoRanges: [{ from: 1, end: 10, events: 2 }], offlineVerifiedThrough: 39 },
+        updatedAt: now,
+      }),
+    );
+    // ④ 模型桩。
+    const ctx = makeCtx();
+    ctx.llm.stream = async function* () {
+      yield { type: "text-delta", text: ["## 目标", "- 把构建跑通", "## 当前节点", "- n2（100 步完成）"].join(String.fromCharCode(10)) };
+      yield { type: "usage", usage: { inputTokens: 100, outputTokens: 80, totalTokens: 180 } };
+    };
+    realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => ({
+      ok: true, status: 200,
+      json: async () => ({ choices: [{ message: { content: ["## 目标", "- 把构建跑通", "## 当前节点", "- n2（100 步完成）"].join(String.fromCharCode(10)) } }], usage: { prompt_tokens: 100, completion_tokens: 80 }, model: JSON.parse(String(init?.body ?? "{}")).model }),
+    });
+    const engine = new Engine(ctx, { graphDir, auto: false, closeoutMinEvents: 10 });
+    const r = await engine.runAutoBackfillOnce();
+    t.eq(r.ok, true, "一轮手动补折不许抛");
+    const g = JSON.parse(nodeFs.readFileSync(nodePath.join(gdir, "graph.json"), "utf8"));
+    const marks = (g.foldMarks ?? []).filter((m) => m.trigger === "archive-offline");
+    t.eq(marks.length >= 1, true, `后方缺口必须真折出 archive-offline（实际 ${marks.length} 段），不得卡死 empty-log`);
+    // 折出的是尾段（覆盖到 ≥40 的坐标），不是空的 redo 区间。
+    t.eq(marks.some((m) => Number(m.seqEnd) >= 40), true, "折痕必须落在后方缺口 [40,…]，不是 redo [1,10]");
+    // 未经核实的 redo 原样保留（reviewer：保留 redo，不得当成已核实）。
+    t.eq(Array.isArray(g.closeout?.redoRanges) && g.closeout.redoRanges.some((x) => Number(x.from) <= 1 && Number(x.end) >= 10), true, "redo [1,10] 原样保留为未核实重做");
+  } finally {
+    if (realFetch !== null) globalThis.fetch = realFetch;
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE;
+    else process.env.DSH_PROFILE = previousProfile;
+    nodeFs.rmSync(home, { recursive: true, force: true });
+  }
+};
