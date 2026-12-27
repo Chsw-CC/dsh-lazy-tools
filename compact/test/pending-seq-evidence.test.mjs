@@ -13,6 +13,10 @@
 import { advanceGap, applyCloseoutOutcome, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
+import { fromJSON, GRAPH_VERSION, toJSON } from "../src/rooms/kifu-model.mjs";
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const tests = {};
 
@@ -161,4 +165,53 @@ tests["Round 63 major 2：普通子区间归并保留 pendingSeqs"] = (t) => {
   const mixed = plan.targets.find((target) => Array.isArray(target.normalParts));
   t.ok(mixed !== undefined, "普通缺口与 redo 合并出混合目标");
   t.eq(mixed.normalParts?.[0]?.pendingSeqs, [10, 50, 60, 150], "normalParts 重建保留成员证据");
+};
+
+tests["Round 64 major 1：一边有成员一边只有余额的合并必须标记不完整"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 20, events: 2, pendingSeqs: [10, 20] },
+      offlineUncoveredTail: { from: 20, end: 40, events: 21 },
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.eq(merged.pendingSeqs, [10, 20], "合并保留已知成员");
+  t.eq(merged.pendingIncomplete, true, "旧尾缺口的 21-40 无成员证据 ⇒ 合并目标必须标记不完整");
+};
+
+tests["Round 64 major 2：archive-fold 生产者提供逐坐标 coveredSeqs 契约（源级断言）"] = (t) => {
+  const src = nodeFs.readFileSync(
+    nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "archive-fold.mjs"), "utf8");
+  t.ok(/coveredSeqs:\s*seqs\b/.test(src), "archive-fold 写回必须传实际发送成员 coveredSeqs: seqs（成员级证据，不是端点推导）");
+  t.ok(/headSeqs:\s*foldableStatus\.headSeqs/.test(src), "archive-fold 写回必须传前部逐消息证据");
+  t.ok(/tailSeqs:\s*foldableStatus\.tailSeqs/.test(src), "archive-fold 写回必须传尾部逐消息证据");
+};
+
+tests["Round 64 major 3：toJSON/fromJSON 往返保留 pendingSeqs/pendingIncomplete/redo 成员字段"] = (t) => {
+  const graph = {
+    version: GRAPH_VERSION,
+    nodes: { n1: { seq: 1 } },
+    edges: {},
+    order: [],
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] },
+      offlineUncoveredTail: { from: 40, end: 100, events: 51, pendingSeqs: [40], pendingIncomplete: true },
+      offlineUncoveredExtra: [{ from: 200, end: 210, events: 11, pendingSeqs: [200], pendingIncomplete: true }],
+      redoRanges: [{ from: 1, end: 5, events: 2, seqs: [1, 3], foldedSeqs: [5], membersUnconfirmed: true }],
+    },
+  };
+  const restored = fromJSON(toJSON(graph));
+  t.eq(restored.closeout.offlineUncoveredHead.pendingSeqs, [10, 50, 100], "头槽 pendingSeqs 保留");
+  t.eq(restored.closeout.offlineUncoveredTail.pendingIncomplete, true, "尾槽 pendingIncomplete 保留");
+  t.eq(restored.closeout.offlineUncoveredExtra[0].pendingSeqs, [200], "额外槽 pendingSeqs 保留");
+  const redo = restored.closeout.redoRanges[0];
+  t.eq(redo.seqs, [1, 3], "redo seqs 保留");
+  t.eq(redo.foldedSeqs, [5], "redo foldedSeqs 保留");
+  t.eq(redo.membersUnconfirmed, true, "redo membersUnconfirmed 保留");
 };

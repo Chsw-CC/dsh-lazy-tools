@@ -186,7 +186,16 @@ export function closeoutTargets(debt, closeout) {
       if (mergedPending) prev.pendingSeqs = mergedPending;
       // ★ CodeRabbit Round 63 (major 3): incompleteness is a property of the member set - the
       //   union of either-incomplete evidence stays incomplete.
-      if (prev.pendingIncomplete !== true && range?.pendingIncomplete === true) prev.pendingIncomplete = true;
+      // ★ CodeRabbit Round 64 (major 1): the member union covers the merged balance only when
+      //   EVERY balance-carrying source contributed members. One side with a member list plus one
+      //   legacy side with only a range/balance would otherwise let the settle path re-derive the
+      //   whole balance from the partial union and delete the other side's unexecuted
+      //   responsibility (head [10,20]x2 pending [10,20] + tail [20,40]x21 no members -> merged
+      //   [10,40]x22 with members [10,20] must stay incomplete).
+      const prevHasMembers = Array.isArray(prev.pendingSeqs) && prev.pendingSeqs.length > 0;
+      const rangeHasMembers = Array.isArray(range?.pendingSeqs) && range.pendingSeqs.length > 0;
+      const mixedMemberEvidence = mergedPending !== null && prevHasMembers !== rangeHasMembers;
+      if (prev.pendingIncomplete === true || range?.pendingIncomplete === true || mixedMemberEvidence) prev.pendingIncomplete = true;
     }
     // ★ CodeRabbit 第四十五轮（major 1/2）+ 第四十七轮（inline major）：两个纯 redo 目标合并时并集
     //   各自的实发序号 seqs。但只要任一方无 seqs（在线截断产生无成员记录），合并后的成员集就不完整
@@ -254,11 +263,14 @@ export function closeoutTargets(debt, closeout) {
           // ★ CodeRabbit Round 63 (major 2): union pendingSeqs (+ the incompleteness marker) when
           //   merging overlapping sub-intervals - the foldedSeqs-only union dropped the exact
           //   member evidence and the rebuilt slot lost the front guard.
+          const lastHasMembers = Array.isArray(last.pendingSeqs) && last.pendingSeqs.length > 0;
           if (partPending.length > 0) {
             const lastPending = Array.isArray(last.pendingSeqs) ? last.pendingSeqs.map(Number).filter(Number.isFinite) : [];
             last.pendingSeqs = [...new Set([...lastPending, ...partPending])].sort((a, b) => a - b);
           }
-          if (partPendingIncomplete) last.pendingIncomplete = true;
+          const mixedPartEvidence = (lastHasMembers || partPending.length > 0)
+            && lastHasMembers !== (partPending.length > 0);
+          if (partPendingIncomplete || mixedPartEvidence) last.pendingIncomplete = true;
         } else {
           // ★ CodeRabbit Round 56 (minor): carry foldedSeqs into the new sub-interval (was dropped,
           //   losing the exclusion evidence when the write-back rebuilds the gap slot).
@@ -373,8 +385,11 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
   const attachPending = (range, ...sources) => {
     const merged = [];
     let incomplete = false;
+    let sawMembers = 0;
+    let sawBalanceWithoutMembers = 0;
     for (const src of sources) {
-      if (Array.isArray(src?.pendingSeqs)) merged.push(...src.pendingSeqs);
+      if (Array.isArray(src?.pendingSeqs) && src.pendingSeqs.length > 0) { merged.push(...src.pendingSeqs); sawMembers += 1; }
+      else if (src !== null && src !== undefined) sawBalanceWithoutMembers += 1;
       if (src?.pendingIncomplete === true) incomplete = true;
     }
     if (merged.length === 0) return range;
@@ -383,7 +398,10 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) return range;
     const kept = [...new Set(merged.map(Number).filter(Number.isFinite))].filter((s) => s >= lo && s <= hi).sort((a, b) => a - b);
     if (kept.length === 0) return range;
-    return { ...range, pendingSeqs: kept, ...(incomplete ? { pendingIncomplete: true } : {}) };
+    // ★ CodeRabbit Round 64 (major 1): same mixed-evidence rule as the target merge - a member
+    //   union beside a balance-only source does not cover the merged balance.
+    const mixedSourceEvidence = sawMembers > 0 && sawBalanceWithoutMembers > 0;
+    return { ...range, pendingSeqs: kept, ...(incomplete || mixedSourceEvidence ? { pendingIncomplete: true } : {}) };
   };
   for (const target of expanded) {
     // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：写回现在只删除被本轮覆盖的额外槽条目、
