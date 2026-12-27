@@ -2318,6 +2318,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   //   单位不匹配时：可折消息在 seq 1/3/5（跨度 3、条数 2），`prevGapEvents=3 - 跨度3 = 0`
   //   ⇒ 把还剩 seq5 的缺口**提前清光**（永久漏折）。
   const coveredCount = Math.max(0, Number(result?.coveredEnd ?? 0) - Number(result?.coveredStart ?? 0) + 1);
+  // ★ CodeRabbit Round 61 (major 1, question resolved): the other producer of this result,
+  //   scripts/archive-fold.mjs, supplies actual member seqs (coveredSeqs = messages.map(m => m.seq),
+  //   plus headSeqs/tailSeqs from uncoveredFoldable). Verified by reading its result construction;
+  //   balances are deducted from real member evidence on both paths, not from coverage spans alone.
   const coveredFoldable = Number.isFinite(Number(result?.coveredEvents)) ? Number(result.coveredEvents) : coveredCount;
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
   const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
@@ -2628,18 +2632,22 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     return out;
   };
   let redoRanges = subtractRedoCuts(priorRedoRanges, chunkSpans.filter((c) => c.complete));
-  const lastWroteChunk = chunks[chunks.length - 1];
-  // 只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
-  // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
-  const lastWroteTruncated = isTruncatedFinish(lastWroteChunk?.finish);
-  if (lastWroteTruncated) {
-    const redoEnd = Number(lastWroteChunk.end);
-    const redoFrom = Number(lastWroteChunk.start);
+  // ★ CodeRabbit Round 62 (major 3, verified): both supported producers of this result force a
+  //   single chunk (engine runOfflineFold passes maxChunks:1, engine.mjs:6009;
+  //   scripts/archive-fold.mjs constructs exactly one chunk), so the mixed multi-chunk
+  //   truncation case cannot arise today. Register redo for EVERY truncated chunk anyway so a
+  //   future multi-chunk caller can never deduct a truncated segment's balance without its redo.
+  //   只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
+  //   旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
+  for (const wroteChunk of chunks) {
+    if (!isTruncatedFinish(wroteChunk?.finish)) continue;
+    const redoEnd = Number(wroteChunk.end);
+    const redoFrom = Number(wroteChunk.start);
     if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
-      const chunkSeqs = Array.isArray(lastWroteChunk.seqs) && lastWroteChunk.seqs.length > 0
-        ? lastWroteChunk.seqs.map(Number).filter(Number.isFinite)
+      const chunkSeqs = Array.isArray(wroteChunk.seqs) && wroteChunk.seqs.length > 0
+        ? wroteChunk.seqs.map(Number).filter(Number.isFinite)
         : null;
-      const redoEvents = chunkSeqs !== null ? chunkSeqs.length : Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
+      const redoEvents = chunkSeqs !== null ? chunkSeqs.length : Math.max(1, Number(wroteChunk.messages) || (redoEnd - redoFrom + 1));
       // 已有重做区间完整覆盖新截断区间时不重复登记；否则用新的更宽区间替代被覆盖的旧区间。
       const alreadyCovered = redoRanges.some((r) => {
         if (chunkSeqs !== null && Array.isArray(r.seqs) && r.seqs.length > 0) {

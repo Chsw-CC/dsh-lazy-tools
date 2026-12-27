@@ -10,7 +10,8 @@
  * `advanceGap` 拒绝越过任何 pendingSeq 的前缀跳跃，并在结清前核对剩余 pendingSeq。
  * 旧格式（无 pendingSeqs）保持 Round 16 稀疏续段语义，不受影响。
  */
-import { advanceGap } from "../src/rooms/closeout-plan.mjs";
+import { advanceGap, applyCloseoutOutcome, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
+import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
 import { uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
 
 export const tests = {};
@@ -60,4 +61,48 @@ tests["无 pendingSeqs 的旧格式保持 Round 16 稀疏续段语义"] = (t) =>
   advanceGap(next, "offlineUncoveredHead", [{ start: 31, end: 60, events: 4 }], false);
   t.eq(next.offlineUncoveredHead.from, 61, "旧稀疏续段仍推进游标到 61");
   t.eq(next.offlineUncoveredHead.pendingSeqs, undefined, "旧格式不凭空新增证据字段");
+};
+
+tests["Round 62 major 1：后续段也不得跳过未处理坐标（逐段守卫）"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 10, end: 10, events: 1 },
+    { start: 60, end: 60, events: 1 },
+    { start: 100, end: 100, events: 1 },
+  ], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "首段推进后，后续段不得跳过消息 50");
+  // 消息 10 由首段 [10,10] 覆盖；消息 100 由尾对齐段 [100,100] 经后端扣减合法覆盖；
+  // 只有消息 50 被中段 [60,60] 跳过 ⇒ 剩余证据恰为 [50]。
+  t.eq(next.offlineUncoveredHead.pendingSeqs, [50], "剩余前部证据 = [50]");
+};
+
+tests["Round 62 major 2：结算按真实成员扣减，未覆盖成员保留在缺口"] = (t) => {
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] } };
+  // applyCloseoutOutcome 是纯函数：结果在返回值里，不改入参。
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+      { start: 100, end: 100, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "计划计数扣到 0 也不得删除带成员证据的缺口");
+  t.eq(head.pendingSeqs, [50], "消息 50 未被任何段覆盖 ⇒ 保留成员证据");
+  t.eq(head.events, 1, "余额按剩余成员数（1）");
+};
+
+tests["Round 62 major 4：pendingSeqs 贯通 debtOfGraph 与 closeoutTargets"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: { partial: true, offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] } },
+  };
+  const debt = debtOfGraph(g);
+  t.eq(debt.gap?.pendingSeqs, [10, 50, 100], "debt.gap 携带精确坐标");
+  const plan = closeoutTargets(debt, g.closeout);
+  t.eq(plan.targets[0]?.pendingSeqs, [10, 50, 100], "closeoutTargets 目标携带精确坐标");
 };

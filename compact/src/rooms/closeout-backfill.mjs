@@ -247,6 +247,10 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   const gapFoldedSource = gapIsHead ? gapHead : (gapIsTail ? tailInfo : null);
   const gapFolded = gapFoldedSource && Array.isArray(gapFoldedSource.foldedSeqs) && gapFoldedSource.foldedSeqs.length > 0
     ? gapFoldedSource.foldedSeqs : null;
+  // ★ CodeRabbit Round 62 (major 4): carry the source slot's pendingSeqs (exact pending coords)
+  //   onto debt.gap the same way, or closeoutTargets can never pass the front evidence on.
+  const gapPending = gapFoldedSource && Array.isArray(gapFoldedSource.pendingSeqs) && gapFoldedSource.pendingSeqs.length > 0
+    ? [...new Set(gapFoldedSource.pendingSeqs.map(Number).filter(Number.isFinite))].sort((a, b) => a - b) : null;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -283,7 +287,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
     ...(extraOnly ? { extraGapOnly: true, gapSource: "extra", extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
-    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}), ...(gapPending ? { pendingSeqs: gapPending } : {}) } } : {}),
     due,
     ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };

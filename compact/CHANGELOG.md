@@ -2,6 +2,7 @@
 
 | 轮次 | 一句话 |
 |---|---|
+| C756 | pendingSeqs 全链贯通与逐段守卫（Round 62 审查修复） |
 | C755 | 缺口携带逐消息前部证据（pendingSeqs）：在线分段不得越过缺口前部消息 |
 | C754 | GOkifu archive-fold 遗留项：extra-only 发送边界钳制与截断 finish 转交 |
 | C753 | GOkifu 第三十六轮审查修复：excludeSeqs 贯穿预选、目标合并与头尾债务计算 |
@@ -683,6 +684,14 @@
 # 更新记录
 
 ## 未发布
+
+### C756 · pendingSeqs 全链贯通与逐段守卫（Round 62 审查修复）
+
+- **逐段前部守卫**：advanceGap 每个前缀推进段都检查 `[cursor, chunk.start)` 内的未处理坐标（此前只查首段，后续段可跳过消息 50）。
+- **成员级结算**：带 `pendingSeqs` 的缺口在收尾结算按真实成员扣减（完整段已折、截断段移交 redo），计划计数不再清空未覆盖消息。
+- **全链传播**：pendingSeqs 贯通 debtOfGraph 的 gap、closeoutTargets 的 addGap/合并/normalParts、retainOfflineTargets 的全部槽位重建路径（按新区间过滤）；redo 包络内坐标按 redo 责任剥离。
+- **debtFree 派生尾**：结清判定加 `debtOfGraph` 重查 + `tail<=0`（阈值下的小尾债不再误报 verifiedEmpty）。
+- **多段截断登记**：写回 redo 登记从「只看最后一段」泛化为「每个截断段」（已证实两个受支持入口均为单段，纯防御）。
 
 ### C755 · 缺口携带逐消息前部证据（pendingSeqs）：在线分段不得越过缺口前部消息
 

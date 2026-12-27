@@ -68,6 +68,18 @@ export function planCloseoutChunks({
 // 宿主区间首尾都包含。先取并集再分段，独立的前段缺口和尾段不合并。
 export function closeoutTargets(debt, closeout) {
   const ranges = [];
+  // ★ CodeRabbit Round 62 (major 4): pendingSeqs helpers shared by the merge block below.
+  const unionPendingSeqs = (...lists) => {
+    const merged = [];
+    for (const l of lists) if (Array.isArray(l)) merged.push(...l);
+    const clean = [...new Set(merged.map(Number).filter(Number.isFinite))];
+    return clean.length > 0 ? clean.sort((a, b) => a - b) : null;
+  };
+  const partPending = (src, lo, hi) => {
+    if (!Array.isArray(src?.pendingSeqs)) return {};
+    const kept = src.pendingSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+    return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) } : {};
+  };
   // ★ 架构重构（镜像 PR #40 第二十二轮）：标记每个区间的**责任来源**。pureRedo=true 当且仅当区间
   //   完全来自 redoRanges（手动重做责任）；来自普通头/尾缺口或图末端尾段时为 false（自动补折责任）。
   //   合并重叠区间时取「与」：只有全部被并区间都承担手动重做责任，合并目标才是纯 redo。写回方据此
@@ -81,7 +93,13 @@ export function closeoutTargets(debt, closeout) {
       const range = { from, end, events };
       // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：额外槽目标附 foldedSeqs——引擎据此
       //   作为 excludeSeqs 传给 collectMessages，窗口选取跳过已折坐标。
-      if (Array.isArray(foldedSeqs) && foldedSeqs.length > 0) range.foldedSeqs = foldedSeqs;
+    if (Array.isArray(foldedSeqs) && foldedSeqs.length > 0) range.foldedSeqs = foldedSeqs;
+    // ★ CodeRabbit Round 62 (major 4): carry the gap's exact pending coords onto the target so
+    //   merges and writeback rebuilds keep the front evidence alive across rounds.
+    if (Array.isArray(gap?.pendingSeqs) && gap.pendingSeqs.length > 0) {
+      const pending = [...new Set(gap.pendingSeqs.map(Number).filter(Number.isFinite))].sort((a, b) => a - b);
+      if (pending.length > 0) range.pendingSeqs = pending;
+    }
       // 仅在承担纯手动重做责任时附加 pureRedo:true；普通/合并缺口不带该字段，目标形状保持不变。
       if (pureRedo === true) range.pureRedo = true;
       // ★ CodeRabbit 第四十五轮（major 1）：redo 目标携带实发序号 seqs——引擎把采集限制到真实成员，
@@ -137,14 +155,14 @@ export function closeoutTargets(debt, closeout) {
     if (prevRedo !== rangeRedo) {
       normalParts = [];
       if (!prevRedo) {
-        normalParts.push(...(Array.isArray(prev.normalParts) ? prev.normalParts : [{ from: prev.from, end: prev.end, events: prev.events, ...(Array.isArray(prev.foldedSeqs) && prev.foldedSeqs.length > 0 ? { foldedSeqs: prev.foldedSeqs } : {}) }]));
+        normalParts.push(...(Array.isArray(prev.normalParts) ? prev.normalParts : [{ from: prev.from, end: prev.end, events: prev.events, ...(Array.isArray(prev.foldedSeqs) && prev.foldedSeqs.length > 0 ? { foldedSeqs: prev.foldedSeqs } : {}), ...partPending(prev, prev.from, prev.end) }]));
       } else if (Array.isArray(prev.normalParts)) {
         normalParts.push(...prev.normalParts);
       }
-      if (!rangeRedo) normalParts.push({ from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}) });
+      if (!rangeRedo) normalParts.push({ from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}), ...partPending(range, range.from, range.end) });
     } else if (!rangeRedo && Array.isArray(prev.normalParts)) {
       // 混合目标继续并入普通区间：追加进普通责任子区间。
-      normalParts = [...prev.normalParts, { from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}) }];
+      normalParts = [...prev.normalParts, { from: range.from, end: range.end, events: range.events, ...(Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0 ? { foldedSeqs: range.foldedSeqs } : {}), ...partPending(range, range.from, range.end) }];
     }
     const overlap = Math.min(prev.end, range.end) - range.from + 1;
     prev.events = Math.max(prev.events, range.events, prev.events + range.events - overlap);
@@ -155,6 +173,12 @@ export function closeoutTargets(debt, closeout) {
     //   的坐标可能仍需重折），故仅非 redo 区间合并其 foldedSeqs。
     if (!rangeRedo && Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
       prev.foldedSeqs = [...new Set([...(Array.isArray(prev.foldedSeqs) ? prev.foldedSeqs : []), ...range.foldedSeqs])];
+    }
+    // ★ CodeRabbit Round 62 (major 4): union pendingSeqs across merged targets - evidence from
+    //   either side must survive the merge or an unrelated commit drops the front protection.
+    {
+      const mergedPending = unionPendingSeqs(prev.pendingSeqs, range.pendingSeqs);
+      if (mergedPending) prev.pendingSeqs = mergedPending;
     }
     // ★ CodeRabbit 第四十五轮（major 1/2）+ 第四十七轮（inline major）：两个纯 redo 目标合并时并集
     //   各自的实发序号 seqs。但只要任一方无 seqs（在线截断产生无成员记录），合并后的成员集就不完整
@@ -235,6 +259,19 @@ export function closeoutTargets(debt, closeout) {
   //   移除 redo 区间内坐标让预选与正式收集同时生效；自动路径（ignoreRedo）不产生 redo 区间，行为不变。
   const redoRanges = Array.isArray(debt?.redoRanges) ? debt.redoRanges : [];
   if (redoRanges.length > 0) {
+    // ★ CodeRabbit Round 61 (major 2): a no-seqs redo's own foldedSeqs are coordinates it has
+    //   ALREADY deducted; they must stay excluded so they are never re-sent. When that redo merges
+    //   with a normal gap, `pureRedo` is deleted and the range-based filter below would strip the
+    //   redo's own foldedSeqs too. Distinguish them from the normal gap's foldedSeqs (which may
+    //   block redo members and are the ones this filter is meant to remove).
+    const ownRedoFolded = new Set();
+    for (const r of redoRanges) {
+      if (!Array.isArray(r?.foldedSeqs)) continue;
+      for (const s of r.foldedSeqs) {
+        const n = Number(s);
+        if (Number.isFinite(n)) ownRedoFolded.add(n);
+      }
+    }
     for (const target of targets) {
       // ★ CodeRabbit Round 50 (arch minor): a pure-redo target's own foldedSeqs are its deducted
       //   coords (Fix C) — preserve them. This filter only strips NORMAL targets' foldedSeqs that
@@ -244,6 +281,7 @@ export function closeoutTargets(debt, closeout) {
       if (!Array.isArray(target.foldedSeqs) || target.foldedSeqs.length === 0) continue;
       const kept = target.foldedSeqs.filter((seq) => {
         const n = Number(seq);
+        if (ownRedoFolded.has(n)) return true;
         return !redoRanges.some((r) => {
           // ★ CodeRabbit Round 48 (inline minor): redo carrying valid seqs — only remove the
           //   exclusion for actual redo members; a folded non-member (e.g. 50 between gaps 1,100)
@@ -257,6 +295,22 @@ export function closeoutTargets(debt, closeout) {
       });
       if (kept.length === 0) delete target.foldedSeqs;
       else if (kept.length !== target.foldedSeqs.length) target.foldedSeqs = kept;
+      // ★ CodeRabbit Round 62 (major 4): mirror the foldedSeqs filter for pendingSeqs - a pending
+      //   coord inside a redo range is redo responsibility (seqs-carrying redo: only actual members;
+      //   legacy no-seqs redo: the whole envelope), not normal-gap evidence.
+      if (Array.isArray(target.pendingSeqs) && target.pendingSeqs.length > 0) {
+        const keptPending = target.pendingSeqs.filter((seq) => {
+          const n = Number(seq);
+          return !redoRanges.some((r) => {
+            if (Array.isArray(r?.seqs) && r.seqs.length > 0) return r.seqs.map(Number).includes(n);
+            const from = Number(r?.from ?? r?.start);
+            const end = Number(r?.end ?? r?.to);
+            return Number.isFinite(from) && Number.isFinite(end) && n >= from && n <= end;
+          });
+        });
+        if (keptPending.length === 0) delete target.pendingSeqs;
+        else if (keptPending.length !== target.pendingSeqs.length) target.pendingSeqs = keptPending;
+      }
     }
   }
   const events = targets.reduce((sum, r) => sum + r.events, 0);
@@ -295,6 +349,23 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     for (const l of lists) if (Array.isArray(l)) merged.push(...l);
     return merged.length > 0 ? [...new Set(merged)] : null;
   };
+  // ★ CodeRabbit Round 62 (major 4): keepPending/unionPending mirror the foldedSeqs helpers so
+  //   gap-slot rebuilds carry (and range-filter) the exact pending coords instead of dropping them.
+  const keepPending = (range, pending) => {
+    if (!Array.isArray(pending) || pending.length === 0) return range;
+    const lo = Number(range.from);
+    const hi = Number(range.end);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return range;
+    const kept = pending.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+    if (kept.length === 0) return range;
+    return { ...range, pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) };
+  };
+  const unionPending = (...lists) => {
+    const merged = [];
+    for (const l of lists) if (Array.isArray(l)) merged.push(...l);
+    const clean = [...new Set(merged.map(Number).filter(Number.isFinite))];
+    return clean.length > 0 ? clean.sort((a, b) => a - b) : null;
+  };
   for (const target of expanded) {
     // ★ inline 复审（Minor，镜像 PR #40 第二十七轮）：写回现在只删除被本轮覆盖的额外槽条目、
     //   保留窗口外条目——若 retain 再按同一目标重新登记就会双份记账。精确同区间的目标跳过。
@@ -318,17 +389,18 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
       if (!Number.isFinite(tFrom) || !Number.isFinite(tEnd) || tEnd < tFrom) continue;
       const head = next.offlineUncoveredHead;
       if (!head) {
-        next.offlineUncoveredHead = keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs);
+        next.offlineUncoveredHead = keepPending(keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs), target.pendingSeqs);
         next.partial = true;
       } else if (Number(head.end) + 1 === tFrom) {
         const mergedHeadFolded = unionFolded(head.foldedSeqs, target.foldedSeqs);
-        next.offlineUncoveredHead = { from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents, ...(mergedHeadFolded ? { foldedSeqs: mergedHeadFolded } : {}) };
+        const mergedHeadPending = unionPending(head.pendingSeqs, target.pendingSeqs);
+        next.offlineUncoveredHead = keepPending({ from: Number(head.from), end: tEnd, events: Number(head.events) + tEvents, ...(mergedHeadFolded ? { foldedSeqs: mergedHeadFolded } : {}) }, mergedHeadPending);
         next.partial = true;
       } else if (!next.offlineUncoveredTail) {
         // ★ 架构复审（Major，镜像 PR #40 第二十轮）：头槽已占用且新缺口不与头槽相邻时，用空闲
         //   尾槽保存第二个被跳过的缺口。此前这里直接 continue，第二个不相邻目标既不进尾槽也不
         //   另行记录，成功提交后永久漏记（尾槽此时仍为空）。
-        next.offlineUncoveredTail = keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs);
+        next.offlineUncoveredTail = keepPending(keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs), target.pendingSeqs);
         next.partial = true;
       } else {
         // ★ 架构复审（Major，镜像 PR #40 第二十四轮）：头/尾槽都被占用且都不相邻时不得静默丢弃。
@@ -345,8 +417,10 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
           adjacent.events = Number(adjacent.events) + tEvents;
           const adjFolded = unionFolded(adjacent.foldedSeqs, target.foldedSeqs);
           if (adjFolded) adjacent.foldedSeqs = adjFolded;
+          const adjPending = unionPending(adjacent.pendingSeqs, target.pendingSeqs);
+          if (adjPending) adjacent.pendingSeqs = adjPending;
         } else {
-          list.push(keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs));
+          list.push(keepPending(keepFolded({ from: tFrom, end: tEnd, events: tEvents }, target.foldedSeqs), target.pendingSeqs));
         }
         next.offlineUncoveredExtra = list;
         next.partial = true;
@@ -359,7 +433,8 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
     const tail = next.offlineUncoveredTail;
     if (tail && tail.end + 1 === from) {
       const mergedTailFolded = unionFolded(tail.foldedSeqs, target.foldedSeqs);
-      next.offlineUncoveredTail = { from: tail.from, end: target.end, events: tail.events + events, ...(mergedTailFolded ? { foldedSeqs: mergedTailFolded } : {}) };
+      const mergedTailPending = unionPending(tail.pendingSeqs, target.pendingSeqs);
+      next.offlineUncoveredTail = keepPending({ from: tail.from, end: target.end, events: tail.events + events, ...(mergedTailFolded ? { foldedSeqs: mergedTailFolded } : {}) }, mergedTailPending);
     } else {
       if (tail) {
         const head = next.offlineUncoveredHead;
@@ -378,8 +453,10 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
             adjacent.events = Number(adjacent.events) + events;
             const adjFolded = unionFolded(adjacent.foldedSeqs, target.foldedSeqs);
             if (adjFolded) adjacent.foldedSeqs = adjFolded;
+            const adjPending = unionPending(adjacent.pendingSeqs, target.pendingSeqs);
+            if (adjPending) adjacent.pendingSeqs = adjPending;
           } else {
-            list.push(keepFolded({ from, end: target.end, events }, target.foldedSeqs));
+            list.push(keepPending(keepFolded({ from, end: target.end, events }, target.foldedSeqs), target.pendingSeqs));
           }
           next.offlineUncoveredExtra = list;
           next.partial = true;
@@ -387,7 +464,7 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
         }
         if (!head) next.offlineUncoveredHead = tail;
       }
-      next.offlineUncoveredTail = keepFolded({ from, end: target.end, events }, target.foldedSeqs);
+      next.offlineUncoveredTail = keepPending(keepFolded({ from, end: target.end, events }, target.foldedSeqs), target.pendingSeqs);
     }
     next.partial = true;
   }
@@ -642,7 +719,15 @@ export function advanceGap(next, key, covered, complete) {
     //   稀疏守卫——稀疏缺口缺事件数证据时坐标跨度会超扣（跨度 41 ≥ 余额 3 清空整条，未覆盖的尾部
     //   消息失去责任）。与下方尾分支守卫一致：无 events 的稀疏条目不按跨度结算，保留给有逐坐标证据
     //   的离线/收窄路径结算（引擎单段收尾 engine.mjs:2953 的 covered 只有起止坐标）。
-    if ((prefixStarted || chunk.start <= cursor) && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
+    // ★ CodeRabbit Round 62 (major 1): the per-chunk guard - frontBlocked only protected the FIRST
+    //   chunk; after it set prefixStarted, a later chunk could jump from cursor past a pending
+    //   coord (chunks [10,10]+[60,60]+[100,100] vs pending [10,50,100] lost message 50). Check
+    //   [cursor, chunk.start) for EVERY prefix-advancing chunk; continuous coverage without skips
+    //   keeps advancing normally.
+    const chunkSkipsPending = hasPending
+      && remainingPending(cursor, Number(chunk.start) - 1).length > 0;
+    if ((prefixStarted || chunk.start <= cursor) && !chunkSkipsPending
+      && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
       const coordCount = chunk.end - Math.max(chunk.start, cursor) + 1;
       const count = Number.isFinite(chunk.events) && chunk.events > 0
         ? Math.min(chunk.events, events)
@@ -1005,7 +1090,19 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             deducted += Math.min(r.events, overlapSpan);
           }
           const oldEvents = Number(gap.events) || (gEnd - gFrom + 1);
-          const newEvents = Math.max(0, oldEvents - Math.min(deducted, oldEvents));
+          let newEvents = Math.max(0, oldEvents - Math.min(deducted, oldEvents));
+          // ★ CodeRabbit Round 62 (major 2): with exact member evidence, deduct by ACTUAL members
+          //   (coords covered by a committed chunk - complete chunks folded them, truncated chunks
+          //   hand them to the redo registered below), not by planned node counts. The reviewer's
+          //   case: gap [10,100] events=3 pending [10,50,100], commits [10,10]x1 truncated +
+          //   [60,60]/[100,100]x1 - planned deduction reaches 0 and deletes the gap while message
+          //   50 was never covered. Member evidence keeps it.
+          let pendingKeep = null;
+          if (Array.isArray(gap?.pendingSeqs) && gap.pendingSeqs.length > 0) {
+            pendingKeep = gap.pendingSeqs.map(Number).filter(Number.isFinite)
+              .filter((s) => !overlaps.some((r) => Number(r.start) <= s && s <= Number(r.end)));
+            newEvents = pendingKeep.length > 0 ? Math.max(1, pendingKeep.length) : 0;
+          }
           // ★ inline 复审（Minor，第十一轮）：截断段已被既有重做区间覆盖（含包含关系）时不再登记。
           // ★ 架构复审（minor，镜像 PR #39）：删除只看计数余额——覆盖只抵达缺口**末端**的回执
           //   不能删掉整条缺口：前部坐标没有提交证据，advanceGap 的后端扣减语义就是保留前部，
@@ -1024,6 +1121,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             else delete next[key];
           };
           if (newEvents <= 0) { writeBack(undefined); continue; }
+          const pendingWrite = (lo) => {
+            if (pendingKeep === null) return {};
+            const kept = pendingKeep.filter((s) => s >= lo && s <= gEnd);
+            return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) } : {};
+          };
           let cursor = gFrom;
           let seenTruncated = false;
           for (const r of overlaps) {
@@ -1039,8 +1141,8 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           // ★ inline 复审（Minor，镜像 PR #40 第十五轮）：游标未推进（覆盖只在中/尾部）时
           //   也要保存已扣减的计数——否则已提交部分继续计入缺口欠账。游标推进时用推进后
           //   起点；推进本身是分段接管证据，打 resuming 供下一轮衔接判定。
-          if (cursor > gFrom && cursor <= gEnd) writeBack({ ...gap, from: cursor, events: newEvents, resuming: true });
-          else writeBack({ ...gap, events: newEvents });
+          if (cursor > gFrom && cursor <= gEnd) writeBack({ ...gap, from: cursor, events: newEvents, resuming: true, ...pendingWrite(cursor) });
+          else writeBack({ ...gap, events: newEvents, ...pendingWrite(gFrom) });
         }
       }
     }

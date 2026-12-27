@@ -1109,15 +1109,24 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       } finally {
         if (!committed) graph.closeout = previous;
       }
-      // ★ CodeRabbit Round 59 (minor): report whether the committed cleanup left the closeout
-      //   debt-free (no remaining redo range + no head/tail/extra gap balance), so the give-up path
-      //   can return a completed result instead of a false failure when this was the last work.
+      // ★ CodeRabbit Round 59 (minor) + Round 61 (minor): report whether the committed cleanup
+      //   left the closeout debt-free. Checking only the explicit gap slots misses derived tail
+      //   debt (last fold mark at seq 20, max graph node seq 100 -> 80 unverified tail events):
+      //   re-check the complete debt with debtOfGraph before reporting verifiedEmpty.
       const gapDebt = ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"].some((key) => {
         const v = graph.closeout[key];
         if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
         return Number(v?.events) > 0;
       });
-      return { committed, clearedAny, debtFree: committed && kept.length === 0 && !gapDebt };
+      let fullDebt = null;
+      try { fullDebt = debtOfGraph(graph); } catch { /* keep conservative: null never grants debtFree */ }
+      return { committed, clearedAny,
+        // ★ CodeRabbit Round 62 (minor): due is threshold-gated - a small derived tail (e.g. 30
+        //   events < minEvents) would slip through due!==true. debtFree must also require the fold
+        //   cursor to have reached the graph end (tail === 0), or verifiedEmpty claims completion
+        //   over an unverified span.
+        debtFree: committed && kept.length === 0 && !gapDebt
+          && fullDebt !== null && fullDebt.due !== true && fullDebt.tail <= 0 };
     } catch { return none; }
   }
 
