@@ -6073,8 +6073,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           //   there is nothing to redo. Drop the record so it can't persist as zero-output dead debt
           //   (otherwise a later pre-selection keeps returning empty-log and the balance never clears).
           if (members.length === 0) continue;
-          r.seqs = members;
-          r.events = members.length;
+          // ★ CodeRabbit Round 57 (major, Finding 2 #3): exclude already-folded coords from the
+          //   confirmed members. A prior partial backfill may have folded some members (recorded in
+          //   foldedSeqs); re-listing them as redo seqs would re-send / re-deduct folded messages.
+          const foldedSet = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number) : []);
+          const remaining = members.filter((seq) => !foldedSet.has(seq));
+          if (remaining.length === 0) continue;  // every member already folded - nothing left to redo
+          r.seqs = remaining;
+          r.events = remaining.length;
           delete r.membersUnconfirmed;
           keptRedo.push(r);
         }
