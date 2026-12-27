@@ -851,6 +851,15 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
         if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd < cStart) continue;
         if (!ranges.some(([lo, hi]) => cEnd >= lo && cStart <= hi)) continue;
         if (chunk && chunk.truncated === true) break;
+        // ★ CodeRabbit Round 57 (major): head/tail gaps had the same over-deduction the extra slot
+        //   already guards against (gapCoveredClipped). A segment extending beyond a gap without
+        //   containing it carries events outside the gap; advanceGap deducts the full chunk.events
+        //   and over-deducts the balance - deleting coverage that never happened and orphaning the
+        //   uncovered coords (e.g. head [40,80]x41 hit by segment [1,50]x50 wipes all 41 though only
+        //   [40,50] was covered). Settle only with a segment that fully contains a gap or lies fully
+        //   within it; a partial-intersection segment preserves the balance for re-derivation.
+        const settleable = ranges.some(([lo, hi]) => (cStart <= lo && cEnd >= hi) || (cStart >= lo && cEnd <= hi));
+        if (!settleable) continue;
         selected.push(chunk);
       }
       return selected;

@@ -1646,7 +1646,14 @@ export async function runOfflineFold({
     // ★ AX-07：**成功工具结果的短值**（AX-02 抽取器）只在守卫开启时进硬事实块。
     //   为什么不无条件加：guard=false 必须**逐字**保持旧行为（提示词一个字都不能动），
     //   而这段确实改了输入（多了「## 成功工具结果的值」一节）。
-    const valueFacts = factGuard === true ? collectFoldValueFacts(events, { rangeStart: start, rangeEnd: end }) : [];
+    // ★ CodeRabbit Round 57 (major): the fact guard's evidence source must be the COMPLETE log
+    //   (coverageEvents), not the member-filtered summary input (events). The member whitelist drops
+    //   non-member events (e.g. a tool result that isn't itself a redo member); a guard reading only
+    //   `events` cannot corroborate a narrative citing such an event and would reject the whole
+    //   summary (the redo never writes back). coverageEvents is the unfiltered log (defaults to
+    //   events). Keep the summary member filter separate from the guard evidence source.
+    const guardEvidence = Array.isArray(coverageEvents) ? coverageEvents : events;
+    const valueFacts = factGuard === true ? collectFoldValueFacts(guardEvidence, { rangeStart: start, rangeEnd: end }) : [];
     const factsBlock = valueFacts.length > 0 ? `${facts}\n\n${renderValueFactsBlock(valueFacts)}` : facts;
     const prompt = buildOfflinePrompt({ facts: factsBlock, messages, range: { start: chunkStart, end: rangeEnd }, factGuard, valueFacts });
     const startedAt = Date.now();
@@ -1775,7 +1782,7 @@ export async function runOfflineFold({
     //   `factGuard !== true` 时这一段**一个字节都不执行**（`guard` 保持 `null`，chunk 不长新键）。
     let guardRecord = null;
     if (factGuard === true) {
-      const gated = applyOfflineGuard(guardOfflineFoldOutput(text, { events, sessionId, factGuard: true }), text);
+      const gated = applyOfflineGuard(guardOfflineFoldOutput(text, { events: guardEvidence, sessionId, factGuard: true }), text);
       // 整段都被拒 ⇒ 与 `empty-response` 同构：**不写半截账**（欠账留着下一轮补）。
       // ★ 为什么不新登记一个「守卫拒绝」的停止原因：`STOPPED_REASONS` 是**冻结的跨进程协议表**，
       //   它的项数被 `test/backfill-idle.test.mjs`（C647①，12 项）钉死，而本刀的可写路径
