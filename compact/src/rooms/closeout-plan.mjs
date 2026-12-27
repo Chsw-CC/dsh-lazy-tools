@@ -613,6 +613,14 @@ export function advanceGap(next, key, covered, complete) {
   //   在仍有余额时删掉整条缺口，早于该段起点的消息既没折也没移交给重做。触及终点的尾段应交
   //   后端扣减分支（保留 [from, chunk.start-1] 的未覆盖前缀），不得走前缀分支。未触及终点的
   //   续段（第十六轮的稀疏合法分段）仍靠 resuming 衔接，行为不变。
+  // ★ CodeRabbit Round 59 (major, question resolved - invariant documented): the resuming prefix
+  //   branch relies on a planChunkedCloseout invariant - a target's FIRST chunk always starts at that
+  //   target's first foldable coordinate (sparse branch: start = from; dense branch: coords[0], the
+  //   smallest node seq >= from, i.e. the first foldable message when the gap front is foldable).
+  //   planChunkedCloseout never emits a first chunk starting after an uncovered foldable message, so
+  //   the resuming branch cannot skip a foldable message at the gap front; the [from, coords[0))
+  //   prefix it steps over holds only non-foldable step coords. A committed middle chunk that starts
+  //   after the front is reached only via later contiguous chunks, each carrying its own events count.
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
     && (Number(chunks[0].start) <= from || (gap?.resuming === true && Number(chunks[0].end) < end));
   for (const chunk of chunks) {
