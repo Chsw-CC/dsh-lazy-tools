@@ -2621,7 +2621,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           if (remain.length === 0) return [];
           return [{ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain }];
         });
-        redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents, ...(chunkSeqs === null ? {} : { seqs: chunkSeqs }) });
+        // ★ CodeRabbit Round 57 (major): a truncated chunk without seqs can't confirm its foldable
+        //   members. Register membersUnconfirmed with the coordinate span (not a message count) so the
+        //   settlement doesn't treat the span as a message balance that never settles, and a later
+        //   complete log can refine or clear it - mirroring the single-segment truncation registration.
+        redoRanges.push({
+          from: redoFrom,
+          end: redoEnd,
+          events: chunkSeqs !== null ? redoEvents : (redoEnd - redoFrom + 1),
+          ...(chunkSeqs !== null ? { seqs: chunkSeqs } : { membersUnconfirmed: true }),
+        });
       }
     }
   }
