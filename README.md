@@ -385,7 +385,7 @@ main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内�
 - 预设行按宿主实际可解析的包自适应，避免把宿主已删除的包写进预设导致整份 `purge` 预设挂载失败：
   - **DSH 0.2 / 0.3**：保留 `delegation` 组（`isolate: { workflowEngine: true }`），内含子代理三行与 `workflow-ptc` / `tool-workflow` 两行。
   - **DSH 0.4**：官方移除了 `@deepseek-ai/dsh-workflow-ptc` 与 `@deepseek-ai/dsh-tool-workflow`，子代理三行改在顶层声明（与 0.4 官方预设一致），不再出现 workflow 行。宿主提供 `@deepseek-ai/dsh-progress-updates` 时在 `persona` 之后加入 `progress-updates` 行；能解析到 `@deepseek-ai/dsh-agent-preset/skills` 时，`skill-filesystem` 通过 `customSkillDirs` 挂载官方随附技能（如 `dsh-doc`），同时保留 `includeDefaultRoots: true`。
-  - 宿主包探测在预设注册时基于 `agentPresets` 作用域的 `baseUrl`（DSH profile 启动器把 `@deepseek-ai/*` 解析到当前安装；`DSH_INSTALL_DIR` / `DSH_PROFILE_DIR` 作为后备）。`progress-updates` 与 `customSkillDirs` 只在可解析时加入，workflow 行只在两个包都可解析时保留，`tool-cordis` / `tool-document` 在缺失时显式 disabled；`tool-cordis` 还要求宿主已提供它注入的 `cordisInspect` 服务（web / desktop 宿主由 `dsh-cordis-host-runner` 提供；headless 等不含该服务的组合保持 disabled，避免预设一直等待服务而被判 broken）。`LAZY_PURGE_OPTIONAL=0/1` 仍可强制关闭或开启全部可选包探测。
+  - 宿主包探测在预设注册时基于 `agentPresets` 作用域的 `baseUrl`（DSH profile 启动器把 `@deepseek-ai/*` 解析到当前安装；`DSH_INSTALL_DIR` / `DSH_PROFILE_DIR` 作为后备）。`progress-updates` 与 `customSkillDirs` 只在可解析时加入，workflow 行只在两个包都可解析时保留，`tool-cordis` / `tool-document` 在缺失时显式 disabled；`tool-cordis` 还要求宿主已提供它注入的 `cordisInspect` 服务（web / desktop 宿主由 `dsh-cordis-host-runner` 提供；headless 等不含该服务的组合保持 disabled，避免预设一直等待服务而被判 broken）。`LAZY_PURGE_OPTIONAL=0/1` 仅强制覆盖它原本管辖的两个旧可选行（`tool-cordis` / `tool-document`）；workflow 布局、`progress-updates` 与官方技能目录始终按宿主实际解析结果决定，避免强制开关在旧宿主上声明不存在的行。
 
 ### 拒绝重锚（`purgeReanchor`）
 

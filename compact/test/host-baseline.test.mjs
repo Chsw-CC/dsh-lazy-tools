@@ -144,6 +144,10 @@ tests["H2 注入面跟随父类：子类照抄 BasicCompactionEngine.inject，�
     /function pickBase\(config\)\s*\{[\s\S]*?BasicCompactionEngine\.Config\?\.dict/.test(ENGINE),
     "0.4：pickBase 必须按宿主 Config schema 过滤，不能把已移除的 compactionRetries 传给父类",
   );
+  t.ok(
+    /allowed\?\.modelPolicies\?\.inner\?\.dict/.test(ENGINE) && /out\.modelPolicies\s*=\s*out\.modelPolicies\.map/.test(ENGINE),
+    "0.4：modelPolicies 项也要按宿主嵌套 schema 过滤（父类对项内的 compactionRetries 同样抛 unknown key）",
+  );
 };
 
 tests["H3 补丁快照：cordis.patch.yml 与 0.3.0-rc.3 四个被接管 preset 一致（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {

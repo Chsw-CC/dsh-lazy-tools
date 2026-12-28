@@ -374,10 +374,26 @@ test('host package probing resolves from the profile base URL and honours LAZY_P
       'both workflow packages are required',
     )
 
+    // LAZY_PURGE_OPTIONAL only overrides the two legacy optional rows; the
+    // workflow group, progress-updates and preset skills follow actual resolution.
     assert.deepEqual(purgeHostCapabilities(baseUrl, { LAZY_PURGE_OPTIONAL: '0' }), {
-      hasCordis: false, hasDocument: false, hasProgressUpdates: false, hasWorkflow: false, presetSkillDirs: [],
+      hasCordis: false, hasDocument: false, hasProgressUpdates: true, hasWorkflow: true,
+      presetSkillDirs: [join(presetDir, 'skills')],
     })
-    assert.deepEqual(purgeHostCapabilities(baseUrl, { LAZY_PURGE_OPTIONAL: '1' }).hasWorkflow, true)
+    assert.deepEqual(purgeHostCapabilities(emptyUrl, { LAZY_PURGE_OPTIONAL: '1' }), {
+      hasCordis: true, hasDocument: true, hasProgressUpdates: false, hasWorkflow: false, presetSkillDirs: [],
+    })
+    assert.equal(optionalPackageAvailable('@deepseek-ai/dsh-tool-cordis', { LAZY_PURGE_OPTIONAL: '0' }, baseUrl), false)
+    assert.equal(optionalPackageAvailable('@deepseek-ai/dsh-tool-cordis', { LAZY_PURGE_OPTIONAL: '1' }, emptyUrl), true)
+
+    // Without baseUrl, an env hint must not drop the legacy PACKAGE_ROOT/cwd fallbacks.
+    const envOnlyInstall = join(home, 'install-only')
+    mkdirSync(envOnlyInstall, { recursive: true })
+    assert.equal(
+      optionalPackageAvailable('@deepseek-ai/dsh-tools', { DSH_INSTALL_DIR: envOnlyInstall }),
+      true,
+      'a DSH_INSTALL_DIR hint without baseUrl still searches PACKAGE_ROOT and cwd',
+    )
 
     const fallbackProfile = join(home, 'profiles', 'fallback')
     mkdirSync(fallbackProfile, { recursive: true })

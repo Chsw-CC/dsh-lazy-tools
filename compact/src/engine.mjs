@@ -516,13 +516,26 @@ function pickBase(config) {
   // DSH 0.4 dropped `compactionRetries` from BasicCompactionEngine and now
   // rejects unknown keys in the constructor. Filter through the host Config
   // schema so each host receives only keys it accepts (0.3 keeps the retry
-  // key; 0.4 drops it instead of crashing the whole Kifu engine).
+  // key; 0.4 drops it instead of crashing the whole Kifu engine). Exact-target
+  // `modelPolicies` entries validate their own key set (`MODEL_POLICY_KEYS`) in
+  // the parent, so filter each policy through the host's nested schema too:
+  // a 0.3-era policy with `compactionRetries` would otherwise throw
+  // `modelPolicies[0]: unknown key "compactionRetries"` on 0.4.
   const allowed = BasicCompactionEngine.Config?.dict;
   const out = {};
   for (const key of Object.keys(config ?? {})) {
     if (!BASE_KEYS.has(key)) continue;
     if (allowed && typeof allowed === "object" && !(key in allowed)) continue;
     out[key] = config[key];
+  }
+  const policyKeys = allowed?.modelPolicies?.inner?.dict;
+  if (Array.isArray(out.modelPolicies) && policyKeys && typeof policyKeys === "object") {
+    out.modelPolicies = out.modelPolicies.map((policy) => {
+      if (!policy || typeof policy !== "object" || Array.isArray(policy)) return policy;
+      const kept = {};
+      for (const key of Object.keys(policy)) if (key in policyKeys) kept[key] = policy[key];
+      return kept;
+    });
   }
   return out;
 }
