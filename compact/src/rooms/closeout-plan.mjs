@@ -176,7 +176,11 @@ export function closeoutTargets(debt, closeout) {
     //   会话 debt.gap 先生成不带排除集的目标、额外槽随后生成同区间带 foldedSeqs 的目标，合并若
     //   丢失排除信息，引擎无法排除已折消息、重复折叠。redo 责任坐标不并入排除集（与 redo 重叠
     //   的坐标可能仍需重折），故仅非 redo 区间合并其 foldedSeqs。
-    if (!rangeRedo && Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
+    // ★ CodeRabbit Round 67 (minor 1): a redo's OWN foldedSeqs are its ALREADY-deducted coords
+    //   (not members to re-do) - union them too, or a normal-gap-first + redo merge loses the
+    //   exclusion and re-sends the folded message (redo {foldedSeqs:[10]} + gap [10,20] must keep
+    //   10 excluded). The ownRedoFolded strip filter below already keeps these on merged targets.
+    if (Array.isArray(range.foldedSeqs) && range.foldedSeqs.length > 0) {
       prev.foldedSeqs = [...new Set([...(Array.isArray(prev.foldedSeqs) ? prev.foldedSeqs : []), ...range.foldedSeqs])];
     }
     // ★ CodeRabbit Round 62 (major 4): union pendingSeqs across merged targets - evidence from

@@ -64,6 +64,10 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     '$env:CI=1; bun test', 'bun test > out.txt', 'git diff $(echo arg)',
     'npm test &', 'npm test\ngit status', 'git log --format=%H', 'rg --json foo',
     'Get-Content a.txt | ForEach-Object { $_ }', '@("a","b")',
+    // ★ CodeRabbit Round 67 (minor 4): a PowerShell quoted literal reaches Git unchanged -
+    //   the structured-output check must see through the quote or the diff formatter would
+    //   fold word-diff lines that contain actual changes.
+    "git diff '--word-diff=plain'", 'git diff "--word-diff=plain"', 'git log \'--format=medium\'',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 

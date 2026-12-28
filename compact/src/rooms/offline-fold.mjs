@@ -2509,14 +2509,27 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         const prevSet = new Set(prevFolded);
         const newFolded = foldedHere.filter((seq) => !prevSet.has(seq));
         const foldedAll = Array.from(new Set([...prevFolded, ...foldedHere]));
+        const allSet = new Set(foldedAll);
+        // ★ CodeRabbit Round 67 (minor 2): keep the entry's pendingSeqs in sync with the folded
+        //   evidence - remove this round's covered coords and drop coords outside the advanced
+        //   range, or advanceGap keeps defending an already-folded member forever (it is both
+        //   "to process" and "excluded", so the entry can never clear). A subset of an incomplete
+        //   set stays incomplete; an empty list drops back to legacy count semantics.
+        const pendingSync = (lo, hi) => {
+          if (!Array.isArray(entry.pendingSeqs)) return {};
+          const keptPending = [...new Set(entry.pendingSeqs.map(Number).filter(Number.isFinite))]
+            .filter((s) => !allSet.has(s) && s >= lo && s <= hi).sort((a, b) => a - b);
+          return keptPending.length > 0
+            ? { pendingSeqs: keptPending, ...(entry.pendingIncomplete === true ? { pendingIncomplete: true } : {}) }
+            : {};
+        };
         if (newFolded.length > 0) {
           const remain = Math.max(0, Number(entry.events) - newFolded.length);
           if (remain <= 0) continue;
-          const allSet = new Set(foldedAll);
           let cursor = eFrom;
           while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
           if (cursor > eEnd) {
-            kept.push({ ...entry, foldedSeqs: foldedAll });
+            kept.push({ ...entry, foldedSeqs: foldedAll, ...pendingSync(eFrom, eEnd) });
             continue;
           }
           eFrom = cursor;
@@ -2538,7 +2551,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           }
           continue;
         }
-        kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) });
+        kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}), ...pendingSync(eFrom, eEnd) });
       }
       if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
       else delete closeout.offlineUncoveredExtra;
