@@ -2,16 +2,19 @@ import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { dirname, join, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   PURGE_DEFAULTS,
   buildPurgePreset,
   composePurgePersona,
   escapeInterpolation,
+  optionalPackageAvailable,
   peelChatml,
+  purgeHostCapabilities,
   readPurgeLayer,
   registerPurgePreset,
+  resolveHostPackage,
 } from '../lib/purge-preset.js'
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -262,13 +265,19 @@ test('builds a complete preset definition with platform-specific rows', () => {
   assert.equal(byId.get('planning').config[0].name, '@deepseek-ai/dsh-plan-mode')
   assert.ok(byId.get('planning').config[0].config.section.includes('exit_plan_mode'))
   assert.equal(byId.get('compaction').group, true)
-  assert.equal(byId.get('delegation').group, true)
   assert.deepEqual(byId.get('compaction').config.map(row => row.id), ['compaction-basic', 'command-compact', 'tool-result-pruner'])
-  assert.deepEqual(byId.get('delegation').config.map(row => row.id),
-    ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'workflow-ptc', 'tool-workflow'])
-  assert.equal(byId.get('delegation').config[0].config.interrupt, false)
+  // DSH 0.4 layout: no delegation group, no removed workflow rows, subagent rows at top level.
+  assert.equal(byId.has('delegation'), false)
+  assert.equal(byId.has('workflow-ptc'), false)
+  assert.equal(byId.has('tool-workflow'), false)
+  assert.ok(!preset.plugins.some(row => row.name === '@deepseek-ai/dsh-workflow-ptc' || row.name === '@deepseek-ai/dsh-tool-workflow'))
+  assert.equal(byId.get('tool-subagent-control').name, '@deepseek-ai/dsh-tool-subagent-control')
+  assert.equal(byId.get('tool-subagent-control').config.interrupt, false)
+  assert.equal(byId.get('tool-subagent').config.provider, 'spawn')
+  assert.equal(byId.get('tool-subagent-fork').config.provider, 'fork')
+  assert.equal(byId.has('progress-updates'), false)
   assert.ok(byId.get('tool-fs').config.applyPatch === false)
-  assert.ok(byId.get('skill-filesystem').config.includeDefaultRoots === true)
+  assert.deepEqual(byId.get('skill-filesystem').config, { includeDefaultRoots: true })
 
   const linux = buildPurgePreset({ promptFile: '' }, { platform: 'linux', hasProfileContext: true })
   const linuxRows = new Map(linux.plugins.map(row => [row.id, row]))
@@ -280,6 +289,186 @@ test('builds a complete preset definition with platform-specific rows', () => {
     JSON.parse(JSON.stringify(buildPurgePreset({ promptFile: '' }, { platform: 'win32' }))),
     JSON.parse(JSON.stringify(preset)),
   )
+})
+
+function writePackage(root, name, files = {}) {
+  const pkgDir = join(root, 'node_modules', ...name.split('/'))
+  mkdirSync(pkgDir, { recursive: true })
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name, version: '0.0.0', main: 'index.js' }), 'utf8')
+  writeFileSync(join(pkgDir, 'index.js'), 'export default {}\n', 'utf8')
+  for (const [rel, content] of Object.entries(files)) {
+    const target = join(pkgDir, rel)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, content, 'utf8')
+  }
+  return pkgDir
+}
+
+test('layouts adapt between the DSH 0.3 delegation group and the DSH 0.4 top-level subagent rows', () => {
+  const legacy = buildPurgePreset({ promptFile: '' }, { platform: 'linux', hasWorkflow: true })
+  const legacyRows = new Map(legacy.plugins.map(row => [row.id, row]))
+  assert.equal(legacyRows.get('delegation').group, true)
+  assert.deepEqual(legacyRows.get('delegation').isolate, { workflowEngine: true })
+  assert.deepEqual(legacyRows.get('delegation').config.map(row => row.id),
+    ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'workflow-ptc', 'tool-workflow'])
+  assert.equal(legacyRows.get('delegation').config[0].config.interrupt, false)
+  assert.equal(legacyRows.get('delegation').config[3].name, '@deepseek-ai/dsh-workflow-ptc')
+  assert.equal(legacyRows.get('delegation').config[3].config.provider, 'spawn')
+  assert.equal(legacyRows.get('delegation').config[4].name, '@deepseek-ai/dsh-tool-workflow')
+  assert.equal(legacyRows.has('tool-subagent-control'), false, '0.3 keeps subagent rows inside the group')
+  assert.equal(legacyRows.has('progress-updates'), false, '0.3 has no progress-updates package')
+
+  const modern = buildPurgePreset({ promptFile: '' }, {
+    platform: 'linux', hasWorkflow: false, hasProgressUpdates: true, presetSkillDirs: ['/host/skills'],
+  })
+  const modernRows = new Map(modern.plugins.map(row => [row.id, row]))
+  assert.equal(modernRows.has('delegation'), false)
+  assert.equal(modernRows.has('workflow-ptc'), false)
+  assert.equal(modernRows.has('tool-workflow'), false)
+  assert.equal(modernRows.get('tool-subagent-control').name, '@deepseek-ai/dsh-tool-subagent-control')
+  assert.equal(modernRows.get('tool-subagent').config.provider, 'spawn')
+  assert.equal(modernRows.get('tool-subagent-fork').config.provider, 'fork')
+  assert.equal(modern.plugins.findIndex(row => row.id === 'progress-updates'), 1, 'progress-updates follows persona like the 0.4 official preset')
+  assert.equal(modernRows.get('progress-updates').name, '@deepseek-ai/dsh-progress-updates')
+  assert.deepEqual(modernRows.get('skill-filesystem').config, {
+    includeDefaultRoots: true,
+    customSkillDirs: ['/host/skills'],
+  })
+})
+
+test('host package probing resolves from the profile base URL and honours LAZY_PURGE_OPTIONAL', () => {
+  const home = mkdtempSync(join(tmpdir(), 'purge-host-'))
+  try {
+    const empty = join(home, 'profiles', 'empty')
+    mkdirSync(empty, { recursive: true })
+    const emptyUrl = pathToFileURL(empty + sep).href
+    const env = {}
+    assert.equal(resolveHostPackage('@deepseek-ai/dsh-progress-updates', { baseUrl: emptyUrl, env }), undefined)
+    assert.deepEqual(purgeHostCapabilities(emptyUrl, env), {
+      hasCordis: false, hasDocument: false, hasProgressUpdates: false, hasWorkflow: false, presetSkillDirs: [],
+    })
+
+    const profile = join(home, 'profiles', 'desktop')
+    mkdirSync(profile, { recursive: true })
+    const baseUrl = pathToFileURL(profile + sep).href
+    writePackage(profile, '@deepseek-ai/dsh-progress-updates')
+    writePackage(profile, '@deepseek-ai/dsh-tool-cordis')
+    writePackage(profile, '@deepseek-ai/dsh-tool-document')
+    writePackage(profile, '@deepseek-ai/dsh-workflow-ptc')
+    writePackage(profile, '@deepseek-ai/dsh-tool-workflow')
+    const presetDir = writePackage(profile, '@deepseek-ai/dsh-agent-preset', { 'skills/dsh-doc/SKILL.md': '# doc\n' })
+    const modern = purgeHostCapabilities(baseUrl, env)
+    assert.equal(modern.hasProgressUpdates, true)
+    assert.equal(modern.hasCordis, true)
+    assert.equal(modern.hasDocument, true)
+    assert.equal(modern.hasWorkflow, true)
+    assert.deepEqual(modern.presetSkillDirs, [join(presetDir, 'skills')])
+    assert.equal(optionalPackageAvailable('@deepseek-ai/dsh-progress-updates', env, baseUrl), true)
+
+    const partialProfile = join(home, 'profiles', 'partial')
+    mkdirSync(partialProfile, { recursive: true })
+    writePackage(partialProfile, '@deepseek-ai/dsh-workflow-ptc')
+    assert.equal(
+      purgeHostCapabilities(pathToFileURL(partialProfile + sep).href, env).hasWorkflow,
+      false,
+      'both workflow packages are required',
+    )
+
+    // LAZY_PURGE_OPTIONAL only overrides the two legacy optional rows; the
+    // workflow group, progress-updates and preset skills follow actual resolution.
+    assert.deepEqual(purgeHostCapabilities(baseUrl, { LAZY_PURGE_OPTIONAL: '0' }), {
+      hasCordis: false, hasDocument: false, hasProgressUpdates: true, hasWorkflow: true,
+      presetSkillDirs: [join(presetDir, 'skills')],
+    })
+    assert.deepEqual(purgeHostCapabilities(emptyUrl, { LAZY_PURGE_OPTIONAL: '1' }), {
+      hasCordis: true, hasDocument: true, hasProgressUpdates: false, hasWorkflow: false, presetSkillDirs: [],
+    })
+    assert.equal(optionalPackageAvailable('@deepseek-ai/dsh-tool-cordis', { LAZY_PURGE_OPTIONAL: '0' }, baseUrl), false)
+    assert.equal(optionalPackageAvailable('@deepseek-ai/dsh-tool-cordis', { LAZY_PURGE_OPTIONAL: '1' }, emptyUrl), true)
+
+    // Without baseUrl, an env hint must not drop the legacy PACKAGE_ROOT/cwd fallbacks.
+    const envOnlyInstall = join(home, 'install-only')
+    mkdirSync(envOnlyInstall, { recursive: true })
+    assert.equal(
+      optionalPackageAvailable('@deepseek-ai/dsh-tools', { DSH_INSTALL_DIR: envOnlyInstall }),
+      true,
+      'a DSH_INSTALL_DIR hint without baseUrl still searches PACKAGE_ROOT and cwd',
+    )
+
+    const fallbackProfile = join(home, 'profiles', 'fallback')
+    mkdirSync(fallbackProfile, { recursive: true })
+    const installDir = join(home, 'install')
+    writePackage(installDir, '@deepseek-ai/dsh-tool-workflow')
+    assert.equal(
+      resolveHostPackage('@deepseek-ai/dsh-tool-workflow', {
+        baseUrl: pathToFileURL(fallbackProfile + sep).href,
+        env: { DSH_INSTALL_DIR: installDir },
+      }),
+      join(installDir, 'node_modules', '@deepseek-ai', 'dsh-tool-workflow'),
+    )
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('registerPurgePreset forwards probed host capabilities into the registered preset', async () => {
+  const warnings = []
+  const modern = fakeHost({ hasCordisService: true })
+  registerPurgePreset(modern.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false }, {
+    warn: message => warnings.push(message),
+    hostFacts: { hasCordis: true, hasDocument: true, hasProgressUpdates: true, hasWorkflow: false, presetSkillDirs: ['/host/preset/skills'] },
+  })
+  await tick(); await tick()
+  const modernRows = new Map(modern.registered[0].plugins.map(row => [row.id, row]))
+  assert.equal(modernRows.get('progress-updates').name, '@deepseek-ai/dsh-progress-updates')
+  assert.equal(modernRows.has('delegation'), false)
+  assert.equal(modernRows.get('tool-cordis').disabled, false)
+  assert.equal(modernRows.get('tool-document').disabled, false)
+  assert.deepEqual(modernRows.get('skill-filesystem').config.customSkillDirs, ['/host/preset/skills'])
+  assert.deepEqual(warnings, [])
+  await modern.cleanup()()
+
+  // A host can resolve dsh-tool-cordis yet not provide cordisInspect (e.g. the
+  // headless profile); leaving the row enabled would keep the preset broken.
+  const noInspect = fakeHost()
+  registerPurgePreset(noInspect.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false }, {
+    warn: message => warnings.push(message),
+    hostFacts: { hasCordis: true, hasDocument: true, hasProgressUpdates: true, hasWorkflow: false, presetSkillDirs: [] },
+  })
+  await tick(); await tick()
+  assert.equal(new Map(noInspect.registered[0].plugins.map(row => [row.id, row])).get('tool-cordis').disabled, true)
+  await noInspect.cleanup()()
+
+  const legacy = fakeHost()
+  registerPurgePreset(legacy.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false }, {
+    warn: message => warnings.push(message),
+    hostFacts: { hasCordis: false, hasDocument: false, hasProgressUpdates: false, hasWorkflow: true, presetSkillDirs: [] },
+  })
+  await tick(); await tick()
+  const legacyRows = new Map(legacy.registered[0].plugins.map(row => [row.id, row]))
+  assert.equal(legacyRows.get('delegation').group, true)
+  assert.equal(legacyRows.has('progress-updates'), false)
+  assert.equal(legacyRows.get('tool-cordis').disabled, true)
+  await legacy.cleanup()()
+
+  const home = mkdtempSync(join(tmpdir(), 'purge-reg-'))
+  try {
+    const profile = join(home, 'profiles', 'desktop')
+    mkdirSync(profile, { recursive: true })
+    writePackage(profile, '@deepseek-ai/dsh-progress-updates')
+    const presetDir = writePackage(profile, '@deepseek-ai/dsh-agent-preset', { 'skills/dsh-doc/SKILL.md': '# doc\n' })
+    const probed = fakeHost({ baseUrl: pathToFileURL(profile + sep).href })
+    registerPurgePreset(probed.ctx, { prompt: 'HELLO', protocol: false, boost: false, post: false }, { warn: message => warnings.push(message) })
+    await tick(); await tick()
+    const probedRows = new Map(probed.registered[0].plugins.map(row => [row.id, row]))
+    assert.equal(probedRows.get('progress-updates').name, '@deepseek-ai/dsh-progress-updates')
+    assert.deepEqual(probedRows.get('skill-filesystem').config.customSkillDirs, [join(presetDir, 'skills')])
+    assert.equal(probedRows.get('tool-cordis').disabled, true)
+    assert.equal(probedRows.has('delegation'), false)
+    await probed.cleanup()()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
 
 test('custom preset options override defaults and layer text', () => {
@@ -322,9 +511,11 @@ function fakeHost(overrides = {}) {
   }
   if (overrides.noRegister === true) delete registry.register
   const scope = {
+    baseUrl: overrides.baseUrl,
     get(key) {
       if (key === 'agentPresets') return overrides.noService === true ? undefined : registry
       if (key === 'profileContext') return overrides.hasProfileContext ? {} : undefined
+      if (key === 'cordisInspect') return overrides.hasCordisService === true ? {} : undefined
       if (key === 'tools') {
         return { getAll: () => overrides.tools ?? [{ name: 'read' }] }
       }

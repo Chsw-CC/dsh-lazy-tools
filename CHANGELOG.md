@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.5.0
+
+- Declare DSH 0.4.0 compatibility: widen `engines.dsh` and the `@deepseek-ai/dsh-*` peer ranges on the plugin and the bundled GOkifu manifest to admit `0.4.0-alpha.1` through `0.4.x` while keeping `0.5.0` out.
+- Audited against the DSH 0.4 upgrade guides: the plugin uses none of the removed APIs. The `connection.authentication` inject key keeps the dotted form, which DSH 0.4 normalizes during its transition window, so the same build still loads on DSH 0.3.
+- Update development dependencies and the CI matrix to DSH 0.4.0-rc.1, alongside 0.2.2-rc.5, 0.3.0-rc.1, 0.3.0-rc.3 and 0.3.0-rc.4.
+- Fix the bundled Kifu compaction engine failing to load on DSH 0.4: `pickBase` now filters options through the host `BasicCompactionEngine.Config` schema, so `compactionRetries` (removed from the 0.4 engine, which rejects unknown keys) is no longer forwarded at top level or inside `modelPolicies` entries (the parent validates policy keys against `MODEL_POLICY_KEYS`, using the host's nested modelPolicy schema); DSH 0.2 / 0.3 keep receiving it.
+- Adapt the PTC integration check to the DSH 0.4 `renderToolsSdk` format: the host now emits compact per-tool declarations without `ToolOutputMap`, and `ptcSlim` is verified as a safe no-op there while retaining its DSH 0.3 folding behavior.
+- Update the bundled GOkifu host-baseline guard and documentation for the widened DSH 0.4 compatibility range.
+- Fix the bundled 「破甲模式」 (`purge`) preset failing to mount on DSH 0.4.0-rc.1: DSH 0.4 removed `@deepseek-ai/dsh-workflow-ptc` and `@deepseek-ai/dsh-tool-workflow`, and the preset still declared both rows, so the preset registry marked the whole preset `broken` (`agent-preset/invalid` on selection). `buildPurgePreset` now follows the running host's capabilities: the `delegation` group with workflow rows is kept only for hosts that resolve both workflow packages (DSH 0.2 / 0.3); on DSH 0.4 the subagent rows sit at top level like the official 0.4 presets, `progress-updates` is added after `persona` when `@deepseek-ai/dsh-progress-updates` resolves, and `skill-filesystem` mounts `@deepseek-ai/dsh-agent-preset/skills` via `customSkillDirs` when present.
+- Probe host packages at preset registration from the `agentPresets` scope's `baseUrl` (the DSH profile launcher resolves `@deepseek-ai/*` from the profile base to the running installation; `DSH_INSTALL_DIR` / `DSH_PROFILE_DIR` remain fallbacks, and callers without a `baseUrl` keep the legacy `PACKAGE_ROOT`/cwd guesses). Optional rows (`tool-cordis`, `tool-document`, `progress-updates`, workflow rows, preset skills) are gated on what the host actually resolves, so missing packages never mark the preset broken again; `tool-cordis` additionally requires the `cordisInspect` service (provided by the web/desktop host runner), so headless profiles keep it disabled instead of waiting for a service that never arrives. `LAZY_PURGE_OPTIONAL=0/1` only overrides the legacy `tool-cordis` / `tool-document` probe; the workflow layout, `progress-updates` and preset skills always follow real resolution so the switch cannot drop a 0.3 host's workflow group or declare rows a host lacks.
+- Refresh the About page host badge and copy to DSH 0.2 / 0.3 / 0.4.
+
+## 2.4.1
+
+- Accept DSH 0.4.0 hosts: extend `engines.dsh` and every `@deepseek-ai/dsh-*` peer range with `|| >=0.4.0-alpha.1 <0.5.0-0`. Purely additive — every host accepted before stays accepted. Verified against a 0.4.0-alpha.1 host smoke test; none of the APIs removed in 0.4.0 are used by this plugin.
+- The bundled kifu compact backend gets the same widened `engines.dsh` and peer ranges.
+- Document the DSH 0.4.0 dotted-key normalization at the panel admission inject: the `['connection', 'connection.authentication']` array keeps working on 0.3.x and 0.4.x hosts alike.
+
 ## 2.4.0
 
 - Add 「调用统计 → 一键收纳」: hint share above 50% or deferral-restricted tools stay direct; above 35% uses the existing usage-frequency recommendation; the rest are deferred. The bulk plan validates unique known names and writes only the current scope.

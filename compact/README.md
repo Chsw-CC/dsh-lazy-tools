@@ -99,9 +99,10 @@ the peak rates」翻倍），**不含宿主侧的 system / tools 开销**；没�
 
 ## 环境要求
 
-- **DeepSeek Harness** `>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`（`package.json` 的 `engines.dsh`）
-  0.2 与 0.3 各开一段：0.3 的 `BasicCompactionEngine` 多要一个 `sessionProjections` 服务，
-  插件不写死注入清单、照父类的走，所以同一份包两代都能装。
+- **DeepSeek Harness** `>=0.2.0-rc.2 <0.3.0-0 || >=0.2.2-rc.0 <0.3.0-0 || >=0.3.0-0 <0.5.0-0 || >=0.4.0-alpha.1 <0.5.0-0`（`package.json` 的 `engines.dsh`）
+  0.2、0.3 与 0.4 各开一段：0.3 的 `BasicCompactionEngine` 多要一个 `sessionProjections` 服务，
+  插件不写死注入清单、照父类的走，所以同一份包各代都能装；0.4 移除了 `compactionRetries` 配置键
+  且构造期拒绝未知键，`pickBase` 会按宿主 `Config` schema 过滤，避免整层压缩引擎加载失败。
   中间那段 `>=0.2.2-rc.0` 是给标准 semver 的：预发布只有在某个比较子的 core 与它完全相同时
   才被接纳，少了它 `0.2.2-rc.2` 在默认语义下判不满足（宿主闸用 `includePrerelease`，所以装得上，
   但别的工具会认为不支持）。
