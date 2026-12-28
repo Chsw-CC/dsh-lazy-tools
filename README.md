@@ -300,6 +300,8 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 只替换结构完整、可识别的生成块：内容截断、已经折叠、`complete` 独占的提示词段落或结构不符时原样跳过。折叠后模型读不到返回字段的类型，需要精确返回类型时保持关闭。
 
+排障提示：宿主在 Windows 上默认以 `persistent-in-memory` 运行 PTC 运行时，没有空闲过期机制——每个常驻 worker 固定对应一对 `DeepSeek Harness.exe` 进程（每对约 124 MiB 私有内存），随存活会话与子代理持续累积。`ptcSlim` 只折叠提示词，不管理进程生命周期；若宿主内存持续增长，可在 DSH 部署配置的 `ptc-runtime` 段把 `executionMode` 切换为 `per-call` 并重启宿主（有每次调用冷启动开销，且需确认与 `ui-cua` 等依赖常驻运行时的功能兼容）。上游讨论见 [deepseek-ai/deepseek-harness#14401](https://github.com/deepseek-ai/deepseek-harness/discussions/14401)。
+
 ### 带历史复制到另一模式
 
 在 DSH 0.3 的会话菜单选择「复制到模式…」，或输入 `/mode-copy <模式 id>`。输入 `/mode-copy` 可查看已注册的预设。新会话沿用宿主复制的消息和工具历史，使用目标预设。
