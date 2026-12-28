@@ -814,8 +814,17 @@ export function advanceGap(next, key, covered, complete) {
     if ((events <= 0 && remainingPending(cursor, end).length === 0) || cursor > end) delete next[key];
     else {
       const left = remainingPending(cursor, end);
-      next[key] = { ...gap, from: cursor, end, events: settlePending(cursor, end, events), resuming: true,
-        ...(left.length > 0 ? { pendingSeqs: [...new Set(left)].sort((a, b) => a - b) } : {}) };
+      if (left.length > 0) {
+        next[key] = { ...gap, from: cursor, end, events: settlePending(cursor, end, events), resuming: true,
+          pendingSeqs: [...new Set(left)].sort((a, b) => a - b) };
+      } else {
+        // ★ CodeRabbit Round 68 (minor 2): an EMPTY remaining-member set must DROP the stale
+        //   pendingSeqs/pendingIncomplete fields - spreading {} over {...gap} keeps a covered
+        //   member "to process" forever while folded evidence simultaneously excludes it.
+        //   Empty list falls back to legacy count semantics, per the Round 67 contract.
+        const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = gap;
+        next[key] = { ...rest, from: cursor, end, events: settlePending(cursor, end, events), resuming: true };
+      }
     }
   }
 }
@@ -1184,6 +1193,18 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             if (arr.length > 0) next[key] = arr;
             else delete next[key];
           };
+          // ★ CodeRabbit Round 68 (major 1): zero planned balance does not clear the gap while
+          //   member evidence still shows uncovered coords (pendingKeep), and with INCOMPLETE
+          //   evidence planned node counts can never prove settlement at all - chess-node counts
+          //   ≠ log messages (gap [10,100]x3 pending [10,100] incomplete, commits [10,10]x1
+          //   truncated + [20,20]x1 + [30,30]x1 reach newEvents=0 while message 100 is uncovered).
+          //   Floor the balance with the remaining members; incomplete evidence keeps a minimal
+          //   unverified balance instead of deleting (a later round with complete member evidence
+          //   or the covered-full-gap shortcut settles it).
+          const pendingFloor = pendingKeep !== null ? pendingKeep.length : 0;
+          if (newEvents <= 0 && (pendingFloor > 0 || gap.pendingIncomplete === true)) {
+            newEvents = Math.max(1, pendingFloor);
+          }
           if (newEvents <= 0) { writeBack(undefined); continue; }
           const pendingWrite = (lo) => {
             if (pendingKeep === null) return {};
@@ -1223,8 +1244,17 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           // ★ inline 复审（Minor，镜像 PR #40 第十五轮）：游标未推进（覆盖只在中/尾部）时
           //   也要保存已扣减的计数——否则已提交部分继续计入缺口欠账。游标推进时用推进后
           //   起点；推进本身是分段接管证据，打 resuming 供下一轮衔接判定。
-          if (cursor > gFrom && cursor <= gEnd) writeBack({ ...gap, from: cursor, events: newEvents, resuming: true, ...pendingWrite(cursor) });
-          else writeBack({ ...gap, events: newEvents, ...pendingWrite(gFrom) });
+          // ★ CodeRabbit Round 68 (minor 2): an EMPTY synced member set must DROP the stale
+          //   pendingSeqs/pendingIncomplete fields - spreading {} over {...gap} keeps the old
+          //   fields and a covered member stays both "to process" and "excluded" forever.
+          const writeShape = (lo) => {
+            const w = pendingWrite(lo);
+            if (w.pendingSeqs !== undefined) return w;
+            const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = gap;
+            return rest;
+          };
+          if (cursor > gFrom && cursor <= gEnd) writeBack({ ...writeShape(cursor), from: cursor, events: newEvents, resuming: true });
+          else writeBack({ ...writeShape(gFrom), events: newEvents });
         }
       }
     }

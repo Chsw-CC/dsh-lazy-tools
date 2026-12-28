@@ -320,3 +320,59 @@ tests["Round 67 minor 2：额外槽收缩同步 pendingSeqs（已折成员移除
   t.eq(e2.pendingSeqs, [10], "剩余成员 10 保留");
   t.eq(e2.pendingIncomplete, true, "不完整子集保持不完整标记");
 };
+
+tests["Round 68 major 1：零计划余额不清除仍有剩余成员的缺口（不完整证据不按节点数结清）"] = (t) => {
+  // 缺口 [10,100]x3 成员 [10,100]（不完整证据）。提交 [10,10]x1(截断)+[20,20]x1+[30,30]x1：
+  // 修复前计划扣减到 0 ⇒ 整条缺口被删，消息 100 同时失去普通缺口与重做保护。
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 100], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 20, end: 20, events: 1 },
+      { start: 30, end: 30, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "剩余成员 100 未覆盖 ⇒ 缺口保留");
+  t.eq(head.from, 11, "游标不得越过未列出成员可能所在的跨度");
+  t.ok(head.events >= 1, "余额以剩余成员数为下限");
+  t.eq(head.pendingSeqs, [100], "成员 100 保留前部证据");
+};
+
+tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（收窄路径）"] = (t) => {
+  // 不完整证据 + 全部已列成员被覆盖 + 计划余额 0 ⇒ 缺口按最小未验证余额保留，
+  // 但旧 pendingSeqs/pendingIncomplete 必须丢弃（不能带着已覆盖成员永远保槽）。
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 10, events: 1 },
+      { start: 20, end: 20, events: 1 },
+      { start: 30, end: 30, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "不完整证据 + 计划余额 0 ⇒ 保留最小未验证余额");
+  t.ok(head.events >= 1, "余额下限 1");
+  t.eq(head.pendingSeqs, undefined, "空成员集合丢弃旧 pendingSeqs（回退旧计数语义）");
+  t.eq(head.pendingIncomplete, undefined, "空成员集合丢弃不完整标记");
+};
+
+tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（额外槽写回）"] = async (t) => {
+  // 缺口 [10,100]x3 成员 [50]（不完整证据）。本轮折入 50 ⇒ 修复前 {...entry, ...{}} 保留旧
+  // pendingSeqs[50]/pendingIncomplete ⇒ 50 既「待处理」又「已排除」，条目永远无法结清。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0,
+    offlineUncoveredExtra: [{ from: 10, end: 100, events: 3, pendingSeqs: [50], pendingIncomplete: true }] } };
+  applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 50, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 50, coveredSeqs: [50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 10, rangeEnd: 100, now: 1 });
+  const raw = g.closeout.offlineUncoveredExtra;
+  const e = Array.isArray(raw) ? raw[0] : raw;
+  t.ok(e !== undefined, "余额 2 > 0 ⇒ 条目保留");
+  t.eq(e.events, 2, "余额按新折入数扣减");
+  t.eq(e.pendingSeqs, undefined, "空成员集合丢弃旧 pendingSeqs");
+  t.eq(e.pendingIncomplete, undefined, "空成员集合丢弃不完整标记");
+  t.eq(e.foldedSeqs?.includes(50), true, "排除证据记录 50");
+};

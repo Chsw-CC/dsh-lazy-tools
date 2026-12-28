@@ -68,6 +68,8 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     //   the structured-output check must see through the quote or the diff formatter would
     //   fold word-diff lines that contain actual changes.
     "git diff '--word-diff=plain'", 'git diff "--word-diff=plain"', 'git log \'--format=medium\'',
+    // ★ CodeRabbit Round 68 (minor 3): PowerShell treats CURLY quotes as string quotes too.
+    'git diff ‘--word-diff=plain’', 'git diff “--word-diff=plain”',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 

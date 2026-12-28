@@ -2523,13 +2523,26 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ? { pendingSeqs: keptPending, ...(entry.pendingIncomplete === true ? { pendingIncomplete: true } : {}) }
             : {};
         };
+        // ★ CodeRabbit Round 68 (minor 2): an EMPTY synced member set must DROP the stale
+        //   pendingSeqs/pendingIncomplete fields - spreading {} over {...entry} keeps the old
+        //   fields, so an already-folded member stays both "to process" (pendingSeqs) and
+        //   "excluded" (foldedSeqs) forever and the entry can never clear. Empty list falls
+        //   back to legacy count semantics, per the Round 67 contract.
+        const pushKept = (shape, lo, hi) => {
+          const sync = pendingSync(lo, hi);
+          if (sync.pendingSeqs !== undefined) kept.push({ ...shape, ...sync });
+          else {
+            const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = shape;
+            kept.push(rest);
+          }
+        };
         if (newFolded.length > 0) {
           const remain = Math.max(0, Number(entry.events) - newFolded.length);
           if (remain <= 0) continue;
           let cursor = eFrom;
           while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
           if (cursor > eEnd) {
-            kept.push({ ...entry, foldedSeqs: foldedAll, ...pendingSync(eFrom, eEnd) });
+            pushKept({ ...entry, foldedSeqs: foldedAll }, eFrom, eEnd);
             continue;
           }
           eFrom = cursor;
@@ -2551,7 +2564,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           }
           continue;
         }
-        kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}), ...pendingSync(eFrom, eEnd) });
+        pushKept({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}) }, eFrom, eEnd);
       }
       if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
       else delete closeout.offlineUncoveredExtra;

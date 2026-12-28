@@ -9,8 +9,10 @@ import { adaptiveProjectKey } from '../lib/adaptive.js'
 // Snapshot the real exports BEFORE mock.module - bun's mocked namespace forwards live to the
 // mock, so spreading it inside the factory factory would recurse into the wrapper itself.
 const {
+  ADAPTIVE_VERSION: adaptiveVersionReal, ADAPTIVE_DEFAULTS: adaptiveDefaultsReal,
   adaptiveHome: adaptiveHomeReal, adaptiveStorePath: adaptiveStorePathReal,
-  scanZstdFrames: scanZstdFramesReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
+  scanZstdFrames: scanZstdFramesReal, decodeSessionLog: decodeSessionLogReal,
+  scanAdaptiveHistory: scanAdaptiveHistoryReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
   readAdaptiveStore: readAdaptiveStoreReal, writeAdaptiveStore: writeAdaptiveStoreReal,
   createAdaptiveTuning: createAdaptiveTuningReal, normalizeAdaptiveConfig: normalizeAdaptiveConfigReal,
 } = adaptiveReal
@@ -68,8 +70,14 @@ const nestedOutcome = { isError: false, content: [{ type: 'text', text: 'nested 
 //   async scan has not written yet, and a shared store cannot tell which instance scanned.
 const adaptiveScanCalls = { count: 0 }
 mock.module('../lib/adaptive.js', () => ({
+  // ★ CodeRabbit Round 68 (major 4): pass through EVERY export - bun's module mocks are
+  //   process-global across test files, so a factory missing an export (scanAdaptiveHistory,
+  //   decodeSessionLog, the constants) would hand `undefined` to any other test file that
+  //   imports it after this mock installs.
+  ADAPTIVE_VERSION: adaptiveVersionReal, ADAPTIVE_DEFAULTS: adaptiveDefaultsReal,
   adaptiveHome: adaptiveHomeReal, adaptiveStorePath: adaptiveStorePathReal, adaptiveProjectKey,
-  scanZstdFrames: scanZstdFramesReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
+  scanZstdFrames: scanZstdFramesReal, decodeSessionLog: decodeSessionLogReal,
+  scanAdaptiveHistory: scanAdaptiveHistoryReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
   readAdaptiveStore: readAdaptiveStoreReal, writeAdaptiveStore: writeAdaptiveStoreReal,
   normalizeAdaptiveConfig: normalizeAdaptiveConfigReal,
   createAdaptiveTuning: (raw, deps) => {
