@@ -513,8 +513,17 @@ export const Config = z.object({
 });
 
 function pickBase(config) {
+  // DSH 0.4 dropped `compactionRetries` from BasicCompactionEngine and now
+  // rejects unknown keys in the constructor. Filter through the host Config
+  // schema so each host receives only keys it accepts (0.3 keeps the retry
+  // key; 0.4 drops it instead of crashing the whole Kifu engine).
+  const allowed = BasicCompactionEngine.Config?.dict;
   const out = {};
-  for (const key of Object.keys(config ?? {})) if (BASE_KEYS.has(key)) out[key] = config[key];
+  for (const key of Object.keys(config ?? {})) {
+    if (!BASE_KEYS.has(key)) continue;
+    if (allowed && typeof allowed === "object" && !(key in allowed)) continue;
+    out[key] = config[key];
+  }
   return out;
 }
 

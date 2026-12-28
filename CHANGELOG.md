@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.0
+
+- Declare DSH 0.4.0 compatibility: widen `engines.dsh` and the `@deepseek-ai/dsh-*` peer ranges on the plugin and the bundled GOkifu manifest to admit `0.4.0-alpha.1` through `0.4.x` while keeping `0.5.0` out.
+- Audited against the DSH 0.4 upgrade guides: the plugin uses none of the removed APIs. The `connection.authentication` inject key keeps the dotted form, which DSH 0.4 normalizes during its transition window, so the same build still loads on DSH 0.3.
+- Update development dependencies and the CI matrix to DSH 0.4.0-rc.1, alongside 0.2.2-rc.5, 0.3.0-rc.1, 0.3.0-rc.3 and 0.3.0-rc.4.
+- Fix the bundled Kifu compaction engine failing to load on DSH 0.4: `pickBase` now filters options through the host `BasicCompactionEngine.Config` schema, so `compactionRetries` (removed from the 0.4 engine, which rejects unknown keys) is no longer forwarded; DSH 0.2 / 0.3 keep receiving it.
+- Adapt the PTC integration check to the DSH 0.4 `renderToolsSdk` format: the host now emits compact per-tool declarations without `ToolOutputMap`, and `ptcSlim` is verified as a safe no-op there while retaining its DSH 0.3 folding behavior.
+- Update the bundled GOkifu host-baseline guard and documentation for the widened DSH 0.4 compatibility range.
+
 ## 2.4.1
 
 - Accept DSH 0.4.0 hosts: extend `engines.dsh` and every `@deepseek-ai/dsh-*` peer range with `|| >=0.4.0-alpha.1 <0.5.0-0`. Purely additive — every host accepted before stays accepted. Verified against a 0.4.0-alpha.1 host smoke test; none of the APIs removed in 0.4.0 are used by this plugin.

@@ -10,7 +10,7 @@
 [![npm](https://img.shields.io/npm/v/@chsw/dsh-lazy-tools?style=flat-square&color=23695e)](https://www.npmjs.com/package/@chsw/dsh-lazy-tools)
 [![Tests](https://img.shields.io/github/actions/workflow/status/Chsw-CC/dsh-lazy-tools/tests.yml?branch=main&style=flat-square&label=tests)](https://github.com/Chsw-CC/dsh-lazy-tools/actions/workflows/tests.yml)
 [![License](https://img.shields.io/github/license/Chsw-CC/dsh-lazy-tools?style=flat-square&color=23695e)](LICENSE)
-![DSH](https://img.shields.io/badge/DSH-0.2%20%7C%200.3-23695e?style=flat-square)
+![DSH](https://img.shields.io/badge/DSH-0.2%20%7C%200.3%20%7C%200.4-23695e?style=flat-square)
 
 [安装](#安装) · [插件面板](#工具放行面板) · [配置](#配置) · [更新日志](CHANGELOG.md) · [QQ 交流群](#qq-交流群)
 
@@ -28,12 +28,12 @@
 > 一次绕路是好几轮请求，而它躲开的那行 schema 只有几十个 token。
 > 本插件的第一目标不是"少放 schema 进提示"，是**不改变会话行为**。
 
-支持 DSH 0.2（最低 `0.2.2-rc.3`）和 0.3（最低 `0.3.0-rc.1`）。CI 覆盖 `0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.3` 和 `0.3.0-rc.4`。rc.3 和 rc.4 的内置聊天预设只开放网页搜索与抓取。没有工具箱时，插件不会补入其他工具、目录提示或调用建议。
+支持 DSH 0.2（最低 `0.2.2-rc.3`）、0.3（最低 `0.3.0-rc.1`）和 0.4（最低 `0.4.0-alpha.1`）。CI 覆盖 `0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.3`、`0.3.0-rc.4` 和 `0.4.0-rc.1`。rc.3 和 rc.4 的内置聊天预设只开放网页搜索与抓取。没有工具箱时，插件不会补入其他工具、目录提示或调用建议。
 
 在 [DSH rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) 中，模型仍按 Bash 参数表提供 `description`。执行已有调用时允许省略该字段，输出精简和回看照常工作。空白说明和空命令仍交由宿主拒绝。
 
 - **原生模式**下，模型直接调用常驻工具和 `toolbox`。
-- **DSH 0.3 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
+- **DSH 0.3 / 0.4 的 PTC 模式**下，模型仍通过宿主的 `run_code` 入口工作。在程序里可以直接调用常驻工具，也可以用 `await tools.toolbox({ action: "list" })` 查找收纳的工具。插件按会话筛选 SDK 中的工具，宿主负责生成声明和执行程序。宿主同时提供 `run_code` 和其他顶层入口时，插件只使用宿主明确列出的入口。
 
 ## 功能一览
 
@@ -41,13 +41,13 @@
 - **精细放行面板**：按插件、功能分类、工具分组或 Agent 预设调整放行范围，支持搜索、中文简介机翻、提示词占比估算、风险提醒与收纳建议。
 - **调用统计与推荐**：按轮次与会话统计真实调用，识别从未下发给模型的工具，并给出放行或收纳建议。
 - **自适应常驻调优（可选）**：按工作区读取最近 30 天的本地会话日志，7 天 / 30 天双窗口把近期高频工具自动加入常驻，并撤回长期不用的自动加项。默认关闭，默认只试运行。
-- **PTC 返回类型折叠（可选）**：`ptcSlim: dry|on` 可把 `tools:sdk` 的 `ToolOutputMap` 折叠成 `unknown` 映射类型，保留 `ToolArgsMap` 与调用签名。
+- **PTC 返回类型折叠（可选，DSH 0.3 旧版 SDK）**：`ptcSlim: dry|on` 可把 `tools:sdk` 的 `ToolOutputMap` 折叠成 `unknown` 映射类型，保留 `ToolArgsMap` 与调用签名。DSH 0.4 起宿主改为逐工具的精简声明（不再生成 `ToolOutputMap`），此选项自动不生效。
 - **本地输出压缩与回看**：精简测试、构建、Git、搜索等命令输出，支持 `&&` 链式与管道到 `head`、`tail`、`cat` 的命令，并可凭回看编号取回原文。
 - **工作区规则**：用 `projects` 和 `noDefer` 为不同项目目录设置独立规则，进入对应目录自动生效。
 - **运行时识别**：运行时自动放行 UI、图片和上下文压缩工具，后装的同类插件无需等待本插件更新也能生效。
 - **技能与操作卡片兼容**：保留原生 `skill` 与 `propose_action` 路径，以及 MCP 加载器、条件工具和宿主路由工具。
 - **DSH 原生延迟加载搭配**。保留 on-demand MCP 的 loader 和目录。默认收窄视图时，`toolbox` 也可调用宿主标记为延迟加载的普通工具。
-- **双模式兼容**：支持 DSH 0.2 / 0.3，原生模式和 PTC `run_code` 模式使用同一套按需工具。
+- **双模式兼容**：支持 DSH 0.2 / 0.3 / 0.4，原生模式和 PTC `run_code` 模式使用同一套按需工具。
 - **面板「关于」页**：集中展示插件简介、能力标签、常用链接与 QQ 交流群二维码。
 - **内置「破甲模式」预设**：可选的分层 persona 预设（默认 id `purge`），支持 `$DSH_HOME/prompt-inject.md` 运算符提示词文件、`complete: auto` 原生/PTC 自适应、DSH 官方工具/插件与本插件功能的完整兼容层、DSH 时间线（Timeline）任务树与子代理汇报适配、可选包安全探测，以及拒绝/半截回复后的自动重锚。
 
@@ -293,6 +293,8 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 
 ### PTC SDK 返回类型折叠（`ptcSlim`）
 
+DSH 0.4 起宿主的 `renderToolsSdk` 改为逐个工具输出精简签名（如 `=> Promise<unknown>`），不再生成 `ToolOutputMap` / `ToolArgsMap`，因此 `ptcSlim` 在 DSH 0.4 上自动保持原样（统计为 0），无需手动关闭；下面的折叠行为适用于 DSH 0.2 / 0.3 的旧版 SDK。
+
 默认 `off`。设为 `dry` 时只统计可折叠的字符数并显示在「输出压缩」页，不改写提示词；设为 `on` 时在 `system-prompt/assemble` 后把 `tools:sdk` 段落中生成的 `interface ToolOutputMap { ... }` 替换为 `type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };`，紧邻的 `type ToolName` 和 `tools` 声明仍成立。`ToolArgsMap`、参数说明和调用签名完整保留，运行时行为不变。
 
 只替换结构完整、可识别的生成块：内容截断、已经折叠、`complete` 独占的提示词段落或结构不符时原样跳过。折叠后模型读不到返回字段的类型，需要精确返回类型时保持关闭。
@@ -373,7 +375,7 @@ persona 由 `presets/purge/` 下四层基础层与自动适配层按顺序拼装
 
 main 层覆盖优先级：`purgePrompt` 配置 > `purgePromptFile` 文件 > 内置 `main.md`。`purgePromptFile` 默认是 `prompt-inject.md`，相对路径按 `DSH_HOME` 解析，因此从 [mmparko/dsh-purge](https://github.com/mmparko/dsh-purge) 沿用 `$DSH_HOME/prompt-inject.md` 的配置可直接生效；设为空字符串关闭文件读取，文件开头的 `#` 保留为正文。`purgePostPrompt` 在所有层之后追加运行时收尾。
 
-### DSH 0.3 兼容性
+### DSH 0.3 / 0.4 兼容性
 
 - `purgeComplete: auto`（默认）：原生组合保持 `complete: true`，persona 独占 system prompt；检测到 PTC 根注册表（`run_code`）时自动改为 `complete: false`，保留宿主 `tools:sdk` / `tools:ptc-only` 段，避免 PTC 模型看不到工具声明。也可显式设 `true` / `false`。
 - `purgePtc: true`：让破甲预设自己挂载 `tool-registry-ptc`，直接以 `run_code` + TypeScript SDK 形态运行；配合 `purgeComplete: auto` 时 persona 会与宿主段并存。
@@ -490,7 +492,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称
     compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
-    ptcSlim: off                  # off / dry / on：折叠 tools:sdk 的 ToolOutputMap 返回类型
+    ptcSlim: off                  # off / dry / on：折叠 DSH 0.3 旧版 tools:sdk 的 ToolOutputMap；DSH 0.4+ 自动不生效
     adaptive:                     # 可选：按本地会话日志自动常驻高频工具，默认关闭
       enabled: false
       dryRun: true
@@ -561,7 +563,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 
 ## 行为边界
 
-插件建立目录时临时解除自身的限制，按当前 Agent 读取仍受其他插件限制的工具集。已被宿主隐藏的工具不会因此重新开放。依赖参数的守卫和审批仍在实际调用时判断，目录中可见的工具也可能被拒绝。PTC 模式依赖宿主按可见范围生成 SDK；默认保留常驻工具的 `ToolOutputMap` 返回类型，可用 `ptcSlim` 选择 dry / on。
+插件建立目录时临时解除自身的限制，按当前 Agent 读取仍受其他插件限制的工具集。已被宿主隐藏的工具不会因此重新开放。依赖参数的守卫和审批仍在实际调用时判断，目录中可见的工具也可能被拒绝。PTC 模式依赖宿主按可见范围生成 SDK；DSH 0.3 默认保留常驻工具的 `ToolOutputMap` 返回类型，可用 `ptcSlim` 选择 dry / on（DSH 0.4+ 宿主自行渲染精简 SDK，无需折叠）。
 
 - **失败开放**：工具箱自身没注册成功时不收窄视图（否则 agent 会失去全部能力），下一步重试；
   连续失败 3 次后保持全开，不再打扰注册表。
@@ -601,14 +603,14 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
 - `compact/` 中的 `dsh-gokifu-compact` 保留自己的完整测试与审计脚本，在 `compact/` 目录运行 `node test/run.mjs`。两个插件共享的回看 footer 格式由 `lib/compression.js` 的 `recallFooter` 与 `compact/src/rooms/lazy-recall.mjs` 的解析器配合，根目录的 `tests/compact-cooperation.test.mjs` 钉住两端契约与缓存上限。
 - `bun run bench:agents` 用 200 个模拟工具、1/10/16 个 Agent 各跑 30 轮。`refresh` 记录注册表变更后的视图重建，`list` 记录首次生成目录，`repeat` 记录同一视图重复列出目录，`warm` 记录无变化的下一步。报告中位数和第 95 百分位（毫秒），并验证两次目录一致且各 Agent 的权限互相隔离。
 
-使用 Node.js 24 和 Bun。`npm install --no-package-lock --ignore-scripts` 默认安装 DSH 0.3 的测试依赖。
-集成脚本由 Node.js 执行。两代宿主都运行技能、工具发现和压缩测试，注册表测试专用于 DSH 0.3。
+使用 Node.js 24 和 Bun。`npm install --no-package-lock --ignore-scripts` 默认安装 DSH 0.4.0-rc.1 的测试依赖。
+集成脚本由 Node.js 执行。DSH 0.2 宿主运行技能、工具发现和压缩测试，DSH 0.3 / 0.4 还运行注册表、Bash 测试，以及 PTC 折叠检查（DSH 0.4 下验证自动 no-op）。
 
 ```bash
 bun test tests/                      # 工具、面板、归属和技能回归测试
 bun run test:cards                  # 使用官方组件验证技能与操作卡片协作
 bun run test:discovery              # 验证真实提示词、已收纳工具、权限变化及分发
-bun run test:registry               # DSH 0.3 原生和 PTC：注册表、原生 on-demand 加载、deferLoading 与同名替换
+bun run test:registry               # DSH 0.3 / 0.4 原生和 PTC：注册表、原生 on-demand 加载、deferLoading 与同名替换
 bun run test:compression            # 验证执行管线、原值、回看与会话隔离
 node scripts/measure-first-call.mjs # 40 工具模拟 profile 的 token 估算
 node scripts/bench-catalog.mjs      # 目录渲染耗时基准（信息输出，不做门禁）

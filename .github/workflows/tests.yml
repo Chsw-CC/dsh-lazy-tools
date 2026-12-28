@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4']
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.3', '0.3.0-rc.4', '0.4.0-rc.1']
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -46,7 +46,7 @@ jobs:
           bun-version: latest
 
       - name: Pin the host in the test checkout
-        if: matrix.dsh != '0.3.0-rc.4'
+        if: matrix.dsh != '0.4.0-rc.1'
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
@@ -59,12 +59,15 @@ jobs:
             deps['@deepseek-ai/cordis'] = '4.1.0'
             delete deps['@deepseek-ai/dsh-tool-registry-native']
             delete deps['@deepseek-ai/dsh-tool-registry-ptc']
+          } else if (version.startsWith('0.3.')) {
+            deps['@deepseek-ai/cordis'] = '~4.2.1'
+            deps['@deepseek-ai/cordis-plugin-loader'] = '~1.2.1'
           }
-          if (version !== '0.3.0-rc.3') {
+          if (version !== '0.3.0-rc.3' && version !== '0.3.0-rc.4') {
             delete deps['@deepseek-ai/cordis-plugin-loader']
             for (const key of ['agent-preset', 'agent-preset-registry', 'compaction', 'compaction-basic', 'llm']) delete deps['@deepseek-ai/dsh-' + key]
           }
-          delete deps['@deepseek-ai/dsh-tool-bash']
+          if (version !== '0.3.0-rc.4') delete deps['@deepseek-ai/dsh-tool-bash']
           for (const key of Object.keys(deps)) if (key.startsWith('@deepseek-ai/dsh-')) deps[key] = version
           fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2))
           JS
@@ -88,11 +91,11 @@ jobs:
         run: bun run test:discovery
 
       - name: DSH Native and PTC registry integration
-        if: startsWith(matrix.dsh, '0.3.')
+        if: startsWith(matrix.dsh, '0.3.') || startsWith(matrix.dsh, '0.4.')
         run: bun run test:registry
 
       - name: DSH PTC SDK output type folding
-        if: matrix.dsh == '0.3.0-rc.4'
+        if: matrix.dsh == '0.3.0-rc.4' || matrix.dsh == '0.4.0-rc.1'
         run: bun run test:ptc-slim
 
       - name: DSH output compression and recall
@@ -102,11 +105,11 @@ jobs:
         run: bun run test:cards
 
       - name: Check Bash schema, replay and recall
-        if: matrix.dsh == '0.3.0-rc.4'
+        if: matrix.dsh == '0.3.0-rc.4' || matrix.dsh == '0.4.0-rc.1'
         run: node scripts/check-bash.mjs
 
       - name: Verify bundled Kifu from the packed artifact
-        if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4'
+        if: matrix.dsh == '0.3.0-rc.3' || matrix.dsh == '0.3.0-rc.4' || matrix.dsh == '0.4.0-rc.1'
         run: |
           mkdir -p .verify
           tar -xzf "$(npm pack --silent --ignore-scripts)" -C .verify

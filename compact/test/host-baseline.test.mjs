@@ -57,7 +57,7 @@ const DSH_PEERS = [
 
 export const tests = {};
 
-tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.3（含最新 rc.3），两代实测版本都进得来"] = (t) => {
+tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.3 / 0.4（含 0.4.0-rc.1），各代实测版本都进得来"] = (t) => {
   t.eq(PKG.engines?.dsh, HOST_RANGE, "engines.dsh 必须是显式 union（预发布不能用 caret 跨界）");
   for (const name of DSH_PEERS) {
     t.eq(PKG.peerDependencies?.[name], HOST_RANGE, `${name} 必须与 engines.dsh 同一条接纳面`);
@@ -65,7 +65,7 @@ tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.
   t.eq(
     PKG.peerDependencies?.["@deepseek-ai/schemastery"],
     "^3.18.4 || ^3.20.0",
-    "0.2 带 ~3.18.4、0.3 带 ~3.20.0，两边都要能解析",
+    "0.2 带 ~3.18.4、0.3 带 ~3.20.0、0.4 带 ~3.21.0，各代都要能解析",
   );
 
   // 真判断，不是字面量比对：维护者当前跑的宿主与本次适配目标都必须满足。
@@ -74,21 +74,23 @@ tests["H1 宿主接纳面：engines.dsh 与 4 条 dsh peer 同时覆盖 0.2 / 0.
   t.eq(satisfies("0.3.0-rc.1", HOST_RANGE), true, "上一版适配目标继续保持兼容");
   t.eq(satisfies("0.3.0-rc.3", HOST_RANGE), true, "本次最新版适配目标（0.3.0-rc.3）");
   t.eq(satisfies("0.3.0", HOST_RANGE), true, "0.3 正式版要在窗口内");
+  t.eq(satisfies("0.4.0-alpha.1", HOST_RANGE), true, "0.4 最低支持 alpha.1");
+  t.eq(satisfies("0.4.0-rc.1", HOST_RANGE), true, "本次最新适配目标（0.4.0-rc.1）");
+  t.eq(satisfies("0.4.0", HOST_RANGE), true, "0.4 正式版要在窗口内");
   t.eq(satisfies("0.1.9", HOST_RANGE), false, "0.1 线不支持");
-  t.eq(satisfies("0.4.0-alpha.1", HOST_RANGE), true, "0.4.0-alpha.1 冒烟通过，必须接纳");
-  t.eq(satisfies("0.4.0", HOST_RANGE), true, "0.4 正式版在窗口内");
-  t.eq(satisfies("0.5.0", HOST_RANGE), false, "0.5 线未验证，不许静默接纳");
+  t.eq(satisfies("0.5.0-rc.1", HOST_RANGE), false, "0.5 预发布不许静默接纳");
+  t.eq(satisfies("0.5.0", HOST_RANGE), false, "未验证的 0.5 线不许静默接纳");
 
   // 两种语义都要过：宿主闸用 includePrerelease，别的工具用默认语义。
   // 只过前者 = 装得上但声明面有洞（C707 就是被维护者的实测挑出这一处）。
-  for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.2.1"]) {
+  for (const v of ["0.2.2-rc.2", "0.2.2-rc.0", "0.2.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.2.1", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0"]) {
     t.eq(satisfies(v, HOST_RANGE, { includePrerelease: false }), true, `${v} 在标准 semver 下也必须满足（缺 core 相同的比较子会判 false）`);
   }
-  t.eq(satisfies("0.4.0-alpha.1", HOST_RANGE, { includePrerelease: false }), true, "标准语义下 0.4.0-alpha.1 也须满足");
-  t.eq(satisfies("0.5.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.5 线同样不许进");
+  t.eq(satisfies("0.5.0-rc.1", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.5 预发布不许进");
+  t.eq(satisfies("0.5.0", HOST_RANGE, { includePrerelease: false }), false, "标准语义下 0.5 线不许进");
 
   // 用安装校验器的完整清单判据逐版本过闸（不只是字符串 satisfies）：rc.3 与 rc.1 都应零问题、零 pre-release 警告。
-  for (const host of ["0.2.2-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.4.0-alpha.1"]) {
+  for (const host of ["0.2.2-rc.2", "0.3.0-rc.1", "0.3.0-rc.3", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0"]) {
     const verdict = evaluateManifest(PKG, { hostVersion: host });
     t.eq(verdict.ok, true, `${host} 完整清单过闸：${JSON.stringify(verdict)}`);
     t.eq(verdict.metadataWarnings ?? [], [], `${host} 在严格语义下也零警告`);
@@ -138,6 +140,10 @@ tests["H2 注入面跟随父类：子类照抄 BasicCompactionEngine.inject，�
   const V3 = ["llm", "tokenMeter", "sessions", "sessionProjections"];
   t.eq(derive(V2), V2, "0.2：不多要一个永远不来的服务");
   t.eq(derive(V3), V3, "0.3：不丢 sessionProjections");
+  t.ok(
+    /function pickBase\(config\)\s*\{[\s\S]*?BasicCompactionEngine\.Config\?\.dict/.test(ENGINE),
+    "0.4：pickBase 必须按宿主 Config schema 过滤，不能把已移除的 compactionRetries 传给父类",
+  );
 };
 
 tests["H3 补丁快照：cordis.patch.yml 与 0.3.0-rc.3 四个被接管 preset 一致（0.2 工具行 / 已删配置键一个不剩）"] = (t) => {

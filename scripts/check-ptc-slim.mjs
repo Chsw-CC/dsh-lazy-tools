@@ -40,16 +40,27 @@ const tools = [
 ]
 
 const sdk = renderToolsSdk(tools)
+const hasOutputMap = sdk.includes('interface ToolOutputMap {')
 const folded = foldToolOutputMap(sdk)
-assert.equal(folded.changed, true)
-assert.ok(folded.savedChars > 0)
-assert.equal(folded.text.includes('interface ToolOutputMap'), false)
-assert.equal(folded.text.includes('type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };'), true)
-assert.equal(folded.text.includes('interface ToolArgsMap {'), true)
-assert.equal(folded.text.includes('declare class Image {'), true)
-assert.equal(folded.text.includes('type ToolName = keyof ToolOutputMap'), true)
-assert.equal(folded.text.startsWith(sdk.slice(0, sdk.indexOf('interface ToolOutputMap'))), true)
-assert.equal(foldToolOutputMap(folded.text).changed, false)
+if (hasOutputMap) {
+  assert.equal(folded.changed, true)
+  assert.ok(folded.savedChars > 0)
+  assert.equal(folded.text.includes('interface ToolOutputMap'), false)
+  assert.equal(folded.text.includes('type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };'), true)
+  assert.equal(folded.text.includes('interface ToolArgsMap {'), true)
+  assert.equal(folded.text.includes('declare class Image {'), true)
+  assert.equal(folded.text.includes('type ToolName = keyof ToolOutputMap'), true)
+  assert.equal(folded.text.startsWith(sdk.slice(0, sdk.indexOf('interface ToolOutputMap'))), true)
+  assert.equal(foldToolOutputMap(folded.text).changed, false)
+} else {
+  // DSH 0.4+ renders concise per-tool signatures (Promise<unknown> etc.) and no
+  // ToolOutputMap interface, so folding must be a safe no-op.
+  assert.equal(folded.changed, false)
+  assert.equal(folded.text, sdk)
+  assert.equal(folded.beforeChars, sdk.length)
+  assert.equal(folded.afterChars, sdk.length)
+  assert.equal(folded.savedChars, 0)
+}
 
 async function boot(mode) {
   const ctx = new Context()
@@ -70,7 +81,7 @@ const dry = await boot('dry')
 const off = await boot('off')
 try {
   const text = async ctx => (await ctx.systemPrompt.assemble({})).sections.find(row => row.name === 'tools:sdk')?.text ?? ''
-  assert.equal(await text(on), folded.text)
+  assert.equal(await text(on), hasOutputMap ? folded.text : sdk)
   assert.equal(await text(dry), sdk)
   assert.equal(await text(off), sdk)
 } finally {
@@ -91,4 +102,6 @@ try {
   await complete.fiber.dispose()
 }
 
-console.log(`Verified PTC tools:sdk folding through the host waterfall: ${sdk.length} -> ${folded.text.length} chars; dry/off unchanged; complete persona untouched.`)
+console.log(hasOutputMap
+  ? `Verified PTC tools:sdk folding through the host waterfall: ${sdk.length} -> ${folded.text.length} chars; dry/off unchanged; complete persona untouched.`
+  : `DSH renders compact tools:sdk without ToolOutputMap; ptcSlim is a safe no-op (${sdk.length} chars), dry/off/on unchanged; complete persona untouched.`)
