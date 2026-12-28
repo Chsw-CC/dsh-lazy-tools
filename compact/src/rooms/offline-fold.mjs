@@ -2474,6 +2474,13 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：从 result 读取已折消息序号——上一轮误读
       //   只在 gather 作用域声明的 coveredSeqs，额外槽条目有效时抛 ReferenceError 中止写回（引擎
       //   零产出、原欠账保留，是 arch1/arch3「写回分支抛错」的根因）。runOfflineFold 已返回该字段。
+      // ★ CodeRabbit Round 65 (major 3, question resolved): BOTH supported producers supply the
+      //   TOP-LEVEL result.coveredSeqs with the actually-sent members - the engine's
+      //   runOfflineFold (offline-fold.mjs ~1890: coveredSeqs.push(...seqs) per chunk) and
+      //   scripts/archive-fold.mjs (its applyOfflineFoldToGraph call passes `coveredSeqs: seqs`,
+      //   the same member list, pinned by the static source-contract assertion in
+      //   test/pending-seq-evidence.test.mjs "Round 64 major 2"). A missing field degrades to []
+      //   here only for a hypothetical third producer that never existed.
       const coveredSeqs = Array.isArray(result?.coveredSeqs) ? result.coveredSeqs : [];
       const tail = closeout.offlineUncoveredTail;
       const tailFrom = Number(tail?.from ?? tail?.start);

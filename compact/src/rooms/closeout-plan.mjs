@@ -182,6 +182,12 @@ export function closeoutTargets(debt, closeout) {
     // ★ CodeRabbit Round 62 (major 4): union pendingSeqs across merged targets - evidence from
     //   either side must survive the merge or an unrelated commit drops the front protection.
     {
+      // ★ CodeRabbit Round 65 (major 2): capture prev's member state BEFORE overwriting
+      //   prev.pendingSeqs with the union - reading it after the write made prevHasMembers
+      //   always true when only `range` carried members, silently skipping the
+      //   pendingIncomplete marker for exactly the legacy+members merge the flag exists for
+      //   (head [10,20]x11 no members + tail [20,40]x2 pending [20,40] must stay incomplete).
+      const prevHasMembers = Array.isArray(prev.pendingSeqs) && prev.pendingSeqs.length > 0;
       const mergedPending = unionPendingSeqs(prev.pendingSeqs, range.pendingSeqs);
       if (mergedPending) prev.pendingSeqs = mergedPending;
       // ★ CodeRabbit Round 63 (major 3): incompleteness is a property of the member set - the
@@ -192,7 +198,6 @@ export function closeoutTargets(debt, closeout) {
       //   whole balance from the partial union and delete the other side's unexecuted
       //   responsibility (head [10,20]x2 pending [10,20] + tail [20,40]x21 no members -> merged
       //   [10,40]x22 with members [10,20] must stay incomplete).
-      const prevHasMembers = Array.isArray(prev.pendingSeqs) && prev.pendingSeqs.length > 0;
       const rangeHasMembers = Array.isArray(range?.pendingSeqs) && range.pendingSeqs.length > 0;
       const mixedMemberEvidence = mergedPending !== null && prevHasMembers !== rangeHasMembers;
       if (prev.pendingIncomplete === true || range?.pendingIncomplete === true || mixedMemberEvidence) prev.pendingIncomplete = true;
@@ -1172,6 +1177,14 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           };
           let cursor = gFrom;
           let seenTruncated = false;
+          // ★ CodeRabbit Round 65 (major 1): the truncated-chunk contiguity jump assumes the
+          //   skipped span holds no uncommitted normal members. With COMPLETE member evidence the
+          //   skippedMembers clamp below catches any listed member; with INCOMPLETE evidence
+          //   (pendingIncomplete) unlisted members can hide in the skipped span, so the jump is
+          //   unsafe and the cursor must stop at the first non-contiguous overlap like the
+          //   non-truncated path does (gap [10,100]x4 pending [10] incomplete, commits
+          //   [10,10]x1 truncated + [60,60]x1 - unlisted message 20 must keep its normal slot).
+          const jumpAllowed = gap.pendingIncomplete !== true;
           for (const r of overlaps) {
             if (r.end < cursor) continue;
             if (r.truncated) seenTruncated = true;
@@ -1179,7 +1192,7 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
             //   不连续也已完整提交（截断段坐标由 redo 承载、其后完整段已落盘），必须从普通
             //   缺口排除，否则下一轮按仍含该段的坐标范围重折已提交段。未遇截断段时保持连续
             //   性——孤立中段不推进游标（前部未覆盖证据不变）。
-            if (r.start > cursor && !seenTruncated) break;
+            if (r.start > cursor && (!seenTruncated || !jumpAllowed)) break;
             cursor = r.end + 1;
           }
           // ★ CodeRabbit Round 63 (major 1): the truncated-chunk skip must not jump the cursor

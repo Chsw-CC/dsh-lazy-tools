@@ -215,3 +215,37 @@ tests["Round 64 major 3：toJSON/fromJSON 往返保留 pendingSeqs/pendingIncomp
   t.eq(redo.foldedSeqs, [5], "redo foldedSeqs 保留");
   t.eq(redo.membersUnconfirmed, true, "redo membersUnconfirmed 保留");
 };
+
+tests["Round 65 major 1：不完整证据禁止截断跳段（未列出成员保留在普通区间）"] = (t) => {
+  // 缺口 [10,100]x4 仅列出成员 10（pendingIncomplete），真实待折 10/20/60/100。
+  // 截断段 [10,10] + 完整段 [60,60]：jumpAllowed=false ⇒ 游标停在 11，不得跳到 61。
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 4, pendingSeqs: [10], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 2, chunks: 2,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "不完整证据下缺口不得被删");
+  t.eq(head.from, 11, "游标不得越过未列出成员可能所在的跨度（保持 11 而非 61）");
+  t.eq(head.events, 2, "余额走旧计划扣减（4-1-1=2）");
+};
+
+tests["Round 65 major 2：仅 range 带成员的合并在写入前取 prevHasMembers"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 20, events: 11 },
+      offlineUncoveredTail: { from: 20, end: 40, events: 2, pendingSeqs: [20, 40] },
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.eq(merged.pendingSeqs, [20, 40], "合并保留 range 侧成员");
+  t.eq(merged.pendingIncomplete, true, "prev 侧 11 条余额无成员证据 ⇒ 必须标记不完整");
+};
