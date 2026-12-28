@@ -44,6 +44,12 @@ export interface Config {
   /** Exclusions override inclusion. A trailing * matches names by prefix. */
   compressionExclude?: string[]
   /**
+   * Include the Windows `pwsh` tool in the built-in CLI adapters (default false).
+   * Only a single plain command whose output matches an existing formatter is
+   * compressed; PowerShell syntax is always left untouched.
+   */
+  compressionPwsh?: boolean
+  /**
    * Fold `tools:sdk`'s generated `ToolOutputMap` to an `unknown` mapped type
    * while keeping tool arguments and call signatures (default "off").
    * `dry` counts potential savings in the panel without rewriting the prompt.

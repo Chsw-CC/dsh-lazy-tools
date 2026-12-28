@@ -277,6 +277,8 @@ DSH 0.3 的 `dsh-action-cards` 不再自带 `propose_action`。插件为已注�
 
 默认包含 `bash`、`ops_bash`、`shell`、`run_terminal_command`、`git_status`、`git_log`、`git_diff`、`run_tests`、`pytest` 和 `eslint`。填写包含列表会替换这组默认值。对于额外指定的纯文本工具，只处理已知的通过行和进度行。排除列表优先，可使用 `git_*` 这样的前缀规则。
 
+`compressionPwsh: true`（默认 `false`）把 Windows 的 `pwsh` 工具加入这组默认值。pwsh 只接受单条纯命令：含 PowerShell 变量、子表达式、脚本块、管道、重定向、多行或结构化参数（`--json`、`--format` 等）的输入一律跳过，识别出的输出也只限上表中的 Git、测试、构建与静态检查形态。在面板包含列表里手动加入 `pwsh` 同样适用这套保守分类。pwsh 在工具面板中与 bash 一样归入「代码」分类。
+
 DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `value`、退出码和附加上下文都保持原样。直接调用和工具箱转发都只在最终展示时压缩。
 
 `run_code` 中多次调用 `inspect()` 时，插件会逐段核对原文。只有完整匹配子工具最终输出、达到字符下限且预计节省至少 20% 的段落才会压缩。每段单独计数并附带回看编号，其他文字原样保留。只打印摘要、截取片段或把说明和结果拼成一个字符串时，该段会跳过。
@@ -490,6 +492,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称
     compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
+    compressionPwsh: false        # true 时把 pwsh 纳入默认压缩范围；仅单条纯命令
     ptcSlim: off                  # off / dry / on：折叠 tools:sdk 的 ToolOutputMap 返回类型
     adaptive:                     # 可选：按本地会话日志自动常驻高频工具，默认关闭
       enabled: false

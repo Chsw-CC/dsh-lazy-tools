@@ -11,7 +11,7 @@ const accepted = { kind: 'accept', additionalContexts: [{ role: 'user', content:
 const ticket = text => text.match(/query:"([a-f\d]{24})"/)?.[1]
 function fixture(config, saved) {
   const agent = { session: { id: 's1' } }
-  const scope = new Map(['bash', 'ops_bash', 'toolbox', 'run_tests', 'weather', 'read', 'ui_render', 'build_log'].map(name => [name, { name }]))
+  const scope = new Map(['bash', 'pwsh', 'ops_bash', 'toolbox', 'run_tests', 'weather', 'read', 'ui_render', 'build_log'].map(name => [name, { name }]))
   const policy = createCompression({ toolName: 'toolbox', config, saved,
     resolve: name => scope.get(name), protectedTool: name => name === 'ui_render' })
   const exec = (name = 'bash', extra) => ({ name, agent, token: Symbol('dispatch'), arguments: { command: 'bun test' }, ...extra })
@@ -49,6 +49,47 @@ test('command classification respects structured modes, chained output and unkno
     'git log | head | wc -l', 'git log --format=%H | head']) {
     assert.equal(outputKind('bash', { command }), undefined, command)
   }
+})
+
+test('pwsh classifies only plain single commands into the known formatters', () => {
+  for (const [command, kind] of [
+    ['git status', 'status'], ['git log -12', 'log'], ['git -C "C:\\repo path" diff', 'diff'],
+    ['  bun test tests/  ', 'tests'], ['npm test', 'tests'], ['cargo test', 'tests'],
+    ['go test ./...', 'tests'], ['pnpm run lint', 'lint'], ['npm run build', 'build'],
+    ['rg hello src', 'matches'], ['git grep test', 'matches'],
+  ]) assert.equal(outputKind('pwsh', { command }), kind, command)
+  for (const command of [
+    '', 'Get-ChildItem', 'Select-String foo src', 'git log | Select-Object -First 20',
+    'git log | head -n 40', 'cd lib && git log -5', 'Set-Location lib; git status',
+    '$env:CI=1; bun test', 'bun test > out.txt', 'git diff $(echo arg)',
+    'npm test &', 'npm test\ngit status', 'git log --format=%H', 'rg --json foo',
+    'Get-Content a.txt | ForEach-Object { $_ }', '@("a","b")',
+  ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
+})
+
+test('pwsh stays out of the built-ins by default and compresses plain commands when opted in', async () => {
+  const off = fixture({})
+  assert.equal(off.policy.snapshot().builtins.includes('pwsh'), false)
+  assert.equal((await off.emit(off.exec('pwsh', { arguments: { command: 'bun test tests/' } }), result(tests))).decision, accepted)
+  off.policy.dispose()
+  const manual = fixture({}, { enabled: true, minChars: 256, include: ['pwsh'], exclude: [] })
+  assert.match((await manual.emit(manual.exec('pwsh', { arguments: { command: 'bun test tests/' } }), result(tests))).text,
+    /\[90 passing test lines collapsed\]/)
+  manual.policy.dispose()
+  const on = fixture({ compressionPwsh: true })
+  assert.equal(on.policy.snapshot().builtins.includes('pwsh'), true)
+  const out = await on.emit(on.exec('pwsh', { arguments: { command: 'bun test tests/' } }), result(tests))
+  assert.match(out.text, /\[90 passing test lines collapsed\]/)
+  const id = ticket(out.text)
+  assert.ok(id)
+  assert.equal(on.policy.recall(on.exec('pwsh'), id).text, tests)
+  assert.equal(on.policy.snapshot().rows[0].tool, 'pwsh')
+  on.policy.dispose()
+  const structured = { isError: false, content: [{ type: 'text', text: tests }], value: { exitCode: 0, stdout: { text: tests } } }
+  const withExit = fixture({ compressionPwsh: true })
+  assert.match((await withExit.emit(withExit.exec('pwsh', { arguments: { command: 'bun test tests/' } }), structured)).text,
+    /\[90 passing test lines collapsed\]/)
+  withExit.policy.dispose()
 })
 
 test('test runners collapse passes only and retain failures, locations, warnings and exits', () => {
