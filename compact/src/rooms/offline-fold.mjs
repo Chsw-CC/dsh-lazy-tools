@@ -2532,7 +2532,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           const sync = pendingSync(lo, hi);
           if (sync.pendingSeqs !== undefined) kept.push({ ...shape, ...sync });
           else {
-            const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = shape;
+            // ★ CodeRabbit Round 70 (major 1): drop the empty pendingSeqs but KEEP
+            //   pendingIncomplete - unknown members can remain after every listed one is
+            //   covered (the cursor>eEnd rebuild above shares this helper).
+            const { pendingSeqs: _dropSeqs, ...rest } = shape;
             kept.push(rest);
           }
         };

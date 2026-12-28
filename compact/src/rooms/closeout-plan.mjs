@@ -105,6 +105,11 @@ export function closeoutTargets(debt, closeout) {
         if (gap.pendingIncomplete === true) range.pendingIncomplete = true;
       }
     }
+    // ★ CodeRabbit Round 70 (major 1): the incompleteness flag is a property of the BALANCE
+    //   evidence, not of the member list - after the listed members are all covered the list
+    //   empties while the flag must survive (unknown members can remain), so targets carry it
+    //   even without pendingSeqs.
+    if (gap.pendingIncomplete === true) range.pendingIncomplete = true;
       // 仅在承担纯手动重做责任时附加 pureRedo:true；普通/合并缺口不带该字段，目标形状保持不变。
       if (pureRedo === true) range.pureRedo = true;
       // ★ CodeRabbit 第四十五轮（major 1）：redo 目标携带实发序号 seqs——引擎把采集限制到真实成员，
@@ -787,7 +792,12 @@ export function advanceGap(next, key, covered, complete) {
       cursor = chunk.end + 1;
       prefixStarted = true;
       touched = true;
-      if (cursor > end || (events <= 0 && remainingPending(cursor, end).length === 0)) {
+      // ★ CodeRabbit Round 70 (major 2): a zero planned balance with EMPTY remaining members
+      //   still does not prove settlement under INCOMPLETE evidence - the listed members cannot
+      //   vouch for the unlisted span (gap [10,100]x3 pending [10] incomplete, chunk [10,30]x3
+      //   reaches events 0 while [31,100] has no coverage evidence). Full-coordinate coverage
+      //   (cursor > end) stays a valid settlement for all evidence kinds.
+      if (cursor > end || (events <= 0 && gap.pendingIncomplete !== true && remainingPending(cursor, end).length === 0)) {
         delete next[key];
         return;
       }
@@ -800,7 +810,7 @@ export function advanceGap(next, key, covered, complete) {
       events -= Math.max(0, backEvents);
       end = chunk.start - 1;
       touched = true;
-      if ((events <= 0 && remainingPending(cursor, end).length === 0) || end < cursor) {
+      if ((events <= 0 && gap.pendingIncomplete !== true && remainingPending(cursor, end).length === 0) || end < cursor) {
         delete next[key];
         return;
       }
@@ -811,19 +821,23 @@ export function advanceGap(next, key, covered, complete) {
     //   evidence still shows uncovered coords - planned node counts can reach 0 while real
     //   pending messages remain (gap [10,100]x3 pending [10,50,100], chunks [10,20]x2 +
     //   [30,30]x1 -> events 0 but messages 50/100 uncovered).
-    if ((events <= 0 && remainingPending(cursor, end).length === 0) || cursor > end) delete next[key];
+    if ((events <= 0 && gap.pendingIncomplete !== true && remainingPending(cursor, end).length === 0) || cursor > end) delete next[key];
     else {
       const left = remainingPending(cursor, end);
       if (left.length > 0) {
         next[key] = { ...gap, from: cursor, end, events: settlePending(cursor, end, events), resuming: true,
           pendingSeqs: [...new Set(left)].sort((a, b) => a - b) };
       } else {
-        // ★ CodeRabbit Round 68 (minor 2): an EMPTY remaining-member set must DROP the stale
-        //   pendingSeqs/pendingIncomplete fields - spreading {} over {...gap} keeps a covered
-        //   member "to process" forever while folded evidence simultaneously excludes it.
-        //   Empty list falls back to legacy count semantics, per the Round 67 contract.
-        const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = gap;
-        next[key] = { ...rest, from: cursor, end, events: settlePending(cursor, end, events), resuming: true };
+        // ★ CodeRabbit Round 68 (minor 2) + Round 70 (major 1): an EMPTY remaining-member set
+        //   must DROP the stale pendingSeqs - spreading {} over {...gap} keeps a covered member
+        //   "to process" forever while folded evidence simultaneously excludes it. But KEEP
+        //   pendingIncomplete: the flag means "the listed members do not vouch for the whole
+        //   balance" - unknown members can remain after every listed one is covered, and losing
+        //   the flag would re-enable the resuming jumps the flag exists to ban.
+        const { pendingSeqs: _dropSeqs, ...rest } = gap;
+        next[key] = { ...rest, from: cursor, end,
+          events: gap.pendingIncomplete === true ? Math.max(1, events) : settlePending(cursor, end, events),
+          resuming: true };
       }
     }
   }
@@ -1257,7 +1271,9 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           const writeShape = (lo) => {
             const w = pendingWrite(lo);
             if (w.pendingSeqs !== undefined) return { ...gap, ...w };
-            const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = gap;
+            // ★ CodeRabbit Round 70 (major 1): drop the empty pendingSeqs but KEEP
+            //   pendingIncomplete - unknown members can remain after every listed one is covered.
+            const { pendingSeqs: _dropSeqs, ...rest } = gap;
             return rest;
           };
           if (cursor > gFrom && cursor <= gEnd) writeBack({ ...writeShape(cursor), from: cursor, events: newEvents, resuming: true });

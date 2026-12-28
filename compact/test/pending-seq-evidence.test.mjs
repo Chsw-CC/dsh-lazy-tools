@@ -343,7 +343,8 @@ tests["Round 68 major 1：零计划余额不清除仍有剩余成员的缺口（
 
 tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（收窄路径）"] = (t) => {
   // 不完整证据 + 全部已列成员被覆盖 + 计划余额 0 ⇒ 缺口按最小未验证余额保留，
-  // 但旧 pendingSeqs/pendingIncomplete 必须丢弃（不能带着已覆盖成员永远保槽）。
+  // 旧 pendingSeqs 丢弃（不能带着已覆盖成员永远保槽）；Round 70 major 1：未列出成员
+  // 仍可能存在 ⇒ pendingIncomplete 必须保留（否则下一轮 resuming 跳跃绕过跳跃禁令）。
   const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10], pendingIncomplete: true } };
   const out = applyCloseoutOutcome(base, {
     tier: "chunked", folded: 3, chunks: 3,
@@ -357,7 +358,7 @@ tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（收
   t.ok(head !== undefined, "不完整证据 + 计划余额 0 ⇒ 保留最小未验证余额");
   t.ok(head.events >= 1, "余额下限 1");
   t.eq(head.pendingSeqs, undefined, "空成员集合丢弃旧 pendingSeqs（回退旧计数语义）");
-  t.eq(head.pendingIncomplete, undefined, "空成员集合丢弃不完整标记");
+  t.eq(head.pendingIncomplete, true, "Round 70 major 1：空成员集合保留不完整标记");
 };
 
 tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（额外槽写回）"] = async (t) => {
@@ -374,6 +375,34 @@ tests["Round 68 minor 2：成员集合清空时显式移除旧 pendingSeqs（额
   t.ok(e !== undefined, "余额 2 > 0 ⇒ 条目保留");
   t.eq(e.events, 2, "余额按新折入数扣减");
   t.eq(e.pendingSeqs, undefined, "空成员集合丢弃旧 pendingSeqs");
-  t.eq(e.pendingIncomplete, undefined, "空成员集合丢弃不完整标记");
+  t.eq(e.pendingIncomplete, true, "Round 70 major 1：空成员集合保留不完整标记");
   t.eq(e.foldedSeqs?.includes(50), true, "排除证据记录 50");
+};
+
+tests["Round 70 major 2：不完整证据零计划余额不删缺口（保留未核实余额）"] = (t) => {
+  // 缺口 [10,100]x3 成员 [10]（不完整证据）。计划段 [10,30]x3 扣到 0、已知成员全被覆盖：
+  // 修复前 events<=0 且 remainingPending 空 ⇒ 整条缺口被删，[31,100] 未核实余额丢失。
+  const next = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10], pendingIncomplete: true } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 10, end: 30, events: 3 }], false);
+  const head = next.offlineUncoveredHead;
+  t.ok(head !== undefined, "不完整证据 + 计划余额 0 ⇒ 保留缺口");
+  t.ok(head.events >= 1, "未核实余额下限 1");
+  t.eq(head.pendingIncomplete, true, "不完整标记保留");
+  t.eq(head.pendingSeqs, undefined, "空成员集删 pendingSeqs");
+  // 下一轮：标记在场 ⇒ resuming 跳跃被禁（未列出成员 30/90 必须保留责任）。
+  advanceGap(next, "offlineUncoveredHead", [{ start: 60, end: 70, events: 2 }], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "跳跃被禁 ⇒ 缺口保留");
+  t.eq(next.offlineUncoveredHead.from, 31, "游标不得跳到 71");
+};
+
+tests["Round 70 major 1：无成员列表的不完整标记全链传播"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: { partial: true, offlineUncoveredHead: { from: 10, end: 100, events: 2, pendingIncomplete: true } },
+  };
+  const debt = debtOfGraph(g);
+  t.eq(debt.gap?.pendingIncomplete, true, "debtOfGraph 无成员也传标记");
+  const plan = closeoutTargets(debt, g.closeout);
+  t.eq(plan.targets[0]?.pendingIncomplete, true, "closeoutTargets 无成员也传标记");
 };

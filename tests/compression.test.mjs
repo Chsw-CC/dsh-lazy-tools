@@ -73,15 +73,22 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     // ★ CodeRabbit Round 69 (minor): quote SPLICING inside a token assembles the flag
     //   (--word'-diff=plain' becomes --word-diff=plain) - conservatively unclassifiable.
     "git diff --word'-diff=plain'",
+    // ★ CodeRabbit Round 70 (minor): Git accepts unambiguous long-option ABBREVIATIONS -
+    //   --color-word=. enables --color-words, so a proper prefix of a structured flag is
+    //   conservatively unclassifiable.
+    'git diff --color-word=.', 'git log --for=medium',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 
 test('bash also refuses mid-token quote splicing that can assemble structured flags', () => {
   for (const command of [
     "git diff --word'-diff=plain'",
+    'git diff --color-word=.',
   ]) assert.equal(outputKind('bash', { command }), undefined, command)
   // A quote that OPENS a token stays supported.
   assert.equal(outputKind('bash', { command: 'git -C "C:/repo path" diff' }), 'diff')
+  // Exact non-flag long options and unrelated prefixes stay classifiable.
+  assert.equal(outputKind('bash', { command: 'git diff --stat' }), 'diff')
 })
 
 test('pwsh stays out of the built-ins by default and compresses plain commands when opted in', async () => {

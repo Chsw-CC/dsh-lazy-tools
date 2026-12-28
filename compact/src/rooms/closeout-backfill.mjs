@@ -257,7 +257,11 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
   //   onto debt.gap the same way, or closeoutTargets can never pass the front evidence on.
   const gapPending = gapFoldedSource && Array.isArray(gapFoldedSource.pendingSeqs) && gapFoldedSource.pendingSeqs.length > 0
     ? [...new Set(gapFoldedSource.pendingSeqs.map(Number).filter(Number.isFinite))].sort((a, b) => a - b) : null;
-  const gapPendingIncomplete = gapPending !== null && gapFoldedSource?.pendingIncomplete === true;
+  // ★ CodeRabbit Round 70 (major 1): the incompleteness flag is a property of the BALANCE
+  //   evidence, not of the member list - after the listed members are all covered the list
+  //   empties while the flag must survive (unknown members can remain), so debt.gap carries
+  //   it even without pendingSeqs.
+  const gapPendingIncomplete = gapFoldedSource?.pendingIncomplete === true;
   const estTokens = tokensPerEvent === null ? null : Math.round((tail + gapEvents + redoEvents) * tokensPerEvent);
   /* ★ C649：**「有洞」不等于「只看洞」**。老写法是
    *     `due = 有洞 ? 洞 ≥ 阈值 : 未结清 && 尾巴 ≥ 阈值`
@@ -294,7 +298,7 @@ export function debtOfGraph(graph, { minEvents = DEFAULT_MIN_EVENTS, ignoreRedo 
     //   旧记录只有 `from + events`，而 `events` 是条数不是跨度 ⇒ 由它推坐标会把 seq 漏在窗外。
     //   新记录带 `end`（也认早期写法的 `to`）；老记录没有时保持原样（下游回退到 from+events-1）。
     ...(extraOnly ? { extraGapOnly: true, gapSource: "extra", extraGapRange: { from: extraGapMinFrom, end: extraGapMaxEnd, events: extraGapEvents } } : {}),
-    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}), ...(gapPending ? { pendingSeqs: gapPending, ...(gapPendingIncomplete ? { pendingIncomplete: true } : {}) } : {}) } } : {}),
+    ...(hasGap ? { gap: { from: gapStart, events: gapRangeEvents, ...(Number.isFinite(gapEnd) ? { end: gapEnd } : {}), ...(gapFolded ? { foldedSeqs: gapFolded } : {}), ...(gapPending ? { pendingSeqs: gapPending } : {}), ...(gapPendingIncomplete ? { pendingIncomplete: true } : {}) } } : {}),
     due,
     ...(redoRanges.length > 0 ? { redoRanges, redoEvents, truncatedRedo: true } : {}),
   };
