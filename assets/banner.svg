@@ -50,10 +50,10 @@
     </g>
   </g>
   <text x="76" y="328" fill="#a9ded3" font-family="'JetBrains Mono','SFMono-Regular',Menlo,Consolas,monospace" font-size="16">github.com/Chsw-CC/dsh-lazy-tools</text>
-  <g transform="translate(1040 86)" fill="#fff" fill-opacity="0.6" font-family="system-ui,sans-serif" font-size="14">
-    <rect x="0" y="0" width="112" height="30" rx="15" fill="#ffffff" fill-opacity="0.1"/>
-    <text x="56" y="20" text-anchor="middle">DSH 0.2 / 0.3</text>
-    <rect x="122" y="0" width="84" height="30" rx="15" fill="#ffffff" fill-opacity="0.1"/>
-    <text x="164" y="20" text-anchor="middle">MIT</text>
+  <g transform="translate(1008 86)" fill="#fff" fill-opacity="0.6" font-family="system-ui,sans-serif" font-size="14">
+    <rect x="0" y="0" width="152" height="30" rx="15" fill="#ffffff" fill-opacity="0.1"/>
+    <text x="76" y="20" text-anchor="middle">DSH 0.2 / 0.3 / 0.4</text>
+    <rect x="162" y="0" width="84" height="30" rx="15" fill="#ffffff" fill-opacity="0.1"/>
+    <text x="204" y="20" text-anchor="middle">MIT</text>
   </g>
 </svg>
