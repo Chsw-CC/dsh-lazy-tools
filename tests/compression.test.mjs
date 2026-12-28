@@ -70,7 +70,18 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     "git diff '--word-diff=plain'", 'git diff "--word-diff=plain"', 'git log \'--format=medium\'',
     // ★ CodeRabbit Round 68 (minor 3): PowerShell treats CURLY quotes as string quotes too.
     'git diff ‘--word-diff=plain’', 'git diff “--word-diff=plain”',
+    // ★ CodeRabbit Round 69 (minor): quote SPLICING inside a token assembles the flag
+    //   (--word'-diff=plain' becomes --word-diff=plain) - conservatively unclassifiable.
+    "git diff --word'-diff=plain'",
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
+})
+
+test('bash also refuses mid-token quote splicing that can assemble structured flags', () => {
+  for (const command of [
+    "git diff --word'-diff=plain'",
+  ]) assert.equal(outputKind('bash', { command }), undefined, command)
+  // A quote that OPENS a token stays supported.
+  assert.equal(outputKind('bash', { command: 'git -C "C:/repo path" diff' }), 'diff')
 })
 
 test('pwsh stays out of the built-ins by default and compresses plain commands when opted in', async () => {

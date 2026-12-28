@@ -337,6 +337,7 @@ tests["Round 68 major 1：零计划余额不清除仍有剩余成员的缺口（
   t.ok(head !== undefined, "剩余成员 100 未覆盖 ⇒ 缺口保留");
   t.eq(head.from, 11, "游标不得越过未列出成员可能所在的跨度");
   t.ok(head.events >= 1, "余额以剩余成员数为下限");
+  t.eq(head.end, 100, "Round 69 major：非空成员写回保留原 end（范围必须仍达 100）");
   t.eq(head.pendingSeqs, [100], "成员 100 保留前部证据");
 };
 

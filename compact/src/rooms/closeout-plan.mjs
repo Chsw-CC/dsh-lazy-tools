@@ -1247,9 +1247,16 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           // ★ CodeRabbit Round 68 (minor 2): an EMPTY synced member set must DROP the stale
           //   pendingSeqs/pendingIncomplete fields - spreading {} over {...gap} keeps the old
           //   fields and a covered member stays both "to process" and "excluded" forever.
+          // ★ CodeRabbit Round 69 (major): a NON-empty synced set must still spread over the
+          //   whole gap - returning w alone dropped end/foldedSeqs/pendingIncomplete and the
+          //   rebuilt gap [from,from+events-1] could no longer reach the remaining members
+          //   (head {from:10,end:100,events:3,pending:[10,50,100]} + truncated [10,10]x1 wrote
+          //   {from:11,events:2,pendingSeqs:[50,100]} with NO end:100, so closeoutTargets
+          //   re-derived [11,12] and messages 50/100 fell outside every target). The empty
+          //   branch below keeps dropping the stale fields.
           const writeShape = (lo) => {
             const w = pendingWrite(lo);
-            if (w.pendingSeqs !== undefined) return w;
+            if (w.pendingSeqs !== undefined) return { ...gap, ...w };
             const { pendingSeqs: _dropSeqs, pendingIncomplete: _dropInc, ...rest } = gap;
             return rest;
           };
