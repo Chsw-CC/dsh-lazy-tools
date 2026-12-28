@@ -12,7 +12,7 @@
  */
 import { advanceGap, applyCloseoutOutcome, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
-import { uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
+import { applyOfflineFoldToGraph, uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
 import { fromJSON, GRAPH_VERSION, toJSON } from "../src/rooms/kifu-model.mjs";
 import nodeFs from "node:fs";
 import nodePath from "node:path";
@@ -270,4 +270,53 @@ tests["Round 66 major 2：不完整证据禁止 resuming 前缀跳跃"] = (t) =>
   advanceGap(next, "offlineUncoveredHead", [{ start: 60, end: 60, events: 1 }], false);
   t.eq(next.offlineUncoveredHead.from, 10, "未列出成员可能在前部 ⇒ 游标不得推进到 61");
   t.ok(next.offlineUncoveredHead.events >= 3, "余额保留");
+};
+
+tests["Round 67 minor 1：普通缺口先入队时合并保留 redo 自身 foldedSeqs"] = (t) => {
+  // 普通头缺口 [10,20]x11 先入队，redo [10,12]x2（自身已折坐标 foldedSeqs:[10]）同起点随后合并：
+  // 修复前 rangeRedo 侧的 foldedSeqs 不并入 ⇒ 合并目标排除集丢失 10 ⇒ 引擎把已完成的消息 10 重送模型。
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 20, events: 11 },
+      redoRanges: [{ from: 10, end: 12, events: 2, foldedSeqs: [10] }],
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.ok(Array.isArray(merged.foldedSeqs) && merged.foldedSeqs.includes(10),
+    "redo 自身已折坐标 10 必须保留在合并目标的排除集");
+};
+
+tests["Round 67 minor 2：额外槽收缩同步 pendingSeqs（已折成员移除）"] = async (t) => {
+  // 缺口 [10,100]x3 成员 [10,50,100]（完整证据）。本轮离线只折入消息 50：
+  // 修复前写回只更新余额与 foldedSeqs，pendingSeqs 仍含 50 ⇒ 50 既「待处理」又「已排除」，
+  // 10/100 折完后 advanceGap 因成员 50 永远保槽、条目无法结清。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0,
+    offlineUncoveredExtra: [{ from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] }] } };
+  applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 50, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 50, coveredSeqs: [50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 10, rangeEnd: 100, now: 1 });
+  const raw = g.closeout.offlineUncoveredExtra;
+  const e = Array.isArray(raw) ? raw[0] : raw;
+  t.ok(e !== undefined, "余额 2 > 0 ⇒ 条目保留");
+  t.eq(e.events, 2, "余额按新折入数扣减");
+  t.eq(e.pendingSeqs, [10, 100], "已折成员 50 从待处理列表移除，未折成员保留");
+  t.eq(e.foldedSeqs?.includes(50), true, "排除证据记录 50");
+
+  // 不完整证据的子集仍标不完整（未列出跨度可能还有成员）。
+  const g2 = { foldMarks: [], closeout: { source: "archive", folded: 0,
+    offlineUncoveredExtra: [{ from: 10, end: 100, events: 3, pendingSeqs: [10, 50], pendingIncomplete: true }] } };
+  applyOfflineFoldToGraph(g2, {
+    chunks: [{ start: 50, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 50, coveredSeqs: [50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 10, rangeEnd: 100, now: 1 });
+  const raw2 = g2.closeout.offlineUncoveredExtra;
+  const e2 = Array.isArray(raw2) ? raw2[0] : raw2;
+  t.eq(e2.pendingSeqs, [10], "剩余成员 10 保留");
+  t.eq(e2.pendingIncomplete, true, "不完整子集保持不完整标记");
 };
