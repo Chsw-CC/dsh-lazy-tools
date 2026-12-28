@@ -76,11 +76,19 @@ export function closeoutTargets(debt, closeout) {
     return clean.length > 0 ? clean.sort((a, b) => a - b) : null;
   };
   const partPending = (src, lo, hi) => {
-    if (!Array.isArray(src?.pendingSeqs)) return {};
-    const kept = src.pendingSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+    if (!Array.isArray(src?.pendingSeqs) && src?.pendingIncomplete !== true) return {};
+    const kept = Array.isArray(src?.pendingSeqs)
+      ? src.pendingSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi)
+      : [];
     // ★ CodeRabbit Round 63 (major 3): a subset of an incomplete member set stays incomplete -
     //   carry the marker so the settle path never re-derives the balance from members alone.
-    return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b), ...(src.pendingIncomplete === true ? { pendingIncomplete: true } : {}) } : {};
+    // ★ CodeRabbit Round 71 (major): the flag is BALANCE evidence - it survives even when the
+    //   member list is empty or every listed member falls outside [lo,hi] (unknown members can
+    //   remain), so normalParts carry it independently of pendingSeqs.
+    return {
+      ...(kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b) } : {}),
+      ...(src.pendingIncomplete === true ? { pendingIncomplete: true } : {}),
+    };
   };
   // ★ 架构重构（镜像 PR #40 第二十二轮）：标记每个区间的**责任来源**。pureRedo=true 当且仅当区间
   //   完全来自 redoRanges（手动重做责任）；来自普通头/尾缺口或图末端尾段时为 false（自动补折责任）。
@@ -288,7 +296,9 @@ export function closeoutTargets(debt, closeout) {
         } else {
           // ★ CodeRabbit Round 56 (minor): carry foldedSeqs into the new sub-interval (was dropped,
           //   losing the exclusion evidence when the write-back rebuilds the gap slot).
-          mergedParts.push({ from: part.from, end: part.end, events: part.events, ...(partFolded.length > 0 ? { foldedSeqs: partFolded } : {}), ...(partPending.length > 0 ? { pendingSeqs: partPending, ...(partPendingIncomplete ? { pendingIncomplete: true } : {}) } : {}) });
+          // ★ CodeRabbit Round 71 (major): the incompleteness flag travels independently of the
+          //   member list (partPending may be empty while the flag stands).
+          mergedParts.push({ from: part.from, end: part.end, events: part.events, ...(partFolded.length > 0 ? { foldedSeqs: partFolded } : {}), ...(partPending.length > 0 ? { pendingSeqs: partPending } : {}), ...(partPendingIncomplete ? { pendingIncomplete: true } : {}) });
         }
       }
       prev.normalParts = mergedParts;
@@ -406,15 +416,17 @@ export function retainOfflineTargets(next, targets, coveredEnd, foldStart = 0) {
       else if (src !== null && src !== undefined) sawBalanceWithoutMembers += 1;
       if (src?.pendingIncomplete === true) incomplete = true;
     }
-    if (merged.length === 0) return range;
+    // ★ CodeRabbit Round 71 (major): a flag-only source (no members at all) still marks the
+    //   rebuilt range - returning early would drop the marker and re-enable jumps.
+    if (merged.length === 0) return incomplete ? { ...range, pendingIncomplete: true } : range;
     const lo = Number(range.from);
     const hi = Number(range.end);
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) return range;
     const kept = [...new Set(merged.map(Number).filter(Number.isFinite))].filter((s) => s >= lo && s <= hi).sort((a, b) => a - b);
-    if (kept.length === 0) return range;
     // ★ CodeRabbit Round 64 (major 1): same mixed-evidence rule as the target merge - a member
     //   union beside a balance-only source does not cover the merged balance.
     const mixedSourceEvidence = sawMembers > 0 && sawBalanceWithoutMembers > 0;
+    if (kept.length === 0) return (incomplete || mixedSourceEvidence) ? { ...range, pendingIncomplete: true } : range;
     return { ...range, pendingSeqs: kept, ...(incomplete || mixedSourceEvidence ? { pendingIncomplete: true } : {}) };
   };
   for (const target of expanded) {

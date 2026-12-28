@@ -1102,6 +1102,27 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       if (!clearedAny) return none;
       const previous = graph.closeout;
       graph.closeout = { ...previous, redoRanges: kept };
+      // ★ CodeRabbit Round 71 (minor 2): when the confirmed-empty cleanup leaves NO other
+      //   debt, move the completion status with it - a stale partial:true would keep
+      //   closeoutSettles() false while the caller reports verifiedEmpty/debtFree. Any
+      //   remaining debt keeps partial untouched; a failed write restores the original
+      //   record via the finally below.
+      let clearedDebtFree = false;
+      if (kept.length === 0) {
+        const gapDebtPre = ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"].some((key) => {
+          const v = graph.closeout[key];
+          if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
+          return Number(v?.events) > 0;
+        });
+        if (!gapDebtPre) {
+          let fullDebtPre = null;
+          try { fullDebtPre = debtOfGraph(graph); } catch { fullDebtPre = null; }
+          if (fullDebtPre !== null && fullDebtPre.due !== true && fullDebtPre.tail <= 0) {
+            clearedDebtFree = true;
+            if (graph.closeout.partial === true) graph.closeout = { ...graph.closeout, partial: false };
+          }
+        }
+      }
       let committed = false;
       try {
         const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
@@ -1113,20 +1134,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       //   left the closeout debt-free. Checking only the explicit gap slots misses derived tail
       //   debt (last fold mark at seq 20, max graph node seq 100 -> 80 unverified tail events):
       //   re-check the complete debt with debtOfGraph before reporting verifiedEmpty.
-      const gapDebt = ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"].some((key) => {
-        const v = graph.closeout[key];
-        if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
-        return Number(v?.events) > 0;
-      });
-      let fullDebt = null;
-      try { fullDebt = debtOfGraph(graph); } catch { /* keep conservative: null never grants debtFree */ }
+      //   (Round 71: the same debt-free check above now also clears a stale partial flag
+      //   BEFORE the flush, so the persisted record agrees with the verifiedEmpty report.)
       return { committed, clearedAny,
         // ★ CodeRabbit Round 62 (minor): due is threshold-gated - a small derived tail (e.g. 30
         //   events < minEvents) would slip through due!==true. debtFree must also require the fold
         //   cursor to have reached the graph end (tail === 0), or verifiedEmpty claims completion
         //   over an unverified span.
-        debtFree: committed && kept.length === 0 && !gapDebt
-          && fullDebt !== null && fullDebt.due !== true && fullDebt.tail <= 0 };
+        debtFree: committed && clearedDebtFree };
     } catch { return none; }
   }
 

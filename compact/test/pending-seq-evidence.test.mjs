@@ -12,6 +12,7 @@
  */
 import { advanceGap, applyCloseoutOutcome, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
 import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
+import { retainOfflineTargets } from "../src/rooms/closeout-plan.mjs";
 import { applyOfflineFoldToGraph, uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
 import { fromJSON, GRAPH_VERSION, toJSON } from "../src/rooms/kifu-model.mjs";
 import nodeFs from "node:fs";
@@ -405,4 +406,33 @@ tests["Round 70 major 1：无成员列表的不完整标记全链传播"] = (t) 
   t.eq(debt.gap?.pendingIncomplete, true, "debtOfGraph 无成员也传标记");
   const plan = closeoutTargets(debt, g.closeout);
   t.eq(plan.targets[0]?.pendingIncomplete, true, "closeoutTargets 无成员也传标记");
+};
+
+tests["Round 71 major：无成员的合并/重建路径保留不完整标记"] = (t) => {
+  // 场景（审查者）：advanceGap 已产出 {from:31,end:100,events:1,pendingIncomplete:true}（成员空）。
+  // partPending 路径：redo [20,40] 与该普通缺口合并出 normalParts——成员空但标记必须随行，
+  // 否则下一轮 [31,40]x1 就能把余额扣到零删掉整条缺口，[41,100] 失去普通补折责任。
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 31, end: 100, events: 1, pendingIncomplete: true },
+      redoRanges: [{ from: 20, end: 40, events: 2 }],
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const mixed = plan.targets.find((target) => Array.isArray(target.normalParts));
+  t.ok(mixed !== undefined, "普通缺口与 redo 合并出混合目标");
+  t.eq(mixed.pendingIncomplete, true, "合并目标携带标记");
+  const part = mixed.normalParts?.find((p) => Number(p.from) === 31);
+  t.ok(part !== undefined, "无成员普通缺口进入 normalParts");
+  t.eq(part.pendingIncomplete, true, "Round 71 major：成员空但标记随行");
+
+  // attachPending 路径：被跳过的早期目标重建回头槽——标记不得在重建中丢失。
+  const next = {};
+  retainOfflineTargets(next, [{ from: 31, end: 100, events: 1, pendingIncomplete: true }], 0, 200);
+  t.eq(next.offlineUncoveredHead?.pendingIncomplete, true, "attachPending 重建保留标记");
+  t.eq(next.offlineUncoveredHead?.from, 31, "重建保留缺口起点");
 };

@@ -77,6 +77,10 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     //   --color-word=. enables --color-words, so a proper prefix of a structured flag is
     //   conservatively unclassifiable.
     'git diff --color-word=.', 'git log --for=medium',
+    // ★ CodeRabbit Round 71 (minor): a FULLY-WRAPPED token reaches Git with its outer quotes
+    //   stripped - normalize before the abbreviation check (single, double and curly pairs).
+    "git diff '--color-word=.'", 'git diff "--color-word=."',
+    'git diff ‘--color-word=.’', 'git diff “--color-word=.”',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 
