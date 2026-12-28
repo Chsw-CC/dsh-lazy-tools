@@ -125,6 +125,11 @@ export interface Config {
   adaptive?: {
     enabled?: boolean
     dryRun?: boolean
+    /**
+     * Scan local session logs once at plugin startup (default false). When
+     * false, the profile is only refreshed from the panel or the /adaptive API.
+     */
+    autoScan?: boolean
     /** [recentDays, historyDays] (default [7, 30]). */
     windows?: number[]
     minSamples?: number

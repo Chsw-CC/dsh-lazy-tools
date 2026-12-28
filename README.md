@@ -158,13 +158,14 @@
 
 ### 自适应常驻调优（`adaptive`）
 
-默认关闭。数据只来自本机 `<DSH_HOME>/sessions` 的会话日志，由插件在后台扫描，不在模型步骤内执行；只保留每个工具在 7 天和 30 天窗口的调用次数、覆盖会话数及最后调用时间，不保存提示词或工具输出。
+默认关闭。数据只来自本机 `<DSH_HOME>/sessions` 的会话日志，由插件在后台按需扫描，不在模型步骤内执行；只保留每个工具在 7 天和 30 天窗口的调用次数、覆盖会话数及最后调用时间，不保存提示词或工具输出。
 
 - 用 `adaptive.enabled: true` 开启。默认 `dryRun: true` 只把候选和依据显示在「工具放行 → 调用统计」下方，不改变工具可见性；确认结果后设 `dryRun: false` 才会把 `promote` 候选加入自动覆盖层。
+- 启动扫描默认不执行：设 `autoScan: true` 才会在插件启动时后台扫描一次；默认只在面板「重新扫描」或 `/adaptive` API 调用时读取日志。
 - 项目（会话 cwd）的 30 天样本达到 `minSamples`（默认 200 次调用）和 `minSessions`（默认 2 个会话）后，近期窗口（`windows[0]`，默认 7 天）内调用达到 `promoteMinCalls`（默认 3）且覆盖 `promoteMinSessions`（默认 2）个会话的工具才会成为 promote 候选。
 - 自动加入过的工具距上次调用超过 `demoteIdleDays`（默认 30 天）时撤回。手工 `eager`、`projects`、`noDefer` 和受保护工具（受保护名单、条件工具、`run_code` 等）不会被自动改成收纳；`neverPromote` 支持精确名字或 `*` 通配。
 - 自动结果只写入 `<DSH_HOME>/plugins-data/dsh-lazy-tools/adaptive.json` 的独立覆盖层，不改写 `eager.json`。候选在新建会话读取的冻结快照里生效，已有会话不变。面板「调用统计」下的「重新扫描」重新读取日志，「清空结果」清除覆盖层与缓存。
-- 首次启用时先读缓存，再异步扫描；损坏或缺失的缓存按空配置处理。扫描容忍损坏的 zstd 帧和半行，坏帧与半行单独计数后跳过；文件数、总字节有上限。
+- 开启 `autoScan` 时启动先读缓存，再异步扫描一次；损坏或缺失的缓存按空配置处理。扫描容忍损坏的 zstd 帧和半行，坏帧与半行单独计数后跳过；文件数、总字节有上限，长文件边解析边让出事件循环。
 
 ### 按 Agent 预设和功能收纳
 
@@ -497,6 +498,7 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     adaptive:                     # 可选：按本地会话日志自动常驻高频工具，默认关闭
       enabled: false
       dryRun: true
+      autoScan: false            # true 时插件启动即后台扫描一次；默认手动扫描
       windows: [7, 30]
       minSamples: 200
       promoteMinCalls: 3

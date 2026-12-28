@@ -93,6 +93,31 @@ test('scans native calls, toolbox targets, legacy defer targets and deduplicates
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
+test('autoScan defaults to false and a single-pass scan keeps skipped-header accounting', async () => {
+  assert.equal(normalizeAdaptiveConfig().autoScan, false)
+  assert.equal(normalizeAdaptiveConfig({ autoScan: true }).autoScan, true)
+  assert.equal(normalizeAdaptiveConfig({ autoScan: 1 }).autoScan, false)
+  const now = 1_800_000_000_000
+  const home = fixture(now)
+  try {
+    // No session header: the file is skipped and its own unparseable lines
+    // are not reported as badLines, matching the previous two-pass scan.
+    putSession(home, 'lost', 'l1', [toolCall(now - DAY, 'read')], { extra: 'broken\n' })
+    // A non-absolute cwd never forms a project key: skipped with the same
+    // badLines rollback.
+    putSession(home, 'odd', 'o1', [sessionHeader('o1', 'relative/path', now - DAY), toolCall(now - DAY, 'bash')], { extra: 'bad line\n' })
+    // Garbage before the header still counts, and the later header wins.
+    putSession(home, 'plain', 'p1', [], { compressed: false,
+      extra: 'not json\n' + JSON.stringify(sessionHeader('p1', 'C:/plain', now - DAY)) + '\n' + JSON.stringify(toolCall(now - DAY, 'read')) + '\n' })
+    const result = await scanAdaptiveHistory({ home, now })
+    assert.equal(result.files, 3)
+    assert.equal(result.skippedFiles, 2)
+    assert.equal(result.badLines, 1)
+    assert.equal(result.complete, false)
+    assert.equal(result.projects[adaptiveProjectKey('C:/plain')].tools.read.recent, 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('reads plain jsonl logs and tolerates torn or corrupt zstd frames', async () => {
   const now = 1_800_000_000_000
   const home = fixture(now)
