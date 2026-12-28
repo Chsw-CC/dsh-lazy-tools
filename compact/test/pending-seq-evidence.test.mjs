@@ -249,3 +249,25 @@ tests["Round 65 major 2：仅 range 带成员的合并在写入前取 prevHasMem
   t.eq(merged.pendingSeqs, [20, 40], "合并保留 range 侧成员");
   t.eq(merged.pendingIncomplete, true, "prev 侧 11 条余额无成员证据 ⇒ 必须标记不完整");
 };
+
+tests["Round 66 major 1：计划计数扣到 0 时剩余成员仍保留缺口"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 10, end: 20, events: 2 },
+    { start: 30, end: 30, events: 1 },
+  ], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "events 扣到 0 但成员 50/100 未覆盖 ⇒ 缺口保留");
+  t.eq(next.offlineUncoveredHead.pendingSeqs, [50, 100], "剩余成员证据完整");
+  t.ok(next.offlineUncoveredHead.events >= 2, "余额按剩余成员数下限");
+};
+
+tests["Round 66 major 2：不完整证据禁止 resuming 前缀跳跃"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 4, resuming: true, pendingSeqs: [100], pendingIncomplete: true,
+  } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 60, end: 60, events: 1 }], false);
+  t.eq(next.offlineUncoveredHead.from, 10, "未列出成员可能在前部 ⇒ 游标不得推进到 61");
+  t.ok(next.offlineUncoveredHead.events >= 3, "余额保留");
+};

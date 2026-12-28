@@ -747,9 +747,16 @@ export function advanceGap(next, key, covered, complete) {
     const left = remainingPending(lo, hi);
     return left.length > 0 ? Math.max(1, currentEvents, left.length) : Math.max(0, currentEvents);
   };
+  // ★ CodeRabbit Round 66 (major 2): with INCOMPLETE member evidence the listed pendingSeqs
+  //   cannot vouch for the unlisted span - a resuming/prefixStarted jump may step over an
+  //   unlisted pending message (gap [10,100]x4 pending [100] incomplete, chunk [60,60] would
+  //   push the front to 61 and orphan unlisted message 20). Only contiguous chunks
+  //   (chunk.start <= cursor) may advance; jumps need complete evidence (or the legacy
+  //   no-pendingSeqs path, unchanged).
+  const jumpAllowed = gap.pendingIncomplete !== true;
   let prefixStarted = sparseGap && chunks.length > 0 && Number.isFinite(chunks[0].events) && chunks[0].events > 0
     && (Number(chunks[0].start) <= from
-      || (gap?.resuming === true && Number(chunks[0].end) < end && !frontBlocked));
+      || (gap?.resuming === true && Number(chunks[0].end) < end && !frontBlocked && jumpAllowed));
   for (const chunk of chunks) {
     if (chunk.end < cursor) continue;
     if (chunk.start > end) break;
@@ -766,7 +773,7 @@ export function advanceGap(next, key, covered, complete) {
     //   keeps advancing normally.
     const chunkSkipsPending = hasPending
       && remainingPending(cursor, Number(chunk.start) - 1).length > 0;
-    if ((prefixStarted || chunk.start <= cursor) && !chunkSkipsPending
+    if ((chunk.start <= cursor || (prefixStarted && jumpAllowed)) && !chunkSkipsPending
       && !(sparseGap && !(Number.isFinite(chunk.events) && chunk.events > 0))) {
       const coordCount = chunk.end - Math.max(chunk.start, cursor) + 1;
       const count = Number.isFinite(chunk.events) && chunk.events > 0
@@ -796,7 +803,11 @@ export function advanceGap(next, key, covered, complete) {
     }
   }
   if (touched || cursor > from || end < originalEnd) {
-    if (events <= 0 || cursor > end) delete next[key];
+    // ★ CodeRabbit Round 66 (major 1): the final delete must not discard a gap whose member
+    //   evidence still shows uncovered coords - planned node counts can reach 0 while real
+    //   pending messages remain (gap [10,100]x3 pending [10,50,100], chunks [10,20]x2 +
+    //   [30,30]x1 -> events 0 but messages 50/100 uncovered).
+    if ((events <= 0 && remainingPending(cursor, end).length === 0) || cursor > end) delete next[key];
     else {
       const left = remainingPending(cursor, end);
       next[key] = { ...gap, from: cursor, end, events: settlePending(cursor, end, events), resuming: true,

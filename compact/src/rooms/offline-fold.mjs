@@ -2386,6 +2386,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       // ★ CodeRabbit Round 60 (major) / data-format fix: persist the exact pending foldable
       //   message coords on the rebuilt head gap. advanceGap can then refuse a resuming jump that
       //   would step over an unprocessed front message (online chunks use chess-node coords).
+      //   Serialization keeps these fields: toJSON serializes the whole graph object and fromJSON
+      //   normalizes only the history* keys - proven by the roundtrip test
+      //   test/pending-seq-evidence.test.mjs "Round 64 major 3".
       // ★ CodeRabbit Round 63 (major 3): when the member list does NOT cover the full balance
       //   (events from a legacy count-based prev gap can exceed the log-known coords), mark
       //   pendingIncomplete so the settle path keeps the legacy planned deduction instead of
