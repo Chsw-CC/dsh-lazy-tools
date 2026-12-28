@@ -22,7 +22,7 @@ tests["补头成功后尾段失败或未排入计划，下一轮均从 201 续�
     });
     t.eq(graph.closeout.offlineUncoveredHead, undefined);
     t.eq(graph.closeout.chunkedThrough, 200);
-    t.eq(closeoutTargets(debtOfGraph(graph), graph.closeout).targets, [{ from: 201, end: 301, events: 101 }]);
+    t.eq(closeoutTargets(debtOfGraph(graph), graph.closeout).targets, [{ from: 201, end: 301, events: 101, derivedTail: true }]);
     const next = planChunkedCloseout(graph, { maxTokens: 60_000 });
     t.eq(next.chunks[0].start, 201);
     const partial = applyCloseoutOutcome(graph.closeout, {

@@ -502,7 +502,13 @@ export function offlineEventText(event) {
   return plainText(event.data?.message?.content ?? event.data?.content, { reasoning: "conclude", hostRole: "strip" });
 }
 
-export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null } = {}) {
+export function collectMessages(events, { maxChars = 60_000, fromSeq = null, lowerSeq = null, toSeq = null, toolShare = 0.4, perMessageChars = 2000, idBySeq = null, excludeSeqs = null } = {}) {
+  // ★ inline 复审（Major，镜像 PR #40 第三十五轮）：额外槽恢复路径要**排除已折消息**——
+  //   foldedSeqs 此前只用于扣减余额，collectMessages 仍按序号区间选取，已折消息被反复选入，
+  //   预算耗尽在已折消息上、未折的最后一条永远选不中。排除集让窗口自然跳过已折坐标。
+  const excludeSet = excludeSeqs instanceof Set
+    ? excludeSeqs
+    : (Array.isArray(excludeSeqs) && excludeSeqs.length > 0 ? new Set(excludeSeqs.map(Number)) : null);
   // ★ C538：**把棋谱里的节点 id 一起喂进去**。以前消息不带 id，模型只能写 `n?`，
   //   而"引用要能回溯"正是这本棋谱的意义（真机 3a3fb03c：11 条状态节点全是 `n?`）。
   // ★ C538：**最近的节点**也算（消息大多落在两个节点之间）。只给"精确匹配"的加前缀时，
@@ -537,6 +543,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
     if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
+    if (excludeSet !== null && excludeSet.has(Number(e.seq))) continue;
     // ★ C639：**摘要输入只取「发生了什么」** —— reasoning 块（模型自己的草稿纸）占折叠区间字符的 63.8%，
     //   剔掉后同样预算能多装 45.9% 的真实事件（覆盖率 55.2% → 75.2%）。
     //   但**不整块丢**：只留结论句（`REASONING_CONCLUSION_RE`），因为"这条死路别再试"这类话常常只在思考里说。
@@ -556,6 +563,7 @@ export function collectMessages(events, { maxChars = 60_000, fromSeq = null, low
     if (fromSeq !== null && !(Number(e.seq) >= fromSeq)) continue;
     if (lowerSeq !== null && !(Number(e.seq) >= lowerSeq)) continue;
     if (toSeq !== null && !(Number(e.seq) <= toSeq)) continue;
+    if (excludeSet !== null && excludeSet.has(Number(e.seq))) continue;
     const line = offlineEventText(e);
     if (line !== "") toolLines.push({ role: "tool", text: withId(e.seq, line), nodeId: idOf(e.seq), seq: Number(e.seq) || null });
   }
@@ -1483,8 +1491,14 @@ async function callAmplified(callModel, prompt, options) {
 }
 
 function attemptCount(calls) {
-  const count = Math.floor(Number(calls));
-  return Number.isSafeInteger(count) && count > 0 ? count : 1;
+  // 显式 0 = 本轮确实没有派发任何模型调用（如默认关闭续写时的拒绝分支返回 billedCalls:0），
+  // 必须按实记 0，不能当缺失算成 1，否则离线账本会把被拒绝的放大重试多记一次调用
+  // （架构意见：本地审计要靠调用计数核对付费控制）。仅缺失/非法值才回退 1 兼容旧回执。
+  // ★ inline 复审（Minor）：callModel 契约中 billedCalls 是数字——数字 0 按实记 0，
+  //   其余（"0" 等字符串、false、空白、小数）都是契约外的无效回执，一律回退 1，
+  //   不被 Number() 转成 0 而把重试计成零次调用。
+  if (typeof calls === "number") return Number.isInteger(calls) && calls >= 0 ? calls : 1;
+  return 1;
 }
 
 function verifiedRetryUsage(usage) {
@@ -1521,6 +1535,12 @@ async function lateUsageReceipt(attempt, firstUsage, firstCalls) {
 export async function runOfflineFold({
   graph,
   events,
+  // ★ CodeRabbit Round 50 (inline minor): the coverage endpoint for debt computation
+  //   (uncoveredFoldable) uses the ORIGINAL unfiltered log; the summary input (collectMessages)
+  //   keeps the seqs member restriction. The engine passes member-filtered `events` plus the
+  //   unfiltered log here, so a fully-covering candidate isn't misjudged as a short log (which
+  //   would mint a spurious normal tail gap and re-send folded non-members). Defaults to `events`.
+  coverageEvents = null,
   rangeStart,
   rangeEnd,
   maxChars = 60_000,
@@ -1533,6 +1553,12 @@ export async function runOfflineFold({
    *   否则"欠账区间 1-21543"永远只压最后那段，缺口原地不动。
    */
   fromHead = false,
+  /**
+   * ★ inline 复审（Major，镜像 PR #40 第三十五轮）：**排除已折消息序号**。额外槽恢复路径
+   *   传入条目的 foldedSeqs——collectMessages 跳过这些坐标，窗口预算不再耗尽在已折消息上，
+   *   未折的最后一条能被选入（否则同一批已折消息反复送模型、余额无法清零）。
+   */
+  excludeSeqs = null,
   /**
    * ★ C590：**截止时间（ms 时间戳）**。补账在后台跑，一次模型调用卡住会让
    *   `_autoBackfillBusy` 一直为真 ⇒ **后续每个 tick 都直接 return**（整机停补）。
@@ -1562,6 +1588,10 @@ export async function runOfflineFold({
   let cursor = rangeStart;
   let coveredStart = null;
   let coveredEnd = null;
+  // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：逐段收集**实际折入的消息 seq**——额外槽的
+  //   events 是可折消息条数，写回收缩必须按消息数扣减，坐标跨度会超扣（{from:1,end:100,events:3}
+  //   覆盖 [1,50] 时按跨度扣 50 会删掉仍欠的 seq 100）。
+  const coveredSeqs = [];
   for (let n = 1; n <= limit; n += 1) {
     if (rangeEnd < cursor) break;
     // ★ C590：到点就收工（已折的段照常写回；outcome 会带 stopped:"deadline"、partial:true）
@@ -1588,6 +1618,7 @@ export async function runOfflineFold({
       lowerSeq: chunkStart,
       toSeq: rangeEnd,
       idBySeq,
+      excludeSeqs,
     });
     if (messages.length === 0) {
       // 旧账本的退化前缀缺口（欠账区间里一条可折消息都没有，例如 [1,8] 全是非消息事件）：
@@ -1598,6 +1629,7 @@ export async function runOfflineFold({
         fromSeq: limit > 1 || fromHead === true ? chunkStart : null,
         lowerSeq: chunkStart,
         idBySeq,
+        excludeSeqs,
       });
       if (fallback.messages.length === 0) break;
       messages = fallback.messages;
@@ -1614,7 +1646,14 @@ export async function runOfflineFold({
     // ★ AX-07：**成功工具结果的短值**（AX-02 抽取器）只在守卫开启时进硬事实块。
     //   为什么不无条件加：guard=false 必须**逐字**保持旧行为（提示词一个字都不能动），
     //   而这段确实改了输入（多了「## 成功工具结果的值」一节）。
-    const valueFacts = factGuard === true ? collectFoldValueFacts(events, { rangeStart: start, rangeEnd: end }) : [];
+    // ★ CodeRabbit Round 57 (major): the fact guard's evidence source must be the COMPLETE log
+    //   (coverageEvents), not the member-filtered summary input (events). The member whitelist drops
+    //   non-member events (e.g. a tool result that isn't itself a redo member); a guard reading only
+    //   `events` cannot corroborate a narrative citing such an event and would reject the whole
+    //   summary (the redo never writes back). coverageEvents is the unfiltered log (defaults to
+    //   events). Keep the summary member filter separate from the guard evidence source.
+    const guardEvidence = Array.isArray(coverageEvents) ? coverageEvents : events;
+    const valueFacts = factGuard === true ? collectFoldValueFacts(guardEvidence, { rangeStart: start, rangeEnd: end }) : [];
     const factsBlock = valueFacts.length > 0 ? `${facts}\n\n${renderValueFactsBlock(valueFacts)}` : facts;
     const prompt = buildOfflinePrompt({ facts: factsBlock, messages, range: { start: chunkStart, end: rangeEnd }, factGuard, valueFacts });
     const startedAt = Date.now();
@@ -1708,10 +1747,14 @@ export async function runOfflineFold({
             usagePending = true;
             lateUsage = lateUsageReceipt(attempt, billed, firstCalls).catch(() => null);
           } else {
-            billedCalls = firstCalls + attemptCount(receipt.calls);
+            const retryCalls = attemptCount(receipt.calls);
+            billedCalls = firstCalls + retryCalls;
             // 重试已结束也可能只有调用次数。保留首轮账单，不用空回执冲掉已知用量。
             const retryUsage = verifiedRetryUsage(receipt.usage);
-            usagePending = retryUsage === null;
+            // ★ inline 复审（Minor，Low value，镜像 PR #39）：区分「未派发」与「已派发但用量未知」——
+            //   零调用重试（billedCalls: 0 / usage: null）没有任何调用在途、不会产生迟到回执，
+            //   不新增也不清除待确认标记；已派发但拿不到用量才置 usagePending。
+            if (retryCalls > 0) usagePending = retryUsage === null;
             if (retryUsage) billed = sumFoldUsage(billed, retryUsage);
             if (retryUsage || receipt.response) hasAggregate = true;
             const bigger = receipt.response;
@@ -1731,7 +1774,7 @@ export async function runOfflineFold({
     }
     let text = String(out?.text ?? "").trim();
     if (text === "") {
-      return { chunks, coveredStart, coveredEnd, uncoveredHead: 0, uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)), failed: "empty-response" };
+      return { chunks, coveredStart, coveredEnd, coveredSeqs, uncoveredHead: 0, uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)), failed: "empty-response" };
     }
     // ★ AX-07：**先过事实守卫，再谈清洗/补回**。顺序有意义 ——
     //   守卫判的是「模型交的这份结构化输出能不能算事实」，补回/清洗是对**已接受**正文的机械修补；
@@ -1739,7 +1782,7 @@ export async function runOfflineFold({
     //   `factGuard !== true` 时这一段**一个字节都不执行**（`guard` 保持 `null`，chunk 不长新键）。
     let guardRecord = null;
     if (factGuard === true) {
-      const gated = applyOfflineGuard(guardOfflineFoldOutput(text, { events, sessionId, factGuard: true }), text);
+      const gated = applyOfflineGuard(guardOfflineFoldOutput(text, { events: guardEvidence, sessionId, factGuard: true }), text);
       // 整段都被拒 ⇒ 与 `empty-response` 同构：**不写半截账**（欠账留着下一轮补）。
       // ★ 为什么不新登记一个「守卫拒绝」的停止原因：`STOPPED_REASONS` 是**冻结的跨进程协议表**，
       //   它的项数被 `test/backfill-idle.test.mjs`（C647①，12 项）钉死，而本刀的可写路径
@@ -1751,6 +1794,7 @@ export async function runOfflineFold({
           chunks,
           coveredStart,
           coveredEnd,
+          coveredSeqs,
           uncoveredHead: 0,
           uncoveredTail: Math.max(0, rangeEnd - (coveredEnd ?? rangeStart)),
           failed: STOPPED_EMPTY_RESPONSE,
@@ -1843,6 +1887,7 @@ export async function runOfflineFold({
     });
     coveredStart = coveredStart === null ? start : Math.min(coveredStart, start);
     coveredEnd = coveredEnd === null ? end : Math.max(coveredEnd, end);
+    coveredSeqs.push(...seqs);
     cursor = end + 1;
     if (end >= rangeEnd) break;
   }
@@ -1853,12 +1898,14 @@ export async function runOfflineFold({
   //   判据与 `collectMessages` **同源**（C481：`tool/result` 不进折叠输入 ⇒ 它也不算可折事件）。
   //   注意 `coverageOf` 的 uncovered 是**死值**（生产只用它的 start/end），所以必须在这里改。
   //   只算一次再复用：每段折完都要跑这两行，重复收集全量消息是纯浪费（子代理实测指出）。
-  return { chunks, coveredStart, coveredEnd, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
+  return { chunks, coveredStart, coveredEnd, coveredSeqs, ...uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs, coverageEvents }), ...(stoppedEarly !== null ? { failed: stoppedEarly } : {}) };
 }
 
 /** 手工与自动路径共用：日志内只数可折消息，日志外另计尚未核实的尾部跨度。 */
-export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd }) {
-  const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart }).messages;
+export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, coveredEnd, excludeSeqs = null, coverageEvents = null }) {
+  // ★ inline 复审（Minor，镜像 PR #40 第三十六轮）：头尾债务计算排除已折消息——否则已在额外槽
+  //   foldedSeqs 中的消息仍被计为头部或尾部债务，写回生成新的 offlineUncoveredHead/Tail 缺口。
+  const foldable = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER, fromSeq: rangeStart, excludeSeqs }).messages;
   const foldableSeqs = [];
   for (const m of foldable) {
     const s = Number(m?.seq);
@@ -1871,8 +1918,12 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   // 图已推进到 120 而日志只到 100 时，不能因为 tailSeqs 为空就宣称尾部已清；
   // 也未验证到原欠账终点前不能用日志最后一条消息的序号覆盖 gap.end。
   // 与引擎选择候选日志的口径一致，step/end 等非消息事件也能证明日志已到达该处。
+  // ★ CodeRabbit Round 51 (inline minor): the coverage endpoint uses the ORIGINAL unfiltered log
+  //   (coverageEvents), while the foldable/debt above uses the member-filtered events - so a
+  //   fully-covering candidate isn't misjudged AND excluded non-members aren't re-registered as debt.
+  const coverageSource = Array.isArray(coverageEvents) ? coverageEvents : events;
   let logEnd = -Infinity;
-  for (const event of Array.isArray(events) ? events : []) {
+  for (const event of coverageSource) {
     if (event?.type === "session") continue;
     const seq = Number(event?.seq);
     if (Number.isFinite(seq) && seq > logEnd) logEnd = seq;
@@ -1898,7 +1949,11 @@ export function uncoveredFoldable(events, { rangeStart, rangeEnd, coveredStart, 
   const coveredEvents = coveredSeqs.length;
   const uncoveredTailStart = tailSeqs.length > 0 ? Math.min(...tailSeqs) : missingFrom;
   const uncoveredTailEnd = tailSeqs.length > 0 || logEndedBeforeRangeEnd ? rangeEnd : undefined;
-  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
+  // ★ CodeRabbit Round 60 (major) / data-format fix: carry the exact pending foldable message
+  //   coords alongside the counts. Online chunking uses CHESS-NODE coords, which can jump past a
+  //   foldable message at the gap front; advanceGap needs per-message evidence to refuse that jump.
+  return { uncoveredHead, uncoveredTail, totalFoldable: foldableSeqs.length, headFrom, headTo,
+    headSeqs, tailSeqs, coveredEvents, uncoveredTailStart, uncoveredTailEnd };
 }
 
 /**
@@ -2263,6 +2318,10 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   //   单位不匹配时：可折消息在 seq 1/3/5（跨度 3、条数 2），`prevGapEvents=3 - 跨度3 = 0`
   //   ⇒ 把还剩 seq5 的缺口**提前清光**（永久漏折）。
   const coveredCount = Math.max(0, Number(result?.coveredEnd ?? 0) - Number(result?.coveredStart ?? 0) + 1);
+  // ★ CodeRabbit Round 61 (major 1, question resolved): the other producer of this result,
+  //   scripts/archive-fold.mjs, supplies actual member seqs (coveredSeqs = messages.map(m => m.seq),
+  //   plus headSeqs/tailSeqs from uncoveredFoldable). Verified by reading its result construction;
+  //   balances are deducted from real member evidence on both paths, not from coverage spans alone.
   const coveredFoldable = Number.isFinite(Number(result?.coveredEvents)) ? Number(result.coveredEvents) : coveredCount;
   const remainingGap = Number.isFinite(prevGapEvents) && prevGapEvents > 0 ? Math.max(0, prevGapEvents - coveredFoldable) : uncoveredHead;
   const partial = uncoveredHead > 0 || uncoveredTail > 0 || remainingGap > 0;
@@ -2275,6 +2334,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       end: Number(r.end),
       events: Math.max(1, Number(r.events) || (Number(r.end) - Number(r.from) + 1)),
       ...(Array.isArray(r.seqs) ? { seqs: r.seqs.map(Number).filter(Number.isFinite) } : {}),
+      // ★ CodeRabbit Round 52 (outside-diff major): preserve the old record's foldedSeqs when
+      //   rebuilding prior redo ranges - dropping them lost the exclusion evidence, so a later
+      //   budget-limited backfill could delete the redo responsibility for still-unfolded members.
+      ...(Array.isArray(r.foldedSeqs) ? { foldedSeqs: r.foldedSeqs.map(Number).filter(Number.isFinite) } : {}),
+      // ★ CodeRabbit Round 57 (major): preserve membersUnconfirmed. Dropping it left an
+      //   unconfirmed record unable to be member-refined or empty-cleaned in later rounds - a
+      //   prefix-only backfill rebuilt the balance as a plain message count and the record could
+      //   never settle or be recognized as unconfirmed again.
+      ...(r.membersUnconfirmed === true ? { membersUnconfirmed: true } : {}),
     }));
   delete base.redoRanges;
   delete base.truncatedRedo;
@@ -2285,7 +2353,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
   //   否则一次「覆盖了全部缺口」的折叠之后，旧的 `offlineUncoveredHead` 与 `partial:true` 还留着
   //   ⇒ `debtOfGraph` 永远 `due:true`（tail=0 也一样）⇒ 同一段被**无限重复补账**。
   delete base.partial;
+  // ★ CodeRabbit Round 58 (minor): preserve the old head slot's foldedSeqs before deleting it - the
+  //   writeback only carried the old tail's exclusion evidence, so a head gap's folded coords were
+  //   dropped on rebuild and the message re-sent next round. Filtered to the rebuilt ranges below.
+  const priorHeadFolded = Array.isArray(base.offlineUncoveredHead?.foldedSeqs) ? base.offlineUncoveredHead.foldedSeqs : [];
   delete base.offlineUncoveredHead;
+  // ★ CodeRabbit 第四十六轮（inline minor）：删除旧尾槽前保存其 foldedSeqs——额外槽转移（下方
+  //   2436-2438）会把它们合并进新尾槽，但下一次写回会删除旧尾槽并按 result 重建、不复制
+  //   foldedSeqs，排除证据就此丢失。保存后在重建时过滤到新尾区间写回。
+  const priorTailFolded = Array.isArray(base.offlineUncoveredTail?.foldedSeqs) ? base.offlineUncoveredTail.foldedSeqs : [];
   delete base.offlineUncoveredTail;
   graphRef.closeout = {
     ...base,
@@ -2301,6 +2377,27 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     ...(() => {
       const prevGap = prevGapEvents;
       const gapFrom = Number(meta?.rangeStart ?? 1) || 1;
+      // ★ CodeRabbit Round 58 (minor): keep the old head slot's foldedSeqs that fall inside the
+      //   rebuilt head range so the exclusion evidence survives the rebuild (was tail-only).
+      const keepHeadFolded = (lo, hi) => {
+        const kept = priorHeadFolded.map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+        return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
+      };
+      // ★ CodeRabbit Round 60 (major) / data-format fix: persist the exact pending foldable
+      //   message coords on the rebuilt head gap. advanceGap can then refuse a resuming jump that
+      //   would step over an unprocessed front message (online chunks use chess-node coords).
+      //   Serialization keeps these fields: toJSON serializes the whole graph object and fromJSON
+      //   normalizes only the history* keys - proven by the roundtrip test
+      //   test/pending-seq-evidence.test.mjs "Round 64 major 3".
+      // ★ CodeRabbit Round 63 (major 3): when the member list does NOT cover the full balance
+      //   (events from a legacy count-based prev gap can exceed the log-known coords), mark
+      //   pendingIncomplete so the settle path keeps the legacy planned deduction instead of
+      //   re-deriving the balance from members alone.
+      const keepHeadPending = (lo, hi, events) => {
+        const kept = (Array.isArray(result?.headSeqs) ? result.headSeqs : [])
+          .map(Number).filter((s) => Number.isFinite(s) && s >= lo && s <= hi);
+        return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b), ...(kept.length < events ? { pendingIncomplete: true } : {}) } : {};
+      };
       const covered = coveredCount;
       // 有旧缺口 ⇒ 扣掉这次真压掉的事件，游标推到 coveredEnd+1
       const remaining = remainingGap;
@@ -2316,11 +2413,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       // 尾部优先折叠留下新的前缀缺口时，必须写实际事件坐标 headFrom..headTo，
       // 不能用请求区间起点和事件条数推算，否则下次预选窗口不含任何欠账消息。
       if (uncoveredHead > 0 && Number.isFinite(actualHeadFrom) && Number.isFinite(actualHeadTo)) {
-        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining) } };
+        // ★ inline 复审（Major，镜像 PR #39 第十六轮）：离线折叠是**续折**——写回的头部缺口
+        //   带 resuming 计划前缀证据。稀疏缺口按真实节点切段时首段起点可晚于缺口起点
+        //   （缺口起点是日志消息坐标、首段是节点坐标），没有该证据 advanceGap 会拒绝前缀
+        //   推进，下一轮重折已提交区间。
+        return { offlineUncoveredHead: { from: actualHeadFrom, end: actualHeadTo, events: Math.max(uncoveredHead, remaining), resuming: true, ...keepHeadFolded(actualHeadFrom, actualHeadTo), ...keepHeadPending(actualHeadFrom, actualHeadTo, Math.max(uncoveredHead, remaining)) } };
       }
       const fallbackFrom = Number.isFinite(prevGap) && prevGap > 0 ? Math.max(gapFrom, Number(result?.coveredEnd ?? gapFrom) + 1) : gapFrom;
       const nextFrom = Number.isFinite(tailStart) ? tailStart : fallbackFrom;
-      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining } };
+      // ★ inline 复审（Major，镜像 PR #39 第十六轮）：同上，续折缺口带 resuming 前缀证据。
+      return { offlineUncoveredHead: { from: nextFrom, ...(Number.isFinite(tailEnd) ? { end: tailEnd } : {}), events: remaining, resuming: true, ...keepHeadFolded(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY), ...keepHeadPending(nextFrom, Number.isFinite(tailEnd) ? tailEnd : Number.POSITIVE_INFINITY, remaining) } };
     })(),
     ...(uncoveredTail > 0
       ? {
@@ -2328,10 +2430,137 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ...(Number.isFinite(Number(result?.uncoveredTailStart)) ? { from: Number(result.uncoveredTailStart) } : {}),
             ...(Number.isFinite(Number(result?.uncoveredTailEnd)) ? { end: Number(result.uncoveredTailEnd) } : {}),
             events: uncoveredTail,
+            // ★ CodeRabbit 第四十六轮（inline minor）：保留旧尾槽 foldedSeqs（过滤到新尾区间内）——
+            //   额外槽转移的排除证据在写回重建后得以延续，缺口间已折消息不会再次入模。
+            // ★ CodeRabbit 第四十六轮 + Round 58 (minor): preserve the old tail slot's foldedSeqs
+            //   (filtered to the new tail range) AND carry the old head slot's foldedSeqs too - a
+            //   split gap can leave a folded head coord inside the tail range. Exclusion evidence
+            //   survives the rebuild so folded messages are not re-sent.
+            ...(() => {
+              const allFolded = [...priorTailFolded, ...priorHeadFolded];
+              if (allFolded.length === 0) return {};
+              const tFrom = Number(result?.uncoveredTailStart);
+              const tEnd = Number(result?.uncoveredTailEnd);
+              const kept = Number.isFinite(tFrom) && Number.isFinite(tEnd)
+                ? allFolded.map(Number).filter((s) => Number.isFinite(s) && s >= tFrom && s <= tEnd)
+                : allFolded.map(Number).filter(Number.isFinite);
+              return kept.length > 0 ? { foldedSeqs: [...new Set(kept)] } : {};
+            })(),
+            // ★ CodeRabbit Round 60 (major) / data-format fix: exact pending foldable coords on
+            //   the tail slot as well, so the same front-evidence guard applies to tail gaps.
+            // ★ CodeRabbit Round 63 (major 3): the tail balance = known members + the unverified
+            //   span beyond the log. Only a member set covering the FULL balance (log reached the
+            //   range end) is complete; otherwise mark pendingIncomplete.
+            ...(() => {
+              const tFrom = Number(result?.uncoveredTailStart);
+              const tEnd = Number(result?.uncoveredTailEnd);
+              const kept = (Array.isArray(result?.tailSeqs) ? result.tailSeqs : [])
+                .map(Number).filter((s) => Number.isFinite(s)
+                  && (!Number.isFinite(tFrom) || s >= tFrom) && (!Number.isFinite(tEnd) || s <= tEnd));
+              return kept.length > 0 ? { pendingSeqs: [...new Set(kept)].sort((a, b) => a - b), ...(kept.length < uncoveredTail ? { pendingIncomplete: true } : {}) } : {};
+            })(),
           },
         }
       : {}),
   };
+
+  // ★ inline 复审（Major，镜像 PR #40 第二十八轮）：额外槽条目在写回后统一收缩——
+  //   被本次覆盖跨度**完整包含**的条目结清删除；**部分覆盖**的条目推进到覆盖之后（不再保留
+  //   已提交前缀——同预算重试必须能推进，否则 fromHead 永远选同一段）；与本轮新写尾槽同区间
+  //   的条目删除（尾槽已记录该责任，避免双份）；窗口外条目原样保留（archive-fold 单窗写回
+  //   不再抹掉窗口外欠账）。引擎路径的 retain 对精确同区间目标跳过重复登记。
+  {
+    const closeout = graphRef.closeout;
+    const rawExtra = closeout.offlineUncoveredExtra;
+    if (rawExtra !== undefined) {
+      const extraList = Array.isArray(rawExtra) ? rawExtra : [rawExtra];
+      // ★ inline 复审（Major，镜像 PR #40 第三十二轮）：从 result 读取已折消息序号——上一轮误读
+      //   只在 gather 作用域声明的 coveredSeqs，额外槽条目有效时抛 ReferenceError 中止写回（引擎
+      //   零产出、原欠账保留，是 arch1/arch3「写回分支抛错」的根因）。runOfflineFold 已返回该字段。
+      // ★ CodeRabbit Round 65 (major 3, question resolved): BOTH supported producers supply the
+      //   TOP-LEVEL result.coveredSeqs with the actually-sent members - the engine's
+      //   runOfflineFold (offline-fold.mjs ~1890: coveredSeqs.push(...seqs) per chunk) and
+      //   scripts/archive-fold.mjs (its applyOfflineFoldToGraph call passes `coveredSeqs: seqs`,
+      //   the same member list, pinned by the static source-contract assertion in
+      //   test/pending-seq-evidence.test.mjs "Round 64 major 2"). A missing field degrades to []
+      //   here only for a hypothetical third producer that never existed.
+      const coveredSeqs = Array.isArray(result?.coveredSeqs) ? result.coveredSeqs : [];
+      const tail = closeout.offlineUncoveredTail;
+      const tailFrom = Number(tail?.from ?? tail?.start);
+      const tailEnd = Number(tail?.end ?? tail?.to);
+      const kept = [];
+      for (const entry of extraList) {
+        if (!(entry?.events > 0)) continue;
+        const origFrom = Number(entry.from ?? entry.start);
+        let eFrom = origFrom;
+        const eEnd = Number(entry.end ?? entry.to);
+        if (!Number.isFinite(eFrom) || !Number.isFinite(eEnd) || eEnd < eFrom) continue;
+        let advanced = false;
+        // ★ inline 复审（Minor，镜像 PR #40 第三十一轮）：按**实际折入的消息数**扣减额外槽余额
+        //   ——entry.events 是可折消息条数，坐标跨度不是（{from:1,end:100,events:3} 的消息在
+        //   1/50/100，覆盖 [1,50] 按跨度扣 50 会删掉仍欠的 seq 100）。有逐坐标证据时按消息数
+        //   扣减并推进到最后一条已折消息之后；无证据时不按跨度扣减，原样保留（第三十一轮）。
+        // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：collectMessages 不排除已折消息，同一条
+        //   消息可能被重复折入（消息 1/30/60、每轮预算 1 条：折 1、折 30 后再折 30 ⇒ 余额扣到零
+        //   删槽，60 仍未折）。持久化已折坐标 foldedSeqs，**只扣本轮新折入**的消息；重复折入扣 0。
+        //   推进仍沿连续已折前缀（foldedAll 含往轮），不用最大已折序号越过内部未覆盖事件。
+        const prevFolded = Array.isArray(entry.foldedSeqs) ? entry.foldedSeqs : [];
+        const foldedHere = coveredSeqs.filter((seq) => seq >= eFrom && seq <= eEnd);
+        const prevSet = new Set(prevFolded);
+        const newFolded = foldedHere.filter((seq) => !prevSet.has(seq));
+        const foldedAll = Array.from(new Set([...prevFolded, ...foldedHere]));
+        const allSet = new Set(foldedAll);
+        // ★ CodeRabbit Round 67 (minor 2): keep the entry's pendingSeqs in sync with the folded
+        //   evidence - remove this round's covered coords and drop coords outside the advanced
+        //   range, or advanceGap keeps defending an already-folded member forever (it is both
+        //   "to process" and "excluded", so the entry can never clear). A subset of an incomplete
+        //   set stays incomplete; an empty list drops back to legacy count semantics.
+        const pendingSync = (lo, hi) => {
+          if (!Array.isArray(entry.pendingSeqs)) return {};
+          const keptPending = [...new Set(entry.pendingSeqs.map(Number).filter(Number.isFinite))]
+            .filter((s) => !allSet.has(s) && s >= lo && s <= hi).sort((a, b) => a - b);
+          return keptPending.length > 0
+            ? { pendingSeqs: keptPending, ...(entry.pendingIncomplete === true ? { pendingIncomplete: true } : {}) }
+            : {};
+        };
+        if (newFolded.length > 0) {
+          const remain = Math.max(0, Number(entry.events) - newFolded.length);
+          if (remain <= 0) continue;
+          let cursor = eFrom;
+          while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
+          if (cursor > eEnd) {
+            kept.push({ ...entry, foldedSeqs: foldedAll, ...pendingSync(eFrom, eEnd) });
+            continue;
+          }
+          eFrom = cursor;
+          entry.events = remain;
+          advanced = true;
+        }
+        entry.foldedSeqs = foldedAll;
+        // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：推进后的额外缺口**完整落入**新尾缺口区间
+        //   时，尾槽已承担该责任，删除条目避免同一消息重复计债。部分重叠时保留两者（估计偏大但不
+        //   阻断补折；无剩余消息坐标证据，不能安全拆分）。
+        if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd)
+          && eFrom >= tailFrom && eEnd <= tailEnd) {
+          // ★ inline 复审（Minor，镜像 PR #42 第三十九轮 #7）：端点包含只证明职责转移，已折坐标
+          //   证据不得随条目丢弃——否则尾缺口后续被重新定标时引擎无法排除已折消息、同一批
+          //   消息再次送模型。尾槽继承条目的 foldedSeqs（并集去重）。
+          if (tail && Array.isArray(entry.foldedSeqs) && entry.foldedSeqs.length > 0) {
+            const prevTailFolded = Array.isArray(tail.foldedSeqs) ? tail.foldedSeqs : [];
+            tail.foldedSeqs = [...new Set([...prevTailFolded, ...entry.foldedSeqs])];
+          }
+          continue;
+        }
+        kept.push({ ...entry, from: eFrom, end: eEnd, ...(advanced ? { resuming: true } : {}), ...pendingSync(eFrom, eEnd) });
+      }
+      if (kept.length > 0) closeout.offlineUncoveredExtra = Array.isArray(rawExtra) ? kept : kept[0];
+      else delete closeout.offlineUncoveredExtra;
+      // ★ inline 复审（Minor，镜像 PR #40 第三十四轮）：保留额外槽条目时标记 partial——否则
+      //   closeout.partial 与额外槽余额不一致（closeoutSettles 只读 partial），且 retainOfflineTargets
+      //   对无 partial 的状态会删除 chunkedThrough，续折游标丢失。
+      if (kept.length > 0) closeout.partial = true;
+    }
+  }
   // 截断区间与未覆盖头/尾可能是不同区间：用独立的 redoRanges 保留每个截断区间的重做责任，
   // 不再借用 offlineUncoveredTail（否则 uncoveredTail>0 时截断前缀永远失去重做目标）。
   const chunkSpans = chunks.map((c) => ({
@@ -2349,6 +2578,19 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
       const { seqs: _ignored, ...rest } = r;
       return rest;
     };
+    // ★ CodeRabbit Round 52 (outside-diff major): a shrink branch narrows the range to a
+    //   sub-window. Build the shrunk record dropping seqs and filtering foldedSeqs to the new
+    //   [from, end] so the record only carries exclusion evidence relevant to its own window
+    //   (window-outside coords would otherwise leak into the global exclusion set).
+    const shrunkRedo = (r, patch) => {
+      const { seqs: _s, foldedSeqs: _f, ...rest } = r;
+      const from = patch.from ?? rest.from;
+      const to = patch.end ?? rest.end;
+      const folded = Array.isArray(r.foldedSeqs)
+        ? [...new Set(r.foldedSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= from && s <= to))]
+        : [];
+      return { ...rest, ...patch, ...(folded.length > 0 ? { foldedSeqs: folded } : {}) };
+    };
     for (const cut of cuts) {
       if (!Number.isFinite(cut.start) || !Number.isFinite(cut.end) || cut.end < cut.start) continue;
       const cutSeqs = Array.isArray(cut.seqs) && cut.seqs.length > 0 ? cut.seqs : null;
@@ -2361,29 +2603,33 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           const remain = rSeqs.filter((seq) => !cutSet.has(seq));
           if (remain.length === rSeqs.length) { next.push(r); continue; }
           if (remain.length === 0) continue;
-          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain });
+          // ★ CodeRabbit Round 53 (review 3a): record the cut-away members in foldedSeqs so the next
+          //   round excludes them. Without this, a folded member sitting between min(remain) and
+          //   max(remain) has no exclusion record - and once a mixed merge drops pureRedo (so the
+          //   engine's member whitelist no longer constrains the window), it gets re-sent to the model.
+          const cutFolded = [...new Set([...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []), ...rSeqs.filter((s) => cutSet.has(s))])];
+          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain, foldedSeqs: cutFolded });
           continue;
         }
         if (cutSeqs) {
-          const inside = cutSeqs.filter((seq) => seq >= r.from && seq <= r.end);
+          // ★ CodeRabbit Round 54 (major): exclude coords already in foldedSeqs BEFORE computing the
+          //   deduction. The mixed-target path (closeout-plan strips redo-envelope exclusions) can
+          //   re-send an already-folded coord; without this, a repeated completion deducts the balance
+          //   a second time and repeated re-folds can drive it to zero while other members are still
+          //   unfinished. Only genuinely new coords deduct.
+          const alreadyFolded = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []);
+          const inside = cutSeqs.filter((seq) => seq >= r.from && seq <= r.end && !alreadyFolded.has(seq));
           if (inside.length === 0) { next.push(r); continue; }
           const rEvents = Math.max(1, Number(r.events) || r.end - r.from + 1);
           const remainEvents = Math.max(0, rEvents - inside.length);
           if (remainEvents === 0) continue;
-          const minCut = Math.min(...inside);
-          const maxCut = Math.max(...inside);
-          const hasLeft = r.from < minCut;
-          const hasRight = maxCut < r.end;
-          if (hasLeft && !hasRight) { next.push({ ...stripSeqs(r), end: minCut - 1, events: remainEvents }); continue; }
-          if (!hasLeft && hasRight) { next.push({ ...stripSeqs(r), from: maxCut + 1, events: remainEvents }); continue; }
-          if (hasLeft && hasRight) {
-            const leftEvents = remainEvents > 1 ? Math.min(remainEvents - 1, Math.max(1, Math.ceil(remainEvents / 2))) : 0;
-            const rightEvents = remainEvents - leftEvents;
-            if (leftEvents > 0) next.push({ ...stripSeqs(r), end: minCut - 1, events: leftEvents });
-            if (rightEvents > 0) next.push({ ...stripSeqs(r), from: maxCut + 1, events: rightEvents });
-            continue;
-          }
-          // 已知覆盖坐标已夹住整个旧区间但事件数仍有剩余：没有可安全定位的坐标，交回下一轮按实际消息收敛。
+          // ★ CodeRabbit Round 53 (inline major): a no-seqs redo range can't be shrunk by the
+          //   sent members' endpoints - toolCap-skipped tool lines' following text is still
+          //   accepted, so unsent members may sit between minCut and maxCut. Preserve the whole
+          //   window and merge the sent coords (inside) into foldedSeqs instead, so the unsent
+          //   members keep their coordinate responsibility and the next round excludes the sent ones.
+          const mergedFolded = [...new Set([...inside, ...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : [])])];
+          next.push({ ...stripSeqs(r), events: remainEvents, foldedSeqs: mergedFolded });
           continue;
         }
         // 没有 seq 元数据的历史区间：按重叠范围与事件数扣减（保守，不按跨度追加欠账）。
@@ -2397,9 +2643,9 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         const remainEvents = Math.max(0, rEvents - cutEvents);
         if (remainEvents === 0) continue;
         if (overlapFrom === r.from) {
-          next.push({ ...stripSeqs(r), from: overlapTo + 1, events: remainEvents });
+          next.push(shrunkRedo(r, { from: overlapTo + 1, events: remainEvents }));
         } else if (overlapTo === r.end) {
-          next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: remainEvents });
+          next.push(shrunkRedo(r, { end: overlapFrom - 1, events: remainEvents }));
         } else {
           const leftSpan = overlapFrom - r.from;
           const rightSpan = r.end - overlapTo;
@@ -2407,8 +2653,8 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
             ? Math.min(remainEvents - 1, Math.max(1, Math.round(remainEvents * leftSpan / Math.max(1, leftSpan + rightSpan))))
             : 0;
           const rightEvents = remainEvents - leftEvents;
-          if (leftEvents > 0) next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: leftEvents });
-          if (rightEvents > 0) next.push({ ...stripSeqs(r), from: overlapTo + 1, events: rightEvents });
+          if (leftEvents > 0) next.push(shrunkRedo(r, { end: overlapFrom - 1, events: leftEvents }));
+          if (rightEvents > 0) next.push(shrunkRedo(r, { from: overlapTo + 1, events: rightEvents }));
         }
       }
       out = next.filter((r) => r.end >= r.from && (r.events === undefined || r.events > 0));
@@ -2416,18 +2662,22 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     return out;
   };
   let redoRanges = subtractRedoCuts(priorRedoRanges, chunkSpans.filter((c) => c.complete));
-  const lastWroteChunk = chunks[chunks.length - 1];
-  // 只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
-  // 旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
-  const lastWroteTruncated = isTruncatedFinish(lastWroteChunk?.finish);
-  if (lastWroteTruncated) {
-    const redoEnd = Number(lastWroteChunk.end);
-    const redoFrom = Number(lastWroteChunk.start);
+  // ★ CodeRabbit Round 62 (major 3, verified): both supported producers of this result force a
+  //   single chunk (engine runOfflineFold passes maxChunks:1, engine.mjs:6009;
+  //   scripts/archive-fold.mjs constructs exactly one chunk), so the mixed multi-chunk
+  //   truncation case cannot arise today. Register redo for EVERY truncated chunk anyway so a
+  //   future multi-chunk caller can never deduct a truncated segment's balance without its redo.
+  //   只对上游明确报告截断 finish（max-tokens / length）的折痕登记重做责任；
+  //   旧测试模型的短正文启发式 truncated 不是明确截断，不改变历史结算契约。
+  for (const wroteChunk of chunks) {
+    if (!isTruncatedFinish(wroteChunk?.finish)) continue;
+    const redoEnd = Number(wroteChunk.end);
+    const redoFrom = Number(wroteChunk.start);
     if (Number.isFinite(redoFrom) && Number.isFinite(redoEnd) && redoEnd >= redoFrom) {
-      const chunkSeqs = Array.isArray(lastWroteChunk.seqs) && lastWroteChunk.seqs.length > 0
-        ? lastWroteChunk.seqs.map(Number).filter(Number.isFinite)
+      const chunkSeqs = Array.isArray(wroteChunk.seqs) && wroteChunk.seqs.length > 0
+        ? wroteChunk.seqs.map(Number).filter(Number.isFinite)
         : null;
-      const redoEvents = chunkSeqs !== null ? chunkSeqs.length : Math.max(1, Number(lastWroteChunk.messages) || (redoEnd - redoFrom + 1));
+      const redoEvents = chunkSeqs !== null ? chunkSeqs.length : Math.max(1, Number(wroteChunk.messages) || (redoEnd - redoFrom + 1));
       // 已有重做区间完整覆盖新截断区间时不重复登记；否则用新的更宽区间替代被覆盖的旧区间。
       const alreadyCovered = redoRanges.some((r) => {
         if (chunkSeqs !== null && Array.isArray(r.seqs) && r.seqs.length > 0) {
@@ -2437,8 +2687,31 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         return r.from <= redoFrom && r.end >= redoEnd;
       });
       if (!alreadyCovered) {
-        redoRanges = redoRanges.filter((r) => !(redoFrom <= r.from && redoEnd >= r.end));
-        redoRanges.push({ from: redoFrom, end: redoEnd, events: redoEvents, ...(chunkSeqs === null ? {} : { seqs: chunkSeqs }) });
+        // ★ CodeRabbit 第四十五轮（major 2）：新回执外包区间完整包含旧记录时，按实际成员核对再注销——
+        //   旧记录的责任坐标若未被本轮实际发送（chunkSeqs）接管，必须保留，否则注销一笔从未交给本次
+        //   模型处理的旧任务（基线归档不为这组额外缺口发起同一请求，也不把截断状态交给该替换分支；
+        //   引擎严格按序号采集也救不回已消失的中间旧任务）。仅当双方都有 seqs 可核对时做成员级
+        //   保留；无 seq 元数据时维持区间扣减（无法核对成员，保守不注销）。
+        const chunkSet = chunkSeqs !== null ? new Set(chunkSeqs) : null;
+        redoRanges = redoRanges.flatMap((r) => {
+          if (!(redoFrom <= r.from && redoEnd >= r.end)) return [r];
+          if (chunkSet === null) return [r];
+          const rSeqs = Array.isArray(r.seqs) && r.seqs.length > 0 ? r.seqs.map(Number) : null;
+          if (rSeqs === null) return [r];
+          const remain = rSeqs.filter((s) => !chunkSet.has(s));
+          if (remain.length === 0) return [];
+          return [{ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain }];
+        });
+        // ★ CodeRabbit Round 57 (major): a truncated chunk without seqs can't confirm its foldable
+        //   members. Register membersUnconfirmed with the coordinate span (not a message count) so the
+        //   settlement doesn't treat the span as a message balance that never settles, and a later
+        //   complete log can refine or clear it - mirroring the single-segment truncation registration.
+        redoRanges.push({
+          from: redoFrom,
+          end: redoEnd,
+          events: chunkSeqs !== null ? redoEvents : (redoEnd - redoFrom + 1),
+          ...(chunkSeqs !== null ? { seqs: chunkSeqs } : { membersUnconfirmed: true }),
+        });
       }
     }
   }
@@ -2447,7 +2720,7 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
     graphRef.closeout.partial = true;
   }
   return {
-    marksAdded: chunks.length, partial: partial || redoRanges.length > 0,
+    marksAdded: chunks.length, partial: partial || redoRanges.length > 0 || graphRef.closeout.partial === true,
     ...(pending.length ? { pendingUsage: Promise.all(pending).then(receipts => receipts.filter(Boolean)) } : {}),
   };
 }

@@ -3,7 +3,17 @@ import { afterAll, beforeAll, mock, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as adaptiveReal from '../lib/adaptive.js'
 import { adaptiveProjectKey } from '../lib/adaptive.js'
+
+// Snapshot the real exports BEFORE mock.module - bun's mocked namespace forwards live to the
+// mock, so spreading it inside the factory factory would recurse into the wrapper itself.
+const {
+  adaptiveHome: adaptiveHomeReal, adaptiveStorePath: adaptiveStorePathReal,
+  scanZstdFrames: scanZstdFramesReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
+  readAdaptiveStore: readAdaptiveStoreReal, writeAdaptiveStore: writeAdaptiveStoreReal,
+  createAdaptiveTuning: createAdaptiveTuningReal, normalizeAdaptiveConfig: normalizeAdaptiveConfigReal,
+} = adaptiveReal
 
 // The developer's saved tool visibility and compression preferences are not test fixtures.
 let previousHome
@@ -52,6 +62,26 @@ mock.module('@deepseek-ai/dsh-tools', () => ({
 }))
 
 const nestedOutcome = { isError: false, content: [{ type: 'text', text: 'nested ok' }] }
+
+// ★ CodeRabbit Round 67 (minor 3): count the STARTUP scan entry instead of polling the store
+//   file - a timestamp-based negative assertion can false-pass when an (inverted-condition)
+//   async scan has not written yet, and a shared store cannot tell which instance scanned.
+const adaptiveScanCalls = { count: 0 }
+mock.module('../lib/adaptive.js', () => ({
+  adaptiveHome: adaptiveHomeReal, adaptiveStorePath: adaptiveStorePathReal, adaptiveProjectKey,
+  scanZstdFrames: scanZstdFramesReal, evaluateAdaptiveProject: evaluateAdaptiveProjectReal,
+  readAdaptiveStore: readAdaptiveStoreReal, writeAdaptiveStore: writeAdaptiveStoreReal,
+  normalizeAdaptiveConfig: normalizeAdaptiveConfigReal,
+  createAdaptiveTuning: (raw, deps) => {
+    const instance = createAdaptiveTuningReal(raw, deps)
+    return new Proxy(instance, {
+      get(target, prop, receiver) {
+        if (prop === 'refresh') return (...args) => { adaptiveScanCalls.count += 1; return target.refresh(...args) }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+  },
+}))
 
 mock.module('@deepseek-ai/dsh-tools/pipeline', () => ({
   ToolExecutionPipeline: class ToolExecutionPipeline {
@@ -635,11 +665,13 @@ test('config schema keeps includePlugins volatile and accepts eager:false', () =
   assert.equal(Config({ ptcSlim: 'on' }).ptcSlim, 'on')
   assert.equal(parsed.adaptive.enabled, false)
   assert.equal(parsed.adaptive.dryRun, true)
+  assert.equal(parsed.adaptive.autoScan, false)
   assert.deepEqual([...parsed.adaptive.windows], [7, 30])
   assert.equal(parsed.adaptive.minSamples, 200)
   assert.equal(parsed.adaptive.promoteMinCalls, 3)
   assert.equal(parsed.adaptive.demoteIdleDays, 30)
   assert.equal(Config({ adaptive: { enabled: true, dryRun: false } }).adaptive.enabled, true)
+  assert.equal(Config({ adaptive: { enabled: true, autoScan: true } }).adaptive.autoScan, true)
 })
 
 test('ptcSlim is opt-in and folds tools:sdk only in on mode', async () => {
@@ -1956,6 +1988,31 @@ test('adaptive overlay adds an auto-promoted tool to a new agent view only', asy
     assert.ok(restricted.at(-1).allow.includes('other_hot'), 'a directory change re-applies the other project overlay')
     assert.ok(!restricted.at(-1).allow.includes('research_a'))
     await new Promise(resolve => setTimeout(resolve, 20))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    mount()
+  }
+})
+
+test('adaptive scans at startup only when autoScan is enabled', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const previous = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'lazy-adaptive-autoscan-'))
+  process.env.DSH_HOME = home
+  try {
+    const dir = join(home, 'plugins-data', 'dsh-lazy-tools')
+    mkdirSync(dir, { recursive: true })
+    const storePath = join(dir, 'adaptive.json')
+    writeFileSync(storePath, JSON.stringify({ version: 1, updatedAt: 1, scan: null, projects: {} }))
+    definitions = liveDefinitions()
+    restricted.length = 0
+    adaptiveScanCalls.count = 0
+    apply(makeContext(), { adaptive: { enabled: true, dryRun: true } })
+    assert.equal(adaptiveScanCalls.count, 0, 'no startup scan entry by default (call-count, not timing)')
+    apply(makeContext(), { adaptive: { enabled: true, dryRun: true, autoScan: true } })
+    assert.equal(adaptiveScanCalls.count, 1, 'autoScan runs exactly one startup scan entry')
   } finally {
     rmSync(home, { recursive: true, force: true })
     if (previous === undefined) delete process.env.DSH_HOME

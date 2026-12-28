@@ -158,13 +158,14 @@
 
 ### 自适应常驻调优（`adaptive`）
 
-默认关闭。数据只来自本机 `<DSH_HOME>/sessions` 的会话日志，由插件在后台扫描，不在模型步骤内执行；只保留每个工具在 7 天和 30 天窗口的调用次数、覆盖会话数及最后调用时间，不保存提示词或工具输出。
+默认关闭。数据只来自本机 `<DSH_HOME>/sessions` 的会话日志，由插件在后台按需扫描，不在模型步骤内执行；只保留每个工具在 7 天和 30 天窗口的调用次数、覆盖会话数及最后调用时间，不保存提示词或工具输出。
 
 - 用 `adaptive.enabled: true` 开启。默认 `dryRun: true` 只把候选和依据显示在「工具放行 → 调用统计」下方，不改变工具可见性；确认结果后设 `dryRun: false` 才会把 `promote` 候选加入自动覆盖层。
+- 启动扫描默认不执行：设 `autoScan: true` 才会在插件启动时后台扫描一次；默认只在面板「重新扫描」或 `/adaptive` API 调用时读取日志。
 - 项目（会话 cwd）的 30 天样本达到 `minSamples`（默认 200 次调用）和 `minSessions`（默认 2 个会话）后，近期窗口（`windows[0]`，默认 7 天）内调用达到 `promoteMinCalls`（默认 3）且覆盖 `promoteMinSessions`（默认 2）个会话的工具才会成为 promote 候选。
 - 自动加入过的工具距上次调用超过 `demoteIdleDays`（默认 30 天）时撤回。手工 `eager`、`projects`、`noDefer` 和受保护工具（受保护名单、条件工具、`run_code` 等）不会被自动改成收纳；`neverPromote` 支持精确名字或 `*` 通配。
 - 自动结果只写入 `<DSH_HOME>/plugins-data/dsh-lazy-tools/adaptive.json` 的独立覆盖层，不改写 `eager.json`。候选在新建会话读取的冻结快照里生效，已有会话不变。面板「调用统计」下的「重新扫描」重新读取日志，「清空结果」清除覆盖层与缓存。
-- 首次启用时先读缓存，再异步扫描；损坏或缺失的缓存按空配置处理。扫描容忍损坏的 zstd 帧和半行，坏帧与半行单独计数后跳过；文件数、总字节有上限。
+- 开启 `autoScan` 时启动先读缓存，再异步扫描一次；损坏或缺失的缓存按空配置处理。扫描容忍损坏的 zstd 帧和半行，坏帧与半行单独计数后跳过；文件数、总字节有上限，长文件边解析边让出事件循环。
 
 ### 按 Agent 预设和功能收纳
 
@@ -277,6 +278,8 @@ DSH 0.3 的 `dsh-action-cards` 不再自带 `propose_action`。插件为已注�
 
 默认包含 `bash`、`ops_bash`、`shell`、`run_terminal_command`、`git_status`、`git_log`、`git_diff`、`run_tests`、`pytest` 和 `eslint`。填写包含列表会替换这组默认值。对于额外指定的纯文本工具，只处理已知的通过行和进度行。排除列表优先，可使用 `git_*` 这样的前缀规则。
 
+`compressionPwsh: true`（默认 `false`）把 Windows 的 `pwsh` 工具加入这组默认值。pwsh 只接受单条纯命令：含 PowerShell 变量、子表达式、脚本块、管道、重定向、多行或结构化参数（`--json`、`--format` 等）的输入一律跳过，识别出的输出也只限上表中的 Git、测试、构建与静态检查形态。在面板包含列表里手动加入 `pwsh` 同样适用这套保守分类。pwsh 在工具面板中与 bash 一样归入「代码」分类。
+
 DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `value`、退出码和附加上下文都保持原样。直接调用和工具箱转发都只在最终展示时压缩。
 
 `run_code` 中多次调用 `inspect()` 时，插件会逐段核对原文。只有完整匹配子工具最终输出、达到字符下限且预计节省至少 20% 的段落才会压缩。每段单独计数并附带回看编号，其他文字原样保留。只打印摘要、截取片段或把说明和结果拼成一个字符串时，该段会跳过。
@@ -296,6 +299,8 @@ DSH 的 `tools/post-execute` 只调整模型看到的 `content`。工具的 `val
 默认 `off`。设为 `dry` 时只统计可折叠的字符数并显示在「输出压缩」页，不改写提示词；设为 `on` 时在 `system-prompt/assemble` 后把 `tools:sdk` 段落中生成的 `interface ToolOutputMap { ... }` 替换为 `type ToolOutputMap = { [K in keyof ToolArgsMap]: unknown };`，紧邻的 `type ToolName` 和 `tools` 声明仍成立。`ToolArgsMap`、参数说明和调用签名完整保留，运行时行为不变。
 
 只替换结构完整、可识别的生成块：内容截断、已经折叠、`complete` 独占的提示词段落或结构不符时原样跳过。折叠后模型读不到返回字段的类型，需要精确返回类型时保持关闭。
+
+排障提示：宿主在 Windows 上默认以 `persistent-in-memory` 运行 PTC 运行时，没有空闲过期机制——每个常驻 worker 固定对应一对 `DeepSeek Harness.exe` 进程（每对约 124 MiB 私有内存），随存活会话与子代理持续累积。`ptcSlim` 只折叠提示词，不管理进程生命周期；若宿主内存持续增长，可在 DSH 部署配置的 `ptc-runtime` 段把 `executionMode` 切换为 `per-call` 并重启宿主（有每次调用冷启动开销，且需确认与 `ui-cua` 等依赖常驻运行时的功能兼容）。上游讨论见 [deepseek-ai/deepseek-harness#14401](https://github.com/deepseek-ai/deepseek-harness/discussions/14401)。
 
 ### 带历史复制到另一模式
 
@@ -490,10 +495,12 @@ dsh plugin --profile desktop add link:/absolute/path/to/dsh-lazy-tools
     compressionMinChars: 1200     # 触发下限，允许 256 到 65536
     compressionTools: []          # 空列表使用内置范围，也可指定精确名称
     compressionExclude: []        # 优先排除，可用结尾的 * 匹配前缀
+    compressionPwsh: false        # true 时把 pwsh 纳入默认压缩范围；仅单条纯命令
     ptcSlim: off                  # off / dry / on：折叠 tools:sdk 的 ToolOutputMap 返回类型
     adaptive:                     # 可选：按本地会话日志自动常驻高频工具，默认关闭
       enabled: false
       dryRun: true
+      autoScan: false            # true 时插件启动即后台扫描一次；默认手动扫描
       windows: [7, 30]
       minSamples: 200
       promoteMinCalls: 3

@@ -28,7 +28,8 @@ const END = "<!-- C-INDEX:END -->";
 export function parseEntries(text) {
   const out = [];
   for (const line of text.split(String.fromCharCode(10))) {
-    const m = line.match(/^### (C\d+) · (.+)$/);
+    // CRLF checkouts leave a trailing \r on every split line; strip it before matching.
+    const m = line.replace(/\r$/, "").match(/^### (C\d+) · (.+)$/);
     if (!m) continue;
     out.push({ id: m[1], title: m[2].trim() });
   }

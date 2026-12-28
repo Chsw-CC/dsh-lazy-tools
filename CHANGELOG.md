@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in `compressionPwsh` (default `false`) to include the Windows `pwsh` tool in the built-in output-compression adapters (#44). pwsh accepts only a single plain command: variables, subexpressions, script blocks, pipes, redirection, multi-line input and structured flags are never compressed, and the recognized shapes stay limited to the existing git/test/build/lint/match formatters. `pwsh` now also groups under the `code` category in the tool panel like the other shell entries.
+- Make the adaptive startup log scan opt-in via `adaptive.autoScan` (default `false`, #46): the profile is refreshed on demand from the panel or the `/adaptive` API instead of at every plugin start. Merge the two-pass session-log scan into a single parse per line and yield to the event loop every 4,096 lines so a long scan stops blocking the host. Scan budgets are unchanged.
+- Document the Windows `persistent-in-memory` PTC worker accumulation and the host-side `executionMode: per-call` workaround in the README PTC chapter (#45). The plugin itself does not manage process lifecycles.
+
 ## 2.4.0
 
 - Add 「调用统计 → 一键收纳」: hint share above 50% or deferral-restricted tools stay direct; above 35% uses the existing usage-frequency recommendation; the rest are deferred. The bulk plan validates unique known names and writes only the current scope.

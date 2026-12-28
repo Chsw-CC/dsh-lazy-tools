@@ -34,7 +34,7 @@ test('a stalled optional roster does not disable access management for active pr
 })
 
 test('classify tool functions and keep direct tools protected across overlapping rules', () => {
-  for (const [name, category] of Object.entries({ ops_bash: 'code', ops_read_files: 'files',
+  for (const [name, category] of Object.entries({ ops_bash: 'code', pwsh: 'code', ops_read_files: 'files',
     ui_render: 'interface', ego_click: 'browser', edit_image: 'media', session_create: 'session',
     mcp__deepwiki__read_wiki_contents: 'research', 'mcp__tencent-docs__sheet.add_sheet': 'office',
     ops_load_sdk: 'host', sql_query: 'data', unrelated: 'other' })) assert.equal(categoryOf(name), category, name)

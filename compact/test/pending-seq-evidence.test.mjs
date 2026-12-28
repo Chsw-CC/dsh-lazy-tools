@@ -1,0 +1,273 @@
+/**
+ * pending-seq-evidence.test.mjs —— B 方向：缺口携带逐消息前部证据（Round 60 Major 2 根治）
+ *
+ * 由来：`planChunkedCloseout` 按棋谱节点坐标切段，而 `offlineUncoveredHead` 按日志可折消息坐标
+ * 重建。两者不一致时，resuming 前缀跳跃会越过缺口前部尚未折到的消息：
+ *   缺口 [10,100]、待折消息 10/50/100、棋谱节点 50/60/100 ⇒ 首段 [50,60]、次段 [100,100]，
+ *   余额被扣光、缺口被删，消息 10 既没进模型也没移交重做。
+ *
+ * 解法（数据格式层，向后兼容）：离线写回把真实可折消息坐标写进缺口的 `pendingSeqs`；
+ * `advanceGap` 拒绝越过任何 pendingSeq 的前缀跳跃，并在结清前核对剩余 pendingSeq。
+ * 旧格式（无 pendingSeqs）保持 Round 16 稀疏续段语义，不受影响。
+ */
+import { advanceGap, applyCloseoutOutcome, closeoutTargets } from "../src/rooms/closeout-plan.mjs";
+import { debtOfGraph } from "../src/rooms/closeout-backfill.mjs";
+import { uncoveredFoldable } from "../src/rooms/offline-fold.mjs";
+import { fromJSON, GRAPH_VERSION, toJSON } from "../src/rooms/kifu-model.mjs";
+import nodeFs from "node:fs";
+import nodePath from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const tests = {};
+
+tests["uncoveredFoldable 输出前部/尾部逐消息坐标证据"] = (t) => {
+  const events = [
+    { seq: 10, type: "user/message", data: { content: "a" } },
+    { seq: 20, type: "turn", text: "" },
+    { seq: 50, type: "user/message", data: { content: "b" } },
+    { seq: 60, type: "assistant/message", data: { content: "c" } },
+    { seq: 100, type: "user/message", data: { content: "d" } },
+  ];
+  const r = uncoveredFoldable(events, { rangeStart: 10, rangeEnd: 100, coveredStart: 50, coveredEnd: 60 });
+  t.eq(r.uncoveredHead, 1, "前部 1 条可折消息");
+  t.eq(r.headSeqs, [10], "前部精确坐标 = [10]");
+  t.eq(r.tailSeqs, [100], "尾部精确坐标 = [100]");
+};
+
+tests["pendingSeqs 阻止 resuming 前缀跳跃越过缺口前部消息"] = (t) => {
+  // Round 60 Major 2 原样反例：两段节点坐标段扣光 3 条余额，但消息 10 从未被提交。
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 50, end: 60, events: 2 },
+    { start: 100, end: 100, events: 1 },
+  ], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "缺口不得被删——消息 10 仍未覆盖");
+  t.eq(next.offlineUncoveredHead.from, 10, "缺口前部保持 10");
+  t.eq(next.offlineUncoveredHead.pendingSeqs, [10, 50], "剩余前部证据 = [10,50]");
+  t.ok(next.offlineUncoveredHead.events >= 2, "余额至少覆盖两条剩余消息");
+};
+
+tests["pendingSeqs 在全部消息确实被提交后可结清"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 10, end: 60, events: 2 },
+    { start: 100, end: 100, events: 1 },
+  ], false);
+  t.eq(next.offlineUncoveredHead, undefined, "首段从缺口起点起且覆盖证据齐全 ⇒ 可结清");
+};
+
+tests["无 pendingSeqs 的旧格式保持 Round 16 稀疏续段语义"] = (t) => {
+  const next = { offlineUncoveredHead: { from: 30, end: 100, events: 10, resuming: true } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 31, end: 60, events: 4 }], false);
+  t.eq(next.offlineUncoveredHead.from, 61, "旧稀疏续段仍推进游标到 61");
+  t.eq(next.offlineUncoveredHead.pendingSeqs, undefined, "旧格式不凭空新增证据字段");
+};
+
+tests["Round 62 major 1：后续段也不得跳过未处理坐标（逐段守卫）"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 10, end: 10, events: 1 },
+    { start: 60, end: 60, events: 1 },
+    { start: 100, end: 100, events: 1 },
+  ], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "首段推进后，后续段不得跳过消息 50");
+  // 消息 10 由首段 [10,10] 覆盖；消息 100 由尾对齐段 [100,100] 经后端扣减合法覆盖；
+  // 只有消息 50 被中段 [60,60] 跳过 ⇒ 剩余证据恰为 [50]。
+  t.eq(next.offlineUncoveredHead.pendingSeqs, [50], "剩余前部证据 = [50]");
+};
+
+tests["Round 62 major 2：结算按真实成员扣减，未覆盖成员保留在缺口"] = (t) => {
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] } };
+  // applyCloseoutOutcome 是纯函数：结果在返回值里，不改入参。
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+      { start: 100, end: 100, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "计划计数扣到 0 也不得删除带成员证据的缺口");
+  t.eq(head.pendingSeqs, [50], "消息 50 未被任何段覆盖 ⇒ 保留成员证据");
+  t.eq(head.events, 1, "余额按剩余成员数（1）");
+};
+
+tests["Round 62 major 4：pendingSeqs 贯通 debtOfGraph 与 closeoutTargets"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: { partial: true, offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] } },
+  };
+  const debt = debtOfGraph(g);
+  t.eq(debt.gap?.pendingSeqs, [10, 50, 100], "debt.gap 携带精确坐标");
+  const plan = closeoutTargets(debt, g.closeout);
+  t.eq(plan.targets[0]?.pendingSeqs, [10, 50, 100], "closeoutTargets 目标携带精确坐标");
+};
+
+tests["Round 63 minor：offlineVerifiedThrough 计入已提交边界"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 20, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 200 } },
+    closeout: { partial: true, chunkedFolded: 1, offlineVerifiedThrough: 200 },
+  };
+  t.eq(debtOfGraph(g).tail, 0, "在线段提交终点转存 offlineVerifiedThrough 后尾巴必须归零");
+  const g2 = { ...g, closeout: { ...g.closeout, offlineVerifiedThrough: 100 } };
+  t.eq(debtOfGraph(g2).tail, 100, "核实边界之后的仍是真实新尾债");
+};
+
+tests["Round 63 major 1：结算游标不得越过剩余成员（截断跳段钳制）"] = (t) => {
+  const base = { offlineUncoveredHead: { from: 10, end: 150, events: 4, pendingSeqs: [10, 50, 60, 150] } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 2, chunks: 2,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "消息 50 未被覆盖 ⇒ 缺口保留");
+  t.eq(head.from, 50, "游标钳制到被跳过的成员 50，不得写 from:61 丢掉它");
+  t.eq(head.pendingSeqs, [50, 150], "剩余成员证据完整");
+};
+
+tests["Round 63 major 3：不完整成员集不得按成员数清余额（未核实跨度保留）"] = (t) => {
+  // 尾缺口余额 = 已知成员 40 + 日志未及的 51-100 未核实跨度（events 51, pendingSeqs [40], 标记不完整）。
+  const base = { offlineUncoveredTail: { from: 40, end: 100, events: 51, pendingSeqs: [40], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 1, chunks: 1,
+    covered: [{ start: 40, end: 40, events: 1, truncated: true }],
+  });
+  const tail = out.offlineUncoveredTail;
+  t.ok(tail !== undefined, "唯一已知成员被截断段覆盖也不得删除整条缺口");
+  t.ok(tail.events >= 50, `未核实跨度必须保留（events=${tail.events}）`);
+  t.ok(out.redoRanges?.some((r) => Number(r.from) <= 40 && Number(r.end) >= 40), "成员 40 由截断 redo 承接");
+};
+
+tests["Round 63 major 2：普通子区间归并保留 pendingSeqs"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 150 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 150, events: 4, pendingSeqs: [10, 50, 60, 150] },
+      redoRanges: [{ from: 40, end: 70, events: 2 }],
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const mixed = plan.targets.find((target) => Array.isArray(target.normalParts));
+  t.ok(mixed !== undefined, "普通缺口与 redo 合并出混合目标");
+  t.eq(mixed.normalParts?.[0]?.pendingSeqs, [10, 50, 60, 150], "normalParts 重建保留成员证据");
+};
+
+tests["Round 64 major 1：一边有成员一边只有余额的合并必须标记不完整"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 20, events: 2, pendingSeqs: [10, 20] },
+      offlineUncoveredTail: { from: 20, end: 40, events: 21 },
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.eq(merged.pendingSeqs, [10, 20], "合并保留已知成员");
+  t.eq(merged.pendingIncomplete, true, "旧尾缺口的 21-40 无成员证据 ⇒ 合并目标必须标记不完整");
+};
+
+tests["Round 64 major 2：archive-fold 生产者提供逐坐标 coveredSeqs 契约（源级断言）"] = (t) => {
+  const src = nodeFs.readFileSync(
+    nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "archive-fold.mjs"), "utf8");
+  t.ok(/coveredSeqs:\s*seqs\b/.test(src), "archive-fold 写回必须传实际发送成员 coveredSeqs: seqs（成员级证据，不是端点推导）");
+  t.ok(/headSeqs:\s*foldableStatus\.headSeqs/.test(src), "archive-fold 写回必须传前部逐消息证据");
+  t.ok(/tailSeqs:\s*foldableStatus\.tailSeqs/.test(src), "archive-fold 写回必须传尾部逐消息证据");
+};
+
+tests["Round 64 major 3：toJSON/fromJSON 往返保留 pendingSeqs/pendingIncomplete/redo 成员字段"] = (t) => {
+  const graph = {
+    version: GRAPH_VERSION,
+    nodes: { n1: { seq: 1 } },
+    edges: {},
+    order: [],
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] },
+      offlineUncoveredTail: { from: 40, end: 100, events: 51, pendingSeqs: [40], pendingIncomplete: true },
+      offlineUncoveredExtra: [{ from: 200, end: 210, events: 11, pendingSeqs: [200], pendingIncomplete: true }],
+      redoRanges: [{ from: 1, end: 5, events: 2, seqs: [1, 3], foldedSeqs: [5], membersUnconfirmed: true }],
+    },
+  };
+  const restored = fromJSON(toJSON(graph));
+  t.eq(restored.closeout.offlineUncoveredHead.pendingSeqs, [10, 50, 100], "头槽 pendingSeqs 保留");
+  t.eq(restored.closeout.offlineUncoveredTail.pendingIncomplete, true, "尾槽 pendingIncomplete 保留");
+  t.eq(restored.closeout.offlineUncoveredExtra[0].pendingSeqs, [200], "额外槽 pendingSeqs 保留");
+  const redo = restored.closeout.redoRanges[0];
+  t.eq(redo.seqs, [1, 3], "redo seqs 保留");
+  t.eq(redo.foldedSeqs, [5], "redo foldedSeqs 保留");
+  t.eq(redo.membersUnconfirmed, true, "redo membersUnconfirmed 保留");
+};
+
+tests["Round 65 major 1：不完整证据禁止截断跳段（未列出成员保留在普通区间）"] = (t) => {
+  // 缺口 [10,100]x4 仅列出成员 10（pendingIncomplete），真实待折 10/20/60/100。
+  // 截断段 [10,10] + 完整段 [60,60]：jumpAllowed=false ⇒ 游标停在 11，不得跳到 61。
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 4, pendingSeqs: [10], pendingIncomplete: true } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 2, chunks: 2,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "不完整证据下缺口不得被删");
+  t.eq(head.from, 11, "游标不得越过未列出成员可能所在的跨度（保持 11 而非 61）");
+  t.eq(head.events, 2, "余额走旧计划扣减（4-1-1=2）");
+};
+
+tests["Round 65 major 2：仅 range 带成员的合并在写入前取 prevHasMembers"] = (t) => {
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 20, events: 11 },
+      offlineUncoveredTail: { from: 20, end: 40, events: 2, pendingSeqs: [20, 40] },
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.eq(merged.pendingSeqs, [20, 40], "合并保留 range 侧成员");
+  t.eq(merged.pendingIncomplete, true, "prev 侧 11 条余额无成员证据 ⇒ 必须标记不完整");
+};
+
+tests["Round 66 major 1：计划计数扣到 0 时剩余成员仍保留缺口"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 3, resuming: true, pendingSeqs: [10, 50, 100],
+  } };
+  advanceGap(next, "offlineUncoveredHead", [
+    { start: 10, end: 20, events: 2 },
+    { start: 30, end: 30, events: 1 },
+  ], false);
+  t.ok(next.offlineUncoveredHead !== undefined, "events 扣到 0 但成员 50/100 未覆盖 ⇒ 缺口保留");
+  t.eq(next.offlineUncoveredHead.pendingSeqs, [50, 100], "剩余成员证据完整");
+  t.ok(next.offlineUncoveredHead.events >= 2, "余额按剩余成员数下限");
+};
+
+tests["Round 66 major 2：不完整证据禁止 resuming 前缀跳跃"] = (t) => {
+  const next = { offlineUncoveredHead: {
+    from: 10, end: 100, events: 4, resuming: true, pendingSeqs: [100], pendingIncomplete: true,
+  } };
+  advanceGap(next, "offlineUncoveredHead", [{ start: 60, end: 60, events: 1 }], false);
+  t.eq(next.offlineUncoveredHead.from, 10, "未列出成员可能在前部 ⇒ 游标不得推进到 61");
+  t.ok(next.offlineUncoveredHead.events >= 3, "余额保留");
+};
