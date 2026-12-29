@@ -81,6 +81,9 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     //   stripped - normalize before the abbreviation check (single, double and curly pairs).
     "git diff '--color-word=.'", 'git diff "--color-word=."',
     'git diff ‘--color-word=.’', 'git diff “--color-word=.”',
+    // ★ CodeRabbit Round 72 (minor 6): PowerShell accepts the SAME quote char on both ends
+    //   for every quote character (’…’ is a valid string) - same-category wraps normalize too.
+    'git diff ’--color-word=.’',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 

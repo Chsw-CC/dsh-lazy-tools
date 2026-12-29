@@ -332,23 +332,28 @@ export function closeoutTargets(debt, closeout) {
       //   fall inside a redo range (so redo members aren't excluded from the normal target); it
       //   must not delete the redo target's own exclusion evidence.
       if (target.pureRedo === true) continue;
-      if (!Array.isArray(target.foldedSeqs) || target.foldedSeqs.length === 0) continue;
-      const kept = target.foldedSeqs.filter((seq) => {
-        const n = Number(seq);
-        if (ownRedoFolded.has(n)) return true;
-        return !redoRanges.some((r) => {
-          // ★ CodeRabbit Round 48 (inline minor): redo carrying valid seqs — only remove the
-          //   exclusion for actual redo members; a folded non-member (e.g. 50 between gaps 1,100)
-          //   stays excluded so it can't re-enter the model. Legacy no-seqs redo keeps range-based
-          //   removal.
-          if (Array.isArray(r?.seqs) && r.seqs.length > 0) return r.seqs.map(Number).includes(n);
-          const from = Number(r?.from ?? r?.start);
-          const end = Number(r?.end ?? r?.to);
-          return Number.isFinite(from) && Number.isFinite(end) && n >= from && n <= end;
+      // ★ CodeRabbit Round 72 (minor 1): the two strips decide their OWN fields - a target
+      //   with no foldedSeqs still needs its pendingSeqs filtered against redo ranges
+      //   (normal gap [10,50] pending [10,30,50] + redo seqs [30] must drop 30 even though
+      //   there is nothing to strip on the foldedSeqs side).
+      if (Array.isArray(target.foldedSeqs) && target.foldedSeqs.length > 0) {
+        const kept = target.foldedSeqs.filter((seq) => {
+          const n = Number(seq);
+          if (ownRedoFolded.has(n)) return true;
+          return !redoRanges.some((r) => {
+            // ★ CodeRabbit Round 48 (inline minor): redo carrying valid seqs — only remove the
+            //   exclusion for actual redo members; a folded non-member (e.g. 50 between gaps
+            //   1,100) stays excluded so it can't re-enter the model. Legacy no-seqs redo keeps
+            //   range-based removal.
+            if (Array.isArray(r?.seqs) && r.seqs.length > 0) return r.seqs.map(Number).includes(n);
+            const from = Number(r?.from ?? r?.start);
+            const end = Number(r?.end ?? r?.to);
+            return Number.isFinite(from) && Number.isFinite(end) && n >= from && n <= end;
+          });
         });
-      });
-      if (kept.length === 0) delete target.foldedSeqs;
-      else if (kept.length !== target.foldedSeqs.length) target.foldedSeqs = kept;
+        if (kept.length === 0) delete target.foldedSeqs;
+        else if (kept.length !== target.foldedSeqs.length) target.foldedSeqs = kept;
+      }
       // ★ CodeRabbit Round 62 (major 4): mirror the foldedSeqs filter for pendingSeqs - a pending
       //   coord inside a redo range is redo responsibility (seqs-carrying redo: only actual members;
       //   legacy no-seqs redo: the whole envelope), not normal-gap evidence.
@@ -1023,6 +1028,36 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
     //   推进头尾缺口，否则截断摘要被记成完整、重做责任被错误清除。只用未截断段扣减；
     //   截断区间保留重做责任，等下一轮真正折完。无截断标记时（旧回执/测试）全部参与，向后兼容。
     const foldableCovered = covered.filter((chunk) => !chunk || chunk.truncated !== true);
+    // ★ CodeRabbit Round 72 (minor 3): two ADJACENT segments each extending past the gap
+    //   boundaries jointly commit every gap coordinate ([1,60]+[61,120] vs gap [50,80]) -
+    //   neither contains the gap nor lies fully within it, so the per-segment rules skipped
+    //   both and the fully-committed gap kept its whole balance (re-sent next round). Take
+    //   the UNION of non-truncated overlapping segments first: full union coverage settles
+    //   the gap outright; a partial union keeps the existing conservative per-segment rules.
+    //   Defined at function scope: the extra-slot loop and the narrowing block (sibling
+    //   scopes) settle through the same helper.
+    const unionCovers = (gFrom, gEnd) => {
+      const spans = covered
+        .filter((c) => c?.truncated !== true)
+        .map((c) => [Number(c?.start), Number(c?.end)])
+        .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e >= s && e >= gFrom && s <= gEnd)
+        .sort((a, b) => a[0] - b[0]);
+      let cursor = gFrom;
+      for (const [s, e] of spans) {
+        if (s > cursor) return false;
+        if (e >= gEnd) return true;
+        cursor = Math.max(cursor, e + 1);
+      }
+      return false;
+    };
+    for (const slotKey of ["offlineUncoveredHead", "offlineUncoveredTail"]) {
+      const gap = next[slotKey];
+      if (!(gap?.events > 0)) continue;
+      const gFrom = Number(gap.from ?? gap.start ?? (slotKey === "offlineUncoveredHead" ? 1 : NaN));
+      const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
+      if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+      if (unionCovers(gFrom, gEnd)) delete next[slotKey];
+    }
     // ★ inline 复审（Major）：advanceGap 的前缀推进不能吃到未完成的截断段，否则截断摘要被记成
     //   完整、重做责任被错误清除。deductRedoRanges 按坐标扣减，仍用全部未截断段。
     // ★ inline 复审（Minor，镜像 PR #40 第二十四轮）：按**每个缺口**筛选与其相交的成功段——无关的
@@ -1105,6 +1140,11 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       const survivors = [];
       for (const entry of extraEntries) {
         if (!(entry?.events > 0)) continue;
+        // ★ CodeRabbit Round 72 (minor 3): joint full-coverage settlement for extra slots too -
+        //   adjacent segments extending past the entry on both sides commit every coordinate.
+        const eFrom = Number(entry.from ?? entry.start);
+        const eEnd = Number(entry.end ?? entry.to ?? (eFrom + Number(entry.events) - 1));
+        if (Number.isFinite(eFrom) && Number.isFinite(eEnd) && eEnd >= eFrom && unionCovers(eFrom, eEnd)) continue;
         next.offlineUncoveredExtra = entry;
         advanceGap(next, "offlineUncoveredExtra", gapCoveredClipped(entry), complete);
         if (next.offlineUncoveredExtra?.events > 0) survivors.push(next.offlineUncoveredExtra);
@@ -1153,6 +1193,23 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   沿用 advanceGap 的兼容规则用 from+events-1 推导终点，不直接拒绝。
           const gEnd = Number(gap.end ?? gap.to ?? (gFrom + Number(gap.events) - 1));
           if (!Number.isFinite(gFrom) || !Number.isFinite(gEnd) || gEnd < gFrom) continue;
+          const writeBack = (value) => {
+            if (slot.index === undefined) {
+              if (value === undefined) delete next[key];
+              else next[key] = value;
+              return;
+            }
+            const arr = Array.isArray(next[key]) ? next[key] : [next[key]].filter(Boolean);
+            if (value === undefined) arr.splice(slot.index, 1);
+            else arr[slot.index] = value;
+            if (arr.length > 0) next[key] = arr;
+            else delete next[key];
+          };
+          // ★ CodeRabbit Round 72 (minor 3): joint full-coverage settlement - adjacent segments
+          //   extending past the gap on both sides commit every gap coordinate even though
+          //   neither passes the per-segment containment rules below (overlaps would come out
+          //   EMPTY and skip the whole narrowing for a fully-committed gap).
+          if (unionCovers(gFrom, gEnd)) { writeBack(undefined); continue; }
           // ★ inline 复审（Major，镜像 PR #40 第三十三轮）：额外槽只计**完整包含**在缺口内的
           //   已提交段——部分相交的段按整段 r.events 扣减会超扣（段 [1,50]×2 与额外缺口
           //   [40,80]×2 只相交 [40,50] 却扣 2 ⇒ newEvents=0 删整条缺口，消息 80 只由剩余 redo
@@ -1207,18 +1264,6 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   不能删掉整条缺口：前部坐标没有提交证据，advanceGap 的后端扣减语义就是保留前部，
           //   后续补折也不会从普通尾部回扫折痕边界之前的坐标。from 只在从缺口起点起被**连续**
           //   覆盖时推进（保留中/尾部空洞之后的未提交部分）。
-          const writeBack = (value) => {
-            if (slot.index === undefined) {
-              if (value === undefined) delete next[key];
-              else next[key] = value;
-              return;
-            }
-            const arr = Array.isArray(next[key]) ? next[key] : [next[key]].filter(Boolean);
-            if (value === undefined) arr.splice(slot.index, 1);
-            else arr[slot.index] = value;
-            if (arr.length > 0) next[key] = arr;
-            else delete next[key];
-          };
           // ★ CodeRabbit Round 68 (major 1): zero planned balance does not clear the gap while
           //   member evidence still shows uncovered coords (pendingKeep), and with INCOMPLETE
           //   evidence planned node counts can never prove settlement at all - chess-node counts

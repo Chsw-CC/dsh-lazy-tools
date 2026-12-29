@@ -436,3 +436,35 @@ tests["Round 71 major：无成员的合并/重建路径保留不完整标记"] =
   t.eq(next.offlineUncoveredHead?.pendingIncomplete, true, "attachPending 重建保留标记");
   t.eq(next.offlineUncoveredHead?.from, 31, "重建保留缺口起点");
 };
+
+tests["Round 72 minor 1：无 foldedSeqs 的目标也过滤 redo 区间内的 pendingSeqs"] = (t) => {
+  // 普通缺口 [10,50] 成员 [10,30,50]（无 foldedSeqs）+ redo seqs [30]：
+  // 修复前 foldedSeqs 过滤的 continue 跳过整个循环体 ⇒ 成员 30 留在普通证据里（违反契约）。
+  const g = {
+    foldMarks: [{ seqStart: 0, seqEnd: 100, shadowedTokens: 1000 }],
+    nodes: { n: { seq: 100 } },
+    closeout: {
+      partial: true,
+      offlineUncoveredHead: { from: 10, end: 50, events: 41, pendingSeqs: [10, 30, 50] },
+      redoRanges: [{ from: 30, end: 30, events: 1, seqs: [30] }],
+    },
+  };
+  const debt = debtOfGraph(g);
+  const plan = closeoutTargets(debt, g.closeout);
+  const merged = plan.targets[0];
+  t.eq(merged.pendingSeqs, [10, 50], "redo 成员 30 从普通缺口证据中剥离");
+};
+
+tests["Round 72 minor 3：两段联合完整覆盖缺口 ⇒ 结清"] = (t) => {
+  // 缺口 [50,80]x31，段 [1,60]+[61,120] 都完整提交：逐段「包含缺口/落在缺口内」检查都拒收
+  // （两段各越出缺口一侧边界）⇒ 修复前缺口保留全部余额，下轮把已折内容重送模型。
+  const base = { offlineUncoveredTail: { from: 50, end: 80, events: 31 } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 2, chunks: 2,
+    covered: [
+      { start: 1, end: 60, events: 60 },
+      { start: 61, end: 120, events: 60 },
+    ],
+  });
+  t.eq(out.offlineUncoveredTail, undefined, "联合覆盖 ⇒ 缺口结清");
+};

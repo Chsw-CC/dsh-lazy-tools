@@ -1011,16 +1011,27 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   foldable members in range (genuinely nothing to redo). Never returns a partial subset: a
    *   candidate with bad frames/lines/read errors can't prove its member set is complete.
    */
-  #pendingFoldSeqsIn(session, from, to) {
+  #pendingFoldSeqsIn(session, from, to, parsedCache = null) {
     try {
       const sid = typeof session?.id === "string" ? session.id : null;
       const lookup = this.#findLocalSessionLog(session);
       const candidates = Array.isArray(lookup.files) && lookup.files.length > 0
         ? lookup.files : (lookup.file ? [lookup.file] : []);
       for (const file of candidates) {
-        const events = [];
-        let stats = null;
-        try { stats = streamSessionEvents(file, (event) => { events.push(event); }); } catch { stats = null; }
+        // ★ CodeRabbit Round 72 (minor 4): one round can refine MANY membersUnconfirmed records -
+        //   parsing the whole candidate log per record is records × log-size of synchronous work
+        //   on the host event loop. Cache parsed events for THIS call only (a per-call Map the
+        //   caller owns and discards), so later rounds still re-read repaired logs.
+        let parsed = parsedCache?.get(file);
+        if (parsed === undefined) {
+          const events = [];
+          let stats = null;
+          try { stats = streamSessionEvents(file, (event) => { events.push(event); }); } catch { stats = null; }
+          parsed = { events, stats };
+          if (parsedCache) parsedCache.set(file, parsed);
+        }
+        const events = parsed.events;
+        let stats = parsed.stats;
         // ★ CodeRabbit Round 51 (inline major) + Round 52 (inline minor / arch major): validate session
         //   identity AND candidate completeness. #findLocalSessionLog only collects by directory name,
         //   so a misplaced same-name log must not become this session's redo evidence. AND a candidate
@@ -1077,17 +1088,18 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   records are preserved (never drop a coordinate duty we cannot disprove).
    */
   #settleConfirmedEmptyRedo(id, session, graph) {
-    const none = { committed: false, clearedAny: false, debtFree: false };
+      const none = { committed: false, clearedAny: false, debtFree: false };
     try {
       if (!Array.isArray(graph?.closeout?.redoRanges)) return none;
       const kept = [];
+      const parsedCache = new Map();  // ★ Round 72 (minor 4): one parse per candidate for the whole sweep
       let clearedAny = false;
       for (const r of graph.closeout.redoRanges) {
         if (!r || r.membersUnconfirmed !== true) { kept.push(r); continue; }
         const rFrom = Number(r.from);
         const rTo = Number(r.end);
         if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { kept.push(r); continue; }
-        const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
+        const members = this.#pendingFoldSeqsIn(session, rFrom, rTo, parsedCache);
         if (members === null) { kept.push(r); continue; }
         // ★ CodeRabbit Round 60 (minor): exclude already-folded coords (foldedSeqs) before the empty
         //   check. A short log may have folded the only message (e.g. seq=5, recorded in foldedSeqs);
@@ -3100,6 +3112,10 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
           //   截断的折痕不是完成，按完整坐标推进/核销额外缺口与相邻尾缺口会把未完成摘要的责任
           //   静默清掉（该分支不登记 redoRanges，普通尾债为零时责任直接退出补折队列）。截断时
           //   保留缺口（不核销、不转移）；正常完成仍按现有逻辑结算。
+          //   ★ CodeRabbit Round 72 (major, question resolved): `max(assumed)` — C535's
+          //   98%-budget inference — IS recognized by isTruncatedFinish (kifu-model.mjs lists
+          //   it verbatim in the C649 clause), so an assumed max-tokens fold takes this same
+          //   truncation path and registers redoRanges; no settlement gap exists.
           if (!isTruncatedFinish(newMark.finishReason)) {
             advanceGap(carried, "offlineUncoveredTail", covered, false);
             advanceGap(carried, "offlineUncoveredExtra", covered, false);
@@ -5514,6 +5530,11 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           const summaryPeek = offlineLogSummaryCache.get(candidate);
           if (summaryPeek !== undefined && !(checkingTail && rangeEnd === gapEnd)
             && !summaryPeek.messageSeqs.some((seq) => seq >= rangeStart && seq <= rangeEnd)) {
+            // ★ CodeRabbit Round 72 (minor 5): the cache says this candidate has the right
+            //   identity but NO foldable message in the target range - exactly the header-only
+            //   state the slow path records below. Skipping without restoring the flag reports
+            //   wrong-log ("identity mismatch") for a correct-but-empty log and misleads triage.
+            sawHeaderOnly = true;
             continue;
           }
           let attemptEvents;
@@ -6123,12 +6144,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   settles. Still-unconfirmable records keep their span (round-52 contract) and the marker.
       if (chosenCoversRange && id !== null && Array.isArray(candidate.closeout?.redoRanges)) {
         const keptRedo = [];
+        const parsedCache = new Map();  // ★ Round 72 (minor 4): one parse per candidate for the whole sweep
         for (const r of candidate.closeout.redoRanges) {
           if (!r || r.membersUnconfirmed !== true) { keptRedo.push(r); continue; }
           const rFrom = Number(r.from);
           const rTo = Number(r.end);
           if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { keptRedo.push(r); continue; }
-          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo);
+          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo, parsedCache);
           if (members === null) { keptRedo.push(r); continue; }  // still unconfirmable - keep the span + marker
           // ★ CodeRabbit Round 54 (minor): a complete log confirmed NO foldable members in the range -
           //   there is nothing to redo. Drop the record so it can't persist as zero-output dead debt
