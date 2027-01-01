@@ -635,6 +635,14 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     //   登记——waiting 集合是「确有接收者」的登记；pressure/tier-2/宿主直调不登记，
     //   regionWork 结束（含异常）即清理，避免凭据随引擎运行时间跨会话累积。
     this.externalFoldClaimsWaiting = new Set();
+    // ★ CodeRabbit Round 74 (major 3, question resolved with a refcount): same-source archive
+    //   closeouts are deliberately NOT deduplicated (C216), so two calls can wait on the SAME
+    //   claim key (session+range). A destructive read+delete by the first resumer would leave
+    //   the second without its credential (owned:false → no-op despite a real commit). The
+    //   counter makes the claim survive until the LAST waiter resumes; each waiter still
+    //   attributes via claim.at >= foldStartedAt, and the residual overwrite window (two host
+    //   commits racing on one key) is bounded by the same timestamp check as before.
+    this.externalFoldClaimsWaitingCount = new Map();
     /** ★ C216：这份基线是不是「真基线」（构造时读到了宿主 registry）。
      *  为假时说明我们不知道历史归档有哪些 —— 那种情况下只对「本进程确实处理过事件」的会话收尾，
      *  免得把 26 条历史归档当成「刚归档」挨个白跑一次折叠。 */
@@ -1071,6 +1079,15 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //   candidates (all-unconfirmed -> null, preserving the unconfirmed coordinate duty).
         const inRangeSeqs = new Set();
         for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && s >= from && s <= to) inRangeSeqs.add(s); }
+        // ★ CodeRabbit Round 74 (major 2, question resolved): the full-continuity requirement
+        //   is DELIBERATE for member attribution and does not fight the legacy sparse-log path
+        //   (~line 1910): requireContinuous=false there governs the REPLAY end-boundary check
+        //   only, for logs with KNOWN breaks (compression/snapshot gaps). Such a gap-bearing log
+        //   must never become the authoritative member set (a missing middle seq cannot prove
+        //   completeness - the Round 56 contract right below), so members stay "unconfirmable"
+        //   and the membersUnconfirmed record deliberately PERSISTS with its span duty; it still
+        //   clears via a later complete log, coordinate cutting from later truncation segments,
+        //   or the settle paths - never by trusting a broken log.
         if (inRangeSeqs.size !== to - from + 1) continue;
         const messages = collectMessages(events, { maxChars: Number.MAX_SAFE_INTEGER }).messages;
         const seqs = messages.map((m) => Number(m.seq)).filter((seq) => Number.isFinite(seq) && seq >= from && seq <= to);
@@ -4191,6 +4208,9 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
               const beforeStamp = ourStamp();
               const claimKey = `${foldSession?.id ?? ""}:${start}:${end}`;
               this.externalFoldClaimsWaiting?.add(claimKey);
+              // ★ CodeRabbit Round 74 (major 3): refcount the waiters - a same-key peer must not
+              //   lose the claim because THIS call resumed first.
+              this.externalFoldClaimsWaitingCount?.set(claimKey, (this.externalFoldClaimsWaitingCount?.get(claimKey) ?? 0) + 1);
               const regionWork = (async () => {
                 try {
                   const value = await this.compactRegion(start, end, this.#asAgent(target), controller.signal);
@@ -4201,9 +4221,19 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   // ★ inline 复审（Minor，镜像 PR #39）：归属判定读**本次调用的专属 claim**（会话+区间键），
                   //   不读共享的 lastExternalFold——await 恢复的微任务间隙里共享槽可能已被其他会话覆盖，
                   //   把完整提交误判成截断、多记 redo 并重折该段。读后删除，防止陈旧累积。
-                  this.externalFoldClaimsWaiting?.delete(claimKey);
+                  // ★ CodeRabbit Round 74 (major 3): release THIS waiter's refcount first - the
+                  //   claim and waiting marker only disappear when the LAST waiter resumes, so
+                  //   a same-key peer still finds its credential. Each waiter attributes via
+                  //   claim.at >= foldStartedAt (unchanged).
+                  const waitingLeft = (this.externalFoldClaimsWaitingCount?.get(claimKey) ?? 1) - 1;
+                  if (waitingLeft <= 0) {
+                    this.externalFoldClaimsWaitingCount?.delete(claimKey);
+                    this.externalFoldClaimsWaiting?.delete(claimKey);
+                  } else {
+                    this.externalFoldClaimsWaitingCount?.set(claimKey, waitingLeft);
+                  }
                   const claim = this.externalFoldClaims?.get(claimKey) ?? null;
-                  this.externalFoldClaims?.delete(claimKey);
+                  if (waitingLeft <= 0) this.externalFoldClaims?.delete(claimKey);
                   // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
                   // 回退到共享槽指纹判定——真宿主走 claim 通道，不受微任务间隙影响。
                   const lefFallback = claim === null ? this.ledgerBudget?.lastExternalFold ?? null : null;
@@ -4215,8 +4245,16 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   return { ok: true, value, chunkTruncated: !ownedLate || isTruncatedFinish(claim?.finishReason ?? lefFallback?.finishReason), owned: ownedLate };
                 } catch (error) {
                   // 异常路径同样清理等待登记与残留 claim（正常路径在读后/写时已清）。
-                  this.externalFoldClaimsWaiting?.delete(claimKey);
-                  this.externalFoldClaims?.delete(claimKey);
+                  // ★ CodeRabbit Round 74 (major 3): release THIS waiter's refcount first - the
+                  //   claim only disappears when the LAST waiter cleans up.
+                  const waitingLeftErr = (this.externalFoldClaimsWaitingCount?.get(claimKey) ?? 1) - 1;
+                  if (waitingLeftErr <= 0) {
+                    this.externalFoldClaimsWaitingCount?.delete(claimKey);
+                    this.externalFoldClaimsWaiting?.delete(claimKey);
+                    this.externalFoldClaims?.delete(claimKey);
+                  } else {
+                    this.externalFoldClaimsWaitingCount?.set(claimKey, waitingLeftErr);
+                  }
                   return { ok: false, error };
                 }
               })();

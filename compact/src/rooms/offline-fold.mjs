@@ -2550,7 +2550,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           //   delete the entry with members still to fold.
           const syncFloor = pendingSync(eFrom, eEnd);
           const uncoveredPending = Array.isArray(syncFloor.pendingSeqs) ? syncFloor.pendingSeqs.length : 0;
-          const remain = Math.max(0, Number(entry.events) - newFolded.length, uncoveredPending);
+          let remain = Math.max(0, Number(entry.events) - newFolded.length, uncoveredPending);
+          // ★ CodeRabbit Round 74 (major 1): the floor above protects UNCOVERED KNOWN members,
+          //   but an INCOMPLETE member set (pendingIncomplete) can also hide UNKNOWN members
+          //   the list does not name - count-to-zero must not delete the entry until complete
+          //   member evidence verifies the remaining duty (merged sparse envelopes can carry a
+          //   balance below the true member total, and the budget may skip mid-range tool
+          //   messages the head/tail stats never record). Keep a minimal unverified balance;
+          //   the coverage shortcut or a complete-evidence round settles it later.
+          if (remain <= 0 && entry.pendingIncomplete === true) remain = 1;
           if (remain <= 0) continue;
           let cursor = eFrom;
           while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;

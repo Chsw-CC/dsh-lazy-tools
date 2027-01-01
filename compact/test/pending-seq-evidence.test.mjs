@@ -497,3 +497,22 @@ tests["Round 73 major 2：额外槽余额以未覆盖成员数为下限"] = asyn
   t.ok(e.events >= 2, "余额以未覆盖成员数为下限");
   t.eq(e.pendingSeqs, [50, 100], "未覆盖成员证据保留");
 };
+
+tests["Round 74 major 1：不完整证据计数归零不删额外槽条目"] = async (t) => {
+  // 已知成员 [10,50] 全部折入、计数余额 2 归零：未列出的未知成员（pendingIncomplete）仍可能存在，
+  // 修复前按计数归零删除条目 ⇒ 未发送的工具消息失去恢复责任；修复后保留最小未验证余额，
+  // 由完整成员证据或覆盖捷径在后续轮次结清。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0,
+    offlineUncoveredExtra: [{ from: 10, end: 100, events: 2, pendingSeqs: [10, 50], pendingIncomplete: true }] } };
+  applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 10, end: 50, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 10, coveredEnd: 50, coveredSeqs: [10, 50], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 10, rangeEnd: 100, now: 1 });
+  const raw = g.closeout.offlineUncoveredExtra;
+  const e = Array.isArray(raw) ? raw[0] : raw;
+  t.ok(e !== undefined, "不完整证据 + 计数归零 ⇒ 条目保留");
+  t.ok(e.events >= 1, "未知成员的最小未验证余额");
+  t.eq(e.pendingSeqs, undefined, "空成员集删 pendingSeqs");
+  t.eq(e.pendingIncomplete, true, "不完整标记保留（未知成员仍可能存在）");
+  t.eq(e.foldedSeqs?.includes(10) && e.foldedSeqs?.includes(50), true, "已折成员记录在排除证据");
+};
