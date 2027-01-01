@@ -1325,13 +1325,24 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
           //   {from:11,events:2,pendingSeqs:[50,100]} with NO end:100, so closeoutTargets
           //   re-derived [11,12] and messages 50/100 fell outside every target). The empty
           //   branch below keeps dropping the stale fields.
+          // ★ CodeRabbit Round 76 (minor 3): members covered by COMPLETE chunks this round that
+          //   still lie inside the written remaining range must be recorded as foldedSeqs -
+          //   offline collection excludes ONLY via foldedSeqs (pendingSeqs is not a collection
+          //   whitelist), so member 100 (covered by the complete [100,100] chunk while the
+          //   truncated [10,10] keeps the gap alive) would be re-sent next round. Truncated
+          //   chunks' members belong to the redoRanges registered below, not here.
+          const coveredByComplete = (Array.isArray(gap.pendingSeqs) ? gap.pendingSeqs.map(Number) : [])
+            .filter((s) => Number.isFinite(s)
+              && overlaps.some((r) => r.truncated !== true && Number(r.start) <= s && s <= Number(r.end)));
           const writeShape = (lo) => {
             const w = pendingWrite(lo);
-            if (w.pendingSeqs !== undefined) return { ...gap, ...w };
-            // ★ CodeRabbit Round 70 (major 1): drop the empty pendingSeqs but KEEP
-            //   pendingIncomplete - unknown members can remain after every listed one is covered.
-            const { pendingSeqs: _dropSeqs, ...rest } = gap;
-            return rest;
+            const base = w.pendingSeqs !== undefined ? { ...gap, ...w } : (({ pendingSeqs: _dropSeqs, ...rest }) => rest)(gap);
+            const coveredHere = coveredByComplete.filter((s) => s >= lo && s <= gEnd);
+            if (coveredHere.length > 0) {
+              const priorFolded = Array.isArray(base.foldedSeqs) ? base.foldedSeqs.map(Number).filter(Number.isFinite) : [];
+              base.foldedSeqs = [...new Set([...priorFolded, ...coveredHere])];
+            }
+            return base;
           };
           if (cursor > gFrom && cursor <= gEnd) writeBack({ ...writeShape(cursor), from: cursor, events: newEvents, resuming: true });
           else writeBack({ ...writeShape(gFrom), events: newEvents });

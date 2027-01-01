@@ -516,3 +516,24 @@ tests["Round 74 major 1：不完整证据计数归零不删额外槽条目"] = a
   t.eq(e.pendingIncomplete, true, "不完整标记保留（未知成员仍可能存在）");
   t.eq(e.foldedSeqs?.includes(10) && e.foldedSeqs?.includes(50), true, "已折成员记录在排除证据");
 };
+
+tests["Round 76 minor 3：收窄写回把完整段覆盖的成员记入 foldedSeqs"] = (t) => {
+  // 缺口 [10,100] 成员 [10,50,100]。段 [10,10]x1 截断 + [60,60]x1 + [100,100]x1 完整：
+  // 修复前写回只保留剩余 pendingSeqs，不记录已折的 100 ⇒ 下轮离线补折把 100 重送模型
+  //（离线采集只用 foldedSeqs 排除，pendingSeqs 不是白名单）。
+  const base = { offlineUncoveredHead: { from: 10, end: 100, events: 3, pendingSeqs: [10, 50, 100] } };
+  const out = applyCloseoutOutcome(base, {
+    tier: "chunked", folded: 3, chunks: 3,
+    covered: [
+      { start: 10, end: 10, events: 1, truncated: true },
+      { start: 60, end: 60, events: 1 },
+      { start: 100, end: 100, events: 1 },
+    ],
+  });
+  const head = out.offlineUncoveredHead;
+  t.ok(head !== undefined, "截断段保留缺口");
+  t.eq(head.from, 50, "游标推进到第一个未覆盖成员");
+  t.eq(head.pendingSeqs, [50], "剩余未折成员 50");
+  t.ok(Array.isArray(head.foldedSeqs) && head.foldedSeqs.includes(100), "完整段覆盖的成员 100 记入排除证据");
+  t.ok(!head.foldedSeqs?.includes(10), "截断段成员 10 归 redoRanges，不入排除集");
+};

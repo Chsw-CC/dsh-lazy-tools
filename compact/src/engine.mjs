@@ -1183,7 +1183,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   remaining members. Covers the empty-input path where all members are excluded by
    *   foldedSeqs and the entry can never re-enter a successful writeback.
    */
-  #settleGapSlotsWithCompleteLog(id, session, graph) {
+  #settleGapSlotsWithCompleteLog(id, session, graph, { allowEmptyClear = true } = {}) {
     const none = { committed: false, changed: false, debtFree: false };
     try {
       const closeout = graph?.closeout;
@@ -1199,6 +1199,12 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       }
       if (flat.length === 0) return none;
       const parsedCache = new Map();  // one parse per candidate for the whole sweep (Round 72)
+      // ★ CodeRabbit Round 76 (minor 4): snapshot BEFORE mutating - `closeout` and
+      //   `graph.closeout` alias the same object, so the delete/mutate loop below would
+      //   otherwise make `previous` the ALREADY-mutated state and a failed flush could not
+      //   restore the original gaps. Entries are plain data (from/end/events/seqs/pendingSeqs/
+      //   foldedSeqs/pendingIncomplete) - a JSON round-trip is a faithful deep copy.
+      const previous = JSON.parse(JSON.stringify(closeout));
       let changed = false;
       for (const { key, entry } of flat) {
         const from = Number(entry.from ?? entry.start);
@@ -1209,7 +1215,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         const foldedSet = new Set(Array.isArray(entry.foldedSeqs) ? entry.foldedSeqs.map(Number).filter(Number.isFinite) : []);
         const remaining = [...new Set(members.filter((s) => !foldedSet.has(s)))].sort((a, b) => a - b);
         if (remaining.length === 0) {
-          // complete log confirms nothing left to fold in the span - clear the stale entry
+          // complete log confirms nothing left to fold in the span - clear the stale entry.
+          // ★ CodeRabbit Round 76 (major 2): with body evidence in the candidate set the empty
+          //   conclusion may come from a step-only candidate beside a content-bearing one that
+          //   failed only the prefix check - refuse to delete on it (keep the entry as-is).
+          if (!allowEmptyClear) continue;
           if (Array.isArray(closeout[key])) {
             const keptList = closeout[key].filter((e) => e !== entry);
             if (keptList.length > 0) closeout[key] = keptList; else delete closeout[key];
@@ -1225,7 +1235,19 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         }
       }
       if (!changed) return none;
-      const previous = graph.closeout;
+      // ★ CodeRabbit Round 76 (major 1): the partial clear rides the SAME commit - a failed
+      //   SECOND write used to restore partial:true while the method still reported the first
+      //   write's debtFree:true, desynchronizing the verifiedEmpty report from disk. Compute
+      //   the debt-free state on the modified graph BEFORE the single flush.
+      const gapDebt = slots.some((key) => {
+        const v = closeout[key];
+        if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
+        return Number(v?.events) > 0;
+      });
+      let fullDebt = null;
+      try { fullDebt = debtOfGraph(graph); } catch { fullDebt = null; }
+      const debtFreeNow = !gapDebt && fullDebt !== null && fullDebt.due !== true && fullDebt.tail <= 0;
+      if (debtFreeNow && closeout.partial === true) closeout.partial = false;
       let committed = false;
       try {
         const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
@@ -1233,26 +1255,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       } finally {
         if (!committed) graph.closeout = previous;
       }
-      if (!committed) return { committed: false, changed: true, debtFree: false };
-      const gapDebt = slots.some((key) => {
-        const v = graph.closeout[key];
-        if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
-        return Number(v?.events) > 0;
-      });
-      let fullDebt = null;
-      try { fullDebt = debtOfGraph(graph); } catch { fullDebt = null; }
-      const debtFree = committed && !gapDebt && fullDebt !== null && fullDebt.due !== true && fullDebt.tail <= 0;
-      if (debtFree && graph.closeout.partial === true) {
-        graph.closeout = { ...graph.closeout, partial: false };
-        let partialCommitted = false;
-        try {
-          const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
-          partialCommitted = written?.ok === true || written?.baselineReplaced === true;
-        } finally {
-          if (!partialCommitted) graph.closeout = { ...graph.closeout, partial: true };
-        }
-      }
-      return { committed, changed: true, debtFree };
+      return { committed, changed: true, debtFree: committed && debtFreeNow };
     } catch { return none; }
   }
 
@@ -5860,8 +5863,15 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   (Round 75 minor 1: #settleGapSlotsWithCompleteLog also clears stale pendingIncomplete
         //   gap entries a complete log proves are fully folded.)
         const settled = this.#settleConfirmedEmptyRedo(id, session, graph);
-        const gapsSettled = this.#settleGapSlotsWithCompleteLog(id, session, graph);
-        const debtFreeNow = settled.debtFree || gapsSettled.debtFree;
+        // ★ CodeRabbit Round 76 (major 2): the gap confirmation must NOT bypass the !sawTailInput
+        //   protection for its DELETION branch - a step-only candidate A beside a content-bearing
+        //   candidate B (rejected only for a missing prefix) lets #pendingFoldSeqsIn return empty
+        //   members from A, and clearing a tail gap that B's body disproves would drop real duty.
+        //   The REWRITE branch (the complete log confirms NON-empty remaining members) stays
+        //   available: it only makes the evidence more precise and cannot lose duty.
+        const bodyEvidence = sawReadError || sawCorrupt || sawRangeIncomplete || sawTailInput;
+        const gapsSettled = this.#settleGapSlotsWithCompleteLog(id, session, graph, { allowEmptyClear: !bodyEvidence });
+        const debtFreeNow = settled.debtFree === true || gapsSettled?.debtFree === true;
         const verifiedEmptyResult = { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
         if (sawReadError) {
           if (debtFreeNow) return verifiedEmptyResult;
