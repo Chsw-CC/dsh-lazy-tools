@@ -84,6 +84,14 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     // ★ CodeRabbit Round 72 (minor 6): PowerShell accepts the SAME quote char on both ends
     //   for every quote character (’…’ is a valid string) - same-category wraps normalize too.
     'git diff ’--color-word=.’',
+    // ★ CodeRabbit Round 73 (minor 1): PowerShell's quote set also includes U+201A/U+201B/
+    //   U+201E - same-char „…„ wraps are valid strings.
+    'git diff „--word-diff=plain„',
+    // ★ CodeRabbit Round 73 (minor 3): quotes pair by FAMILY - ASCII and curly singles mix.
+    "git diff '--color-word=.'",
+    // ★ CodeRabbit Round 73 (minor 2): the stop-parsing token --% keeps expanding %NAME%
+    //   environment variables after it - conservatively unclassifiable.
+    'git diff --% %DIFF_ARGS%',
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 

@@ -1364,13 +1364,18 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       //   responsibility with membersUnconfirmed (mirroring the single-segment and offline
       //   truncation paths) so a later complete log can confirm the members and settle it -
       //   otherwise the span is deducted as a message count and the record never clears.
-      const chunkEvents = Number(chunk.events) || (to - from + 1);
+      //   ★ CodeRabbit Round 73 (major): the membersUnconfirmed BALANCE must be the coordinate
+      //   SPAN (to-from+1), never the planned chunk.events - a planned node count can settle
+      //   to zero member-by-member (subtractRedoCuts deducts per SENT message) while budget
+      //   skipping left mid-range tool messages unrefined, silently dropping their redo duty.
+      //   The span is the conservative unconfirmed responsibility until a complete log confirms
+      //   the members, matching the single-segment and offline truncation registrations.
       const chunkSeqs = Array.isArray(chunk.seqs) && chunk.seqs.length > 0 ? chunk.seqs.map(Number).filter(Number.isFinite) : null;
       remainingRedo = [
         ...cutRedoByCoordinates(remainingRedo, from, to),
         chunkSeqs !== null
           ? { from, end: to, events: chunkSeqs.length, seqs: chunkSeqs }
-          : { from, end: to, events: chunkEvents, membersUnconfirmed: true },
+          : { from, end: to, events: to - from + 1, membersUnconfirmed: true },
       ];
     }
     delete next.redoRanges;

@@ -468,3 +468,32 @@ tests["Round 72 minor 3：两段联合完整覆盖缺口 ⇒ 结清"] = (t) => {
   });
   t.eq(out.offlineUncoveredTail, undefined, "联合覆盖 ⇒ 缺口结清");
 };
+
+tests["Round 73 major 1：未确认成员 redo 余额用坐标跨度（非计划事件数）"] = (t) => {
+  // 截断段 [10,40] 计划事件数 3：subtractRedoCuts 按实发消息扣减，预算可跳过中间工具消息
+  // ⇒ 计划余额先归零不证明区间成员完成。余额必须 = 坐标跨度 31，完整日志确认前保持责任。
+  const out = applyCloseoutOutcome({}, {
+    tier: "chunked", folded: 1, chunks: 1,
+    covered: [{ start: 10, end: 40, events: 3, truncated: true }],
+  });
+  const redo = out.redoRanges?.[0];
+  t.ok(redo !== undefined, "截断段登记重做责任");
+  t.eq(redo.membersUnconfirmed, true, "无 seqs ⇒ 成员未确认");
+  t.eq(redo.events, 31, "余额 = 坐标跨度 31（非计划事件数 3）");
+};
+
+tests["Round 73 major 2：额外槽余额以未覆盖成员数为下限"] = async (t) => {
+  // events 1（稀疏合并可产生偏小余额），成员 [10,50,100] 未折。本轮折入 10：
+  // 修复前 remain = 1-1 = 0 ⇒ 删条目，成员 50/100 失去责任；修复后 remain = max(0, 0, 2) = 2。
+  const g = { foldMarks: [], closeout: { source: "archive", folded: 0,
+    offlineUncoveredExtra: [{ from: 10, end: 100, events: 1, pendingSeqs: [10, 50, 100] }] } };
+  applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 10, end: 10, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 10, coveredEnd: 10, coveredSeqs: [10], uncoveredHead: 0, uncoveredTail: 0,
+  }, { rangeStart: 10, rangeEnd: 100, now: 1 });
+  const raw = g.closeout.offlineUncoveredExtra;
+  const e = Array.isArray(raw) ? raw[0] : raw;
+  t.ok(e !== undefined, "未覆盖成员 50/100 ⇒ 条目保留");
+  t.ok(e.events >= 2, "余额以未覆盖成员数为下限");
+  t.eq(e.pendingSeqs, [50, 100], "未覆盖成员证据保留");
+};

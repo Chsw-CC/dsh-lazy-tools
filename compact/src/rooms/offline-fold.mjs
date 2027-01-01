@@ -2540,12 +2540,22 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           }
         };
         if (newFolded.length > 0) {
-          const remain = Math.max(0, Number(entry.events) - newFolded.length);
+          // ★ CodeRabbit Round 73 (major 2, question resolved with a floor): the remaining
+          //   balance must never fall below the UNCOVERED pending members - closeoutTargets
+          //   merges sparse intervals by coordinate overlap and unions members independently,
+          //   so entry.events can be SMALLER than the real remaining member count, and the
+          //   budget may skip mid-range tool messages while still reaching the gap end (the
+          //   new head/tail slots then do not defend the skipped members). Floor with the
+          //   same uncovered-member list pendingSync keeps, or a zero count-balance would
+          //   delete the entry with members still to fold.
+          const syncFloor = pendingSync(eFrom, eEnd);
+          const uncoveredPending = Array.isArray(syncFloor.pendingSeqs) ? syncFloor.pendingSeqs.length : 0;
+          const remain = Math.max(0, Number(entry.events) - newFolded.length, uncoveredPending);
           if (remain <= 0) continue;
           let cursor = eFrom;
           while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
           if (cursor > eEnd) {
-            pushKept({ ...entry, foldedSeqs: foldedAll }, eFrom, eEnd);
+            pushKept({ ...entry, foldedSeqs: foldedAll, events: remain }, eFrom, eEnd);
             continue;
           }
           eFrom = cursor;

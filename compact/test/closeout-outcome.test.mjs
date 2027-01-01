@@ -206,7 +206,11 @@ tests["合并截断区间时保留旧稀疏区间不相交的坐标责任"] = (t
   t.eq(redos[0].events, 1, "保留段 events 按剩余跨度比例缩减（round(2×50/100)=1），既不用跨度 50 放大、也不继承全量 2 重复计数");
   t.eq(redos[1].from, 51, "新段起点");
   t.eq(redos[1].end, 150, "新段终点");
-  t.eq(redos[1].events, 3, "新段 events 用其自带计数");
+  // Round 73 major 1：无 seqs 的截断段余额 = 坐标跨度（to-from+1 = 100），与单段收尾及离线
+  // 截断登记一致——计划计数可被 subtractRedoCuts 按实发消息逐条扣零（预算跳过中间工具消息），
+  // 归零不证明区间成员完成；跨度余额由成员确认或坐标切割结清。
+  t.eq(redos[1].events, 100, "新段无 seqs ⇒ 余额用坐标跨度 100（非计划计数 3）");
+  t.ok(redos[0].events + redos[1].events <= 150, "redoEvents 仍不超过并集跨度");
   t.eq(res.partial, true, "截断段保留 partial");
 };
 
