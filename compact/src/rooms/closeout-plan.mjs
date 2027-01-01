@@ -1389,6 +1389,15 @@ export function applyCloseoutOutcome(closeout, result, error = null, at = Date.n
       // ★ inline 复审（Minor，镜像 PR #40）：带 seqs 的旧区间不能凭坐标包络断定已承接——
       //   截断段可能覆盖缺口中不在 seqs 内的事件，包络跳过会让这些事件同时失去缺口和
       //   重做责任。带 seqs 时保守走正常登记 + 坐标切割路径。
+      // ★ CodeRabbit Round 83 (major 2, question resolved - settlement rule): a truncated
+      //   online segment INSIDE an existing no-seqs redo envelope is subsumed by that record;
+      //   no separate record is registered. The old record keeps its foldedSeqs (e.g. [50] on
+      //   [1,100]) and the engine keeps those coords excluded from redo input, because a
+      //   foldedSeqs coord was already deducted by an EARLIER COMMITTED summary - its content
+      //   is not part of the new chunk's unsent work, so the new truncation does not reopen
+      //   it. The envelope's remaining coords (e.g. [40,60] minus 50) are still covered by the
+      //   record, so the truncated segment's responsibility is not lost. (deductRedoRanges
+      //   already filters foldedSeqs per shrunk fragment, Round 78.)
       if (remainingRedo.some((r) => !(Array.isArray(r?.seqs) && r.seqs.length > 0)
         && Number(r?.from) <= from && Number(r?.end) >= to)) continue;
       // ★ inline 复审（Minor，第九轮）：新截断段完整包含（或部分相交）旧重做区间时，

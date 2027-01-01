@@ -206,6 +206,27 @@ tests["Round 81 major：preferFile 存在时成员确认只信选中日志，不
     "成功写回的成员细化传入本轮实际选中的 logFile");
 };
 
+tests["Round 83 major 1：额外槽含 pending 证据时不得仅凭包络包含转交给尾槽"] = async (t) => {
+  // 额外缺口 [50,100] 待处理成员 [50,70,100]（日志缺中间事件 70，端点仍覆盖）。
+  // 本轮生成新尾槽 [50,120]（成员 [50,100,120]）且折入 50、100：缩窄后条目剩成员 70。
+  // 修复前：eFrom(51)>=tailFrom(50) 且 eEnd(100)<=tailEnd(120) ⇒ 删除条目，70 的责任丢失。
+  // 修复后：条目含 pendingSeqs ⇒ 不转移、保留条目（pendingSeqs [70]），70 仍有人负责。
+  const g = { foldMarks: [], closeout: {
+    offlineUncoveredExtra: [{ from: 50, end: 100, events: 2, pendingSeqs: [50, 70, 100] }],
+  } };
+  applyOfflineFoldToGraph(g, {
+    chunks: [{ start: 50, end: 100, text: "## 目标\n- x", quality: { constraintRecall: 1 }, repaired: 0, model: "m1", ms: 10, usage: null }],
+    coveredStart: 50, coveredEnd: 100, coveredSeqs: [50, 100],
+    uncoveredHead: 0, uncoveredTail: 2, uncoveredTailStart: 50, uncoveredTailEnd: 120, tailSeqs: [50, 100, 120],
+  }, { rangeStart: 50, rangeEnd: 120, now: 1 });
+  t.ok(g.closeout.offlineUncoveredTail !== undefined, "新尾槽 [50,120] 已建立");
+  const raw = g.closeout.offlineUncoveredExtra;
+  const kept = Array.isArray(raw) ? raw.find((e) => Number(e.from) === 51) : raw;
+  t.ok(kept !== undefined, "含 pending 证据的额外缺口未被删除");
+  t.eq(kept?.pendingSeqs, [70], "未覆盖成员 70 仍登记为待处理");
+  t.ok(kept?.events >= 1, "条目余额保留");
+};
+
 tests["Round 64 major 3：toJSON/fromJSON 往返保留 pendingSeqs/pendingIncomplete/redo 成员字段"] = (t) => {
   const graph = {
     version: GRAPH_VERSION,

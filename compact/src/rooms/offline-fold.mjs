@@ -2578,7 +2578,16 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
         // ★ inline 复审（Minor，镜像 PR #40 第三十二轮）：推进后的额外缺口**完整落入**新尾缺口区间
         //   时，尾槽已承担该责任，删除条目避免同一消息重复计债。部分重叠时保留两者（估计偏大但不
         //   阻断补折；无剩余消息坐标证据，不能安全拆分）。
-        if (Number.isFinite(tailFrom) && Number.isFinite(tailEnd)
+        // ★ CodeRabbit Round 83 (major 1): only transfer when the entry carries NO pending
+        //   member evidence. An entry with pendingSeqs/pendingIncomplete may owe members that
+        //   the new tail's own members never listed (sparse log missing a middle event), so
+        //   the plain envelope-containment delete would silently drop that duty - the tail
+        //   slot only receives foldedSeqs, not pendingSeqs/pendingIncomplete/balance. Keep
+        //   such entries alongside the tail (slight double-count is safe; lost duty is not).
+        const entryHasPendingEvidence = (Array.isArray(entry.pendingSeqs) && entry.pendingSeqs.length > 0)
+          || entry.pendingIncomplete === true;
+        if (!entryHasPendingEvidence
+          && Number.isFinite(tailFrom) && Number.isFinite(tailEnd)
           && eFrom >= tailFrom && eEnd <= tailEnd) {
           // ★ inline 复审（Minor，镜像 PR #42 第三十九轮 #7）：端点包含只证明职责转移，已折坐标
           //   证据不得随条目丢弃——否则尾缺口后续被重新定标时引擎无法排除已折消息、同一批
