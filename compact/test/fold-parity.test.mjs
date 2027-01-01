@@ -32,7 +32,7 @@ tests["C560 两条路径都必须关思考（C559 的教训固化）"] = (t) => 
   const engine = read("src/engine.mjs");
   t.includes(script, 'thinking: { type: "disabled" }', "脚本关思考");
   const at = engine.indexOf("async #offlineCloseoutFold");
-  t.includes(engine.slice(at, at + 30000), 'thinking: { type: "disabled" }', "引擎关思考");
+  t.includes(engine.slice(at, at + 60000), 'thinking: { type: "disabled" }', "引擎关思考");
 };
 
 tests["C560 两条路径都从 agent-default-model 取模型（不自选）"] = (t) => {
@@ -40,7 +40,7 @@ tests["C560 两条路径都从 agent-default-model 取模型（不自选）"] = 
   const engine = read("src/engine.mjs");
   t.includes(script, "readDefaultModel(", "脚本读默认模型");
   const at = engine.indexOf("async #offlineCloseoutFold");
-  t.includes(engine.slice(at, at + 30000), "readDefaultModel(", "引擎读默认模型");
+  t.includes(engine.slice(at, at + 60000), "readDefaultModel(", "引擎读默认模型");
 };
 
 tests["C574 补账用独立 user_id（官方：user_id 做 KVCache 隔离）"] = (t) => {
@@ -76,3 +76,4 @@ tests["C580 两条路的单价必须同源（脚本不许再写死 0.028）"] = 
   t.includes(script, "COLD_INPUT_PER_MTOK", "输入单价来自补账计划");
   t.includes(script, "PEAK_MULTIPLIER", "要能算出高峰价");
 };
+

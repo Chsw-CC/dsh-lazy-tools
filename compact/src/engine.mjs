@@ -1104,7 +1104,7 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   dead debt (every manual backfill re-selects it, the balance never clears). Unconfirmable
    *   records are preserved (never drop a coordinate duty we cannot disprove).
    */
-  #settleConfirmedEmptyRedo(id, session, graph) {
+  #settleConfirmedEmptyRedo(id, session, graph, { allowEmptyClear = true } = {}) {
       const none = { committed: false, clearedAny: false, debtFree: false };
     try {
       if (!Array.isArray(graph?.closeout?.redoRanges)) return none;
@@ -1125,7 +1125,11 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
         //   recognized as fully folded and cleared, not kept as unconfirmable dead debt.
         const foldedSet = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number) : []);
         const remaining = members.filter((seq) => !foldedSet.has(seq));
-        if (remaining.length === 0) { clearedAny = true; continue; }
+        // ★ CodeRabbit Round 77 (major 2): the empty-member DELETION branch must honour the
+        //   cross-target body counter-evidence - a step-only candidate A (member set []) beside
+        //   a content-bearing candidate B rejected only for a missing prefix must not delete the
+        //   redo record B disproves. With body evidence present, keep the record untouched.
+        if (remaining.length === 0) { if (allowEmptyClear) { clearedAny = true; continue; } kept.push(r); continue; }
         kept.push(r);
       }
       if (!clearedAny) return none;
@@ -5562,6 +5566,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   a cached candidate would otherwise lose the empty confirmation and skip the empty-redo
       //   settle (falling through to wrong-log with confirmed-empty redo records still persisting).
       let sawEmptyInputAny = false;
+      // ★ CodeRabbit Round 77 (major 1 + 2): CROSS-TARGET counter-evidence for the final empty
+      //   confirmations. The per-target flags below are reset at each target start, so a later
+      //   no-input target wiped the body evidence an EARLIER target gathered (candidate B starting
+      //   at 20 with body at 20, rejected only for a missing prefix). The final gap-slot deletion
+      //   and the membersUnconfirmed redo deletion both consult these sticky flags instead.
+      let bodyEvidenceAny = false;
+      let rangeIncompleteAny = false;
       // ★ 架构复审（minor，镜像 PR #39 第二十一轮）：跨目标扫描共享已解析的日志数据。目标扫描会
       //   对每个目标重跑日志循环，streamSessionEvents（读文件 + zstd 解压）是这段同步工作的大头；
       //   用候选路径做缓存，同一份日志在一次补折里只解析一次，避免重复同步解析拖延共享引擎处理
@@ -5666,8 +5677,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           let rejectHit = offlineLogRejectCache.get(candidate);
           if (rejectHit !== undefined) {
             stats = rejectHit.stats;
-            if (rejectHit.reason === "read-error") sawReadError = true;
-            else if (rejectHit.reason === "corrupt") sawCorrupt = true;
+            if (rejectHit.reason === "read-error") { sawReadError = true; bodyEvidenceAny = true; }
+            else if (rejectHit.reason === "corrupt") { sawCorrupt = true; bodyEvidenceAny = true; }
             logStats = stats;
             continue;
           }
@@ -5687,6 +5698,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           if (stats.readError === true) {
             if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "read-error", stats });
             sawReadError = true;
+            bodyEvidenceAny = true;
             logStats = stats;
             continue;
           }
@@ -5700,6 +5712,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
             if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "corrupt", stats });
             sawCorrupt = true;
+            bodyEvidenceAny = true;
             logStats = stats;
             continue;
           }
@@ -5784,18 +5797,18 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                 const seq = Number(event.seq);
                 if (seq < rangeStart || seq > rangeEnd) continue;
                 // 预算可能丢掉全部输入。任一有效副本含可折内容，都不能凭纯步骤副本核销。
-                if (!sawTailInput && offlineEventText(event).trim()) sawTailInput = true;
+                if (!sawTailInput && offlineEventText(event).trim()) { sawTailInput = true; bodyEvidenceAny = true; }
                 if (Number.isInteger(seq) && event.type) seen.add(seq);
               }
               if (coversRange && seen.size === rangeEnd - rangeStart + 1) {
                 hasFullTailSequence = true;
                 verifiedEmptyTailRange = { from: rangeStart, end: rangeEnd };
-              } else sawRangeIncomplete = true;
+              } else { sawRangeIncomplete = true; rangeIncompleteAny = true; }
             } else { sawHeaderOnly = true; sawEmptyInputAny = true; }
             logStats = stats;
             continue;
           }
-          if (checkingTail) sawTailInput = true;
+          if (checkingTail) { sawTailInput = true; bodyEvidenceAny = true; }
           // Round19：候选要能解释整个欠账区间（事件从 rangeStart 之前延续到 rangeEnd），
           // 不能只凭区间内任意一条消息就接受只覆盖前缀/后缀的副本；同时继续向后找完整副本，
           // 没找到时保留首个候选作为前缀折痕来源，但后面会强制 partial，绝不结清整个欠账。
@@ -5813,6 +5826,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           } else {
             // 只覆盖后缀/中间段，无法补齐区间开头；不选它，留给完整副本或保持欠账。
             sawRangeIncomplete = true;
+            rangeIncompleteAny = true;
             logStats = stats;
           }
         }
@@ -5862,14 +5876,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   the result to verifiedEmpty; otherwise the original diagnostic stands.
         //   (Round 75 minor 1: #settleGapSlotsWithCompleteLog also clears stale pendingIncomplete
         //   gap entries a complete log proves are fully folded.)
-        const settled = this.#settleConfirmedEmptyRedo(id, session, graph);
-        // ★ CodeRabbit Round 76 (major 2): the gap confirmation must NOT bypass the !sawTailInput
-        //   protection for its DELETION branch - a step-only candidate A beside a content-bearing
-        //   candidate B (rejected only for a missing prefix) lets #pendingFoldSeqsIn return empty
-        //   members from A, and clearing a tail gap that B's body disproves would drop real duty.
-        //   The REWRITE branch (the complete log confirms NON-empty remaining members) stays
-        //   available: it only makes the evidence more precise and cannot lose duty.
-        const bodyEvidence = sawReadError || sawCorrupt || sawRangeIncomplete || sawTailInput;
+        // ★ CodeRabbit Round 77 (major 1 + 2): the final empty confirmations must honour
+        //   CROSS-TARGET counter-evidence - per-target flags (sawRangeIncomplete/sawCorrupt/
+        //   sawReadError/sawHeaderOnly) reset at each target start, so a later no-input target
+        //   could wipe what an earlier target gathered (candidate B with body rejected only for
+        //   a missing prefix). bodyEvidenceAny/rangeIncompleteAny are sticky for the whole scan;
+        //   both the gap-slot deletion and the membersUnconfirmed redo deletion consult them.
+        const bodyEvidence = bodyEvidenceAny || sawTailInput || sawReadError || sawCorrupt || rangeIncompleteAny;
+        const settled = this.#settleConfirmedEmptyRedo(id, session, graph, { allowEmptyClear: !bodyEvidence });
         const gapsSettled = this.#settleGapSlotsWithCompleteLog(id, session, graph, { allowEmptyClear: !bodyEvidence });
         const debtFreeNow = settled.debtFree === true || gapsSettled?.debtFree === true;
         const verifiedEmptyResult = { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
