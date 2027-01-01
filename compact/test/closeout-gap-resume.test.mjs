@@ -115,7 +115,10 @@ tests["工具或正文超出总预算时保留尾缺口，纯步骤仍可核销"
     const empty = event.type === "step/end";
     t.eq(calls, []);
     t.eq(report.results[0].verifiedEmpty === true, empty);
-    t.eq(graph.closeout.offlineUncoveredTail, empty ? undefined : { from: 101, end: 103, events: 3 });
+    // ★ CodeRabbit Round 75 (minor 1): the give-up path now confirms gap slots against the
+    //   COMPLETE log - the real remaining foldable member (seq 102; 101/103 are step events)
+    //   replaces the planned node count and carries exact member evidence forward.
+    t.eq(graph.closeout.offlineUncoveredTail, empty ? undefined : { from: 101, end: 103, events: 1, pendingSeqs: [102] });
     t.eq(debtOfGraph(graph).due, !empty);
   }
 };

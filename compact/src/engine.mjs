@@ -1174,6 +1174,88 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
     } catch { return none; }
   }
 
+  /**
+   * ★ CodeRabbit Round 75 (minor 1): confirm gap slots against the COMPLETE log. The Round 74
+   *   floor keeps a pendingIncomplete entry alive on a zero count-balance, but with a complete
+   *   log the real remaining members are knowable: entries with nothing left to fold are DELETED
+   *   (clearing the stale flag), surviving entries get their exact member set back
+   *   (pendingIncomplete dropped - the evidence is complete now) and a balance equal to the real
+   *   remaining members. Covers the empty-input path where all members are excluded by
+   *   foldedSeqs and the entry can never re-enter a successful writeback.
+   */
+  #settleGapSlotsWithCompleteLog(id, session, graph) {
+    const none = { committed: false, changed: false, debtFree: false };
+    try {
+      const closeout = graph?.closeout;
+      if (!closeout) return none;
+      const slots = ["offlineUncoveredHead", "offlineUncoveredTail", "offlineUncoveredExtra"];
+      const flat = [];
+      for (const key of slots) {
+        const v = closeout[key];
+        if (v === undefined) continue;
+        for (const entry of (Array.isArray(v) ? v : [v])) {
+          if (entry && Number(entry?.events) > 0) flat.push({ key, entry });
+        }
+      }
+      if (flat.length === 0) return none;
+      const parsedCache = new Map();  // one parse per candidate for the whole sweep (Round 72)
+      let changed = false;
+      for (const { key, entry } of flat) {
+        const from = Number(entry.from ?? entry.start);
+        const end = Number(entry.end ?? entry.to);
+        if (!Number.isFinite(from) || !Number.isFinite(end) || end < from) continue;
+        const members = this.#pendingFoldSeqsIn(session, from, end, parsedCache);
+        if (members === null) continue;  // unconfirmable - keep the entry exactly as-is
+        const foldedSet = new Set(Array.isArray(entry.foldedSeqs) ? entry.foldedSeqs.map(Number).filter(Number.isFinite) : []);
+        const remaining = [...new Set(members.filter((s) => !foldedSet.has(s)))].sort((a, b) => a - b);
+        if (remaining.length === 0) {
+          // complete log confirms nothing left to fold in the span - clear the stale entry
+          if (Array.isArray(closeout[key])) {
+            const keptList = closeout[key].filter((e) => e !== entry);
+            if (keptList.length > 0) closeout[key] = keptList; else delete closeout[key];
+          } else delete closeout[key];
+          changed = true;
+        } else if (remaining.length !== (Array.isArray(entry.pendingSeqs) ? entry.pendingSeqs.length : -1)
+          || entry.pendingIncomplete === true) {
+          // real members known - drop the stale incompleteness flag and settle by them
+          entry.pendingSeqs = remaining;
+          delete entry.pendingIncomplete;
+          entry.events = remaining.length;
+          changed = true;
+        }
+      }
+      if (!changed) return none;
+      const previous = graph.closeout;
+      let committed = false;
+      try {
+        const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
+        committed = written?.ok === true || written?.baselineReplaced === true;
+      } finally {
+        if (!committed) graph.closeout = previous;
+      }
+      if (!committed) return { committed: false, changed: true, debtFree: false };
+      const gapDebt = slots.some((key) => {
+        const v = graph.closeout[key];
+        if (Array.isArray(v)) return v.some((e) => Number(e?.events) > 0);
+        return Number(v?.events) > 0;
+      });
+      let fullDebt = null;
+      try { fullDebt = debtOfGraph(graph); } catch { fullDebt = null; }
+      const debtFree = committed && !gapDebt && fullDebt !== null && fullDebt.due !== true && fullDebt.tail <= 0;
+      if (debtFree && graph.closeout.partial === true) {
+        graph.closeout = { ...graph.closeout, partial: false };
+        let partialCommitted = false;
+        try {
+          const written = this.#flush({ id, cwd: graph.cwd ?? "" }, { full: true });
+          partialCommitted = written?.ok === true || written?.baselineReplaced === true;
+        } finally {
+          if (!partialCommitted) graph.closeout = { ...graph.closeout, partial: true };
+        }
+      }
+      return { committed, changed: true, debtFree };
+    } catch { return none; }
+  }
+
   /** DSH 追加日志从 0 连续编号。先验证整个半开区间，再落账，避免部分快照抢占同 seq 的原始证据。 */
   #historyFromSnapshot(session, cutoff) {
     if (typeof session?.snapshotEvents !== "function") return null;
@@ -5770,21 +5852,38 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         return { ...empty, stopped: "done", verifiedEmpty: true, committed, partial };
       }
       if (logFile === null) {
+        // ★ CodeRabbit Round 75 (minor 2): attempt the confirmed-empty cleanups BEFORE the
+        //   diagnostic returns - a failed first candidate beside a complete second one sets
+        //   sawReadError AND sawHeaderOnly, and the old order let a fresh membersUnconfirmed
+        //   record survive every retry. Only a committed cleanup with no other debt upgrades
+        //   the result to verifiedEmpty; otherwise the original diagnostic stands.
+        //   (Round 75 minor 1: #settleGapSlotsWithCompleteLog also clears stale pendingIncomplete
+        //   gap entries a complete log proves are fully folded.)
+        const settled = this.#settleConfirmedEmptyRedo(id, session, graph);
+        const gapsSettled = this.#settleGapSlotsWithCompleteLog(id, session, graph);
+        const debtFreeNow = settled.debtFree || gapsSettled.debtFree;
+        const verifiedEmptyResult = { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
         if (sawReadError) {
+          if (debtFreeNow) return verifiedEmptyResult;
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：所有候选日志均无法读取`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
         }
         if (sawCorrupt) {
+          if (debtFreeNow) return verifiedEmptyResult;
           this.ctx.logger?.warn?.(
             `chess-context: 离线补折跳过 ${id}：候选日志不完整（坏帧=${Number(logStats?.badFrames) || 0} / 坏行=${Number(logStats?.badLines) || 0}），保留欠账`,
           );
           return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
         }
         if (sawRangeIncomplete) {
+          if (debtFreeNow) return verifiedEmptyResult;
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：候选日志不能覆盖完整欠账区间`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "incomplete-log", partial: true };
         }
-        if (sawTailInput) return { tier: "offline", folded: 0, chunks: 0, stopped: "input-budget", partial: true };
+        if (sawTailInput) {
+          if (debtFreeNow) return verifiedEmptyResult;
+          return { tier: "offline", folded: 0, chunks: 0, stopped: "input-budget", partial: true };
+        }
         if (sawHeaderOnly) {
           // ★ CodeRabbit Round 56 (minor): before giving up with empty input, settle any
           //   member-unconfirmed redo range a complete log now confirms has only step events - the
@@ -5792,10 +5891,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ CodeRabbit Round 59 (minor): if that settle committed and left no other debt, report a
           //   completed/verified-empty result (mirroring the verifiedEmptyTailRange path) instead of
           //   a false empty-log failure that runBackfillSubagentOnce would surface as an error.
-          const settled = this.#settleConfirmedEmptyRedo(id, session, graph);
-          if (settled.debtFree) {
-            return { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
-          }
+          if (debtFreeNow) return verifiedEmptyResult;
           this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：日志为空或无有效事件`);
           return { tier: "offline", folded: 0, chunks: 0, stopped: "empty-log", partial: true };
         }
@@ -5805,10 +5901,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   giving up, so confirmed-empty records don't persist as dead debt across retries.
         // ★ CodeRabbit Round 59 (minor): if that settle committed and left no other debt, report a
         //   completed/verified-empty result instead of a false wrong-log failure.
-        const settledEmpty = sawEmptyInputAny ? this.#settleConfirmedEmptyRedo(id, session, graph) : null;
-        if (settledEmpty?.debtFree) {
-          return { tier: "offline", folded: 0, chunks: 0, stopped: "done", verifiedEmpty: true, committed: true, partial: false };
-        }
+        if (debtFreeNow) return verifiedEmptyResult;
         this.ctx.logger?.warn?.(`chess-context: 离线补折跳过 ${id}：所有候选日志头会话身份不匹配或无有效事件`);
         return { tier: "offline", folded: 0, chunks: 0, stopped: "wrong-log", partial: true };
       }

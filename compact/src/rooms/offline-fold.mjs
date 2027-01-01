@@ -2563,7 +2563,11 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           let cursor = eFrom;
           while (cursor <= eEnd && allSet.has(cursor)) cursor += 1;
           if (cursor > eEnd) {
-            pushKept({ ...entry, foldedSeqs: foldedAll, events: remain }, eFrom, eEnd);
+            // ★ CodeRabbit Round 75 (minor 1): the folded set now covers the WHOLE entry span
+            //   contiguously - every coordinate was folded in some round, so an unknown member
+            //   (pendingIncomplete) cannot exist inside it. The Round 74 floor must not keep a
+            //   fully-handled entry alive forever; delete it (nothing re-generates this span:
+            //   the covered range advanced the fold marks past it this round).
             continue;
           }
           eFrom = cursor;
