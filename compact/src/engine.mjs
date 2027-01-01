@@ -4345,6 +4345,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   //   Only after the first commit writes compaction/end does the lock release,
                   //   by which time this waiter has already read (and the last one deleted) the
                   //   claim. Same claimKey implies same session id, so no cross-session race.
+                  //   ★ CodeRabbit Round 82 (major 1, question resolved by scheduling order):
+                  //   even if a compaction/end observer immediately starts a SECOND fold, that
+                  //   call must first run its own ASYNC summarizeCompaction (a model call)
+                  //   before it can commit and overwrite the claim; this waiter's continuation
+                  //   is queued directly on the first compactRegion return, ahead of any such
+                  //   IO, so it reads the first commit's finishReason. A second commit can only
+                  //   overwrite the claim after this waiter already consumed it.
                   const claim = this.externalFoldClaims?.get(claimKey) ?? null;
                   if (waitingLeft <= 0) this.externalFoldClaims?.delete(claimKey);
                   // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
