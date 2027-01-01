@@ -2645,8 +2645,17 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           //   round excludes them. Without this, a folded member sitting between min(remain) and
           //   max(remain) has no exclusion record - and once a mixed merge drops pureRedo (so the
           //   engine's member whitelist no longer constrains the window), it gets re-sent to the model.
-          const cutFolded = [...new Set([...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []), ...rSeqs.filter((s) => cutSet.has(s))])];
-          next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain, foldedSeqs: cutFolded });
+          // ★ CodeRabbit Round 79 (major 2): keep foldedSeqs ONLY inside the narrowed range -
+          //   an already-folded coordinate outside [min(remain), max(remain)] (e.g. member 10
+          //   folded while [50,100] remains) would leak into closeoutTargets' ownRedoFolded set
+          //   and stop a later truncation from re-excluding that coord when it re-takes 10.
+          //   In-range exclusion evidence stays intact.
+          const nextFrom = Math.min(...remain);
+          const nextEnd = Math.max(...remain);
+          const cutFolded = [...new Set([...(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : []), ...rSeqs.filter((s) => cutSet.has(s))])]
+            .filter((s) => s >= nextFrom && s <= nextEnd);
+          const { foldedSeqs: _origFolded, ...rRest } = r;
+          next.push({ ...rRest, from: nextFrom, end: nextEnd, events: remain.length, seqs: remain, ...(cutFolded.length > 0 ? { foldedSeqs: cutFolded } : {}) });
           continue;
         }
         if (cutSeqs) {
@@ -2738,7 +2747,15 @@ export function applyOfflineFoldToGraph(graph, result, meta = {}) {
           if (rSeqs === null) return [r];
           const remain = rSeqs.filter((s) => !chunkSet.has(s));
           if (remain.length === 0) return [];
-          return [{ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain }];
+          // ★ CodeRabbit Round 79 (major 2): narrowed replacement keeps foldedSeqs within the
+          //   new [min(remain), max(remain)] only - out-of-range coords would leak into the
+          //   global ownRedoFolded exclusion set and block a later re-take of those coords.
+          const remainFrom = Math.min(...remain);
+          const remainEnd = Math.max(...remain);
+          const keptFolded = (Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number).filter(Number.isFinite) : [])
+            .filter((s) => s >= remainFrom && s <= remainEnd);
+          const { foldedSeqs: _oldFolded, ...rRest } = r;
+          return [{ ...rRest, from: remainFrom, end: remainEnd, events: remain.length, seqs: remain, ...(keptFolded.length > 0 ? { foldedSeqs: keptFolded } : {}) }];
         });
         // ★ CodeRabbit Round 57 (major): a truncated chunk without seqs can't confirm its foldable
         //   members. Register membersUnconfirmed with the coordinate span (not a message count) so the

@@ -4321,6 +4321,17 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
                   } else {
                     this.externalFoldClaimsWaitingCount?.set(claimKey, waitingLeft);
                   }
+                  // ★ CodeRabbit Round 79 (major 1, question resolved by host source): two
+                  //   same-key commits cannot interleave to overwrite each other's finishReason.
+                  //   BasicCompactionEngine.compactRegion -> compactSurfaceRegion (compaction-basic)
+                  //   validates the session and checks assertCompactionInactive BEFORE awaiting
+                  //   summarizeCompaction: the first call appends compaction/start synchronously,
+                  //   and a second same-session entry scans it back as an unmatched start and
+                  //   throws ManualCompactionError("busy", "compaction already in progress").
+                  //   That second waiter never commits; it fails through the catch path below.
+                  //   Only after the first commit writes compaction/end does the lock release,
+                  //   by which time this waiter has already read (and the last one deleted) the
+                  //   claim. Same claimKey implies same session id, so no cross-session race.
                   const claim = this.externalFoldClaims?.get(claimKey) ?? null;
                   if (waitingLeft <= 0) this.externalFoldClaims?.delete(claimKey);
                   // 专属 claim 是引擎内部路径的权威证据；缺失（测试桩/旧宿主只写共享槽）时
@@ -5677,8 +5688,8 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           let rejectHit = offlineLogRejectCache.get(candidate);
           if (rejectHit !== undefined) {
             stats = rejectHit.stats;
-            if (rejectHit.reason === "read-error") { sawReadError = true; bodyEvidenceAny = true; }
-            else if (rejectHit.reason === "corrupt") { sawCorrupt = true; bodyEvidenceAny = true; }
+            if (rejectHit.reason === "read-error") sawReadError = true;
+            else if (rejectHit.reason === "corrupt") sawCorrupt = true;
             logStats = stats;
             continue;
           }
@@ -5698,7 +5709,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           if (stats.readError === true) {
             if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "read-error", stats });
             sawReadError = true;
-            bodyEvidenceAny = true;
             logStats = stats;
             continue;
           }
@@ -5712,7 +5722,6 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
             // 损坏候选先继续尝试下一个完整候选；只有全都不可用时才按不完整日志保留欠账。
             if (cacheHit === undefined) offlineLogRejectCache.set(candidate, { reason: "corrupt", stats });
             sawCorrupt = true;
-            bodyEvidenceAny = true;
             logStats = stats;
             continue;
           }
@@ -5882,7 +5891,13 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   could wipe what an earlier target gathered (candidate B with body rejected only for
         //   a missing prefix). bodyEvidenceAny/rangeIncompleteAny are sticky for the whole scan;
         //   both the gap-slot deletion and the membersUnconfirmed redo deletion consult them.
-        const bodyEvidence = bodyEvidenceAny || sawTailInput || sawReadError || sawCorrupt || rangeIncompleteAny;
+        // ★ CodeRabbit Round 79 (minor 1): body counter-evidence means an actual content
+        //   candidate was seen and NOT processed (sawTailInput / range-incomplete rejection),
+        //   NOT that another candidate failed to read or was corrupt - an unreadable candidate
+        //   proves nothing about content, and letting it block the empty-clear forever leaves
+        //   confirmed-empty records that no retry can settle. Read/corrupt candidates keep
+        //   their own incomplete-log diagnostics below.
+        const bodyEvidence = bodyEvidenceAny || sawTailInput || rangeIncompleteAny || sawRangeIncomplete;
         const settled = this.#settleConfirmedEmptyRedo(id, session, graph, { allowEmptyClear: !bodyEvidence });
         const gapsSettled = this.#settleGapSlotsWithCompleteLog(id, session, graph, { allowEmptyClear: !bodyEvidence });
         const debtFreeNow = settled.debtFree === true || gapsSettled?.debtFree === true;
@@ -6305,7 +6320,7 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
         //   the recorded counter-evidence (rangeIncompleteAny/bodyEvidenceAny/sawTailInput or a
         //   per-target flag of this scan) keeps the record for a later complete-log round.
         const bodyCounterEvidence = bodyEvidenceAny || rangeIncompleteAny || sawTailInput
-          || sawRangeIncomplete || sawReadError || sawCorrupt;
+          || sawRangeIncomplete;
         const keptRedo = [];
         const parsedCache = new Map();  // ★ Round 72 (minor 4): one parse per candidate for the whole sweep
         for (const r of candidate.closeout.redoRanges) {

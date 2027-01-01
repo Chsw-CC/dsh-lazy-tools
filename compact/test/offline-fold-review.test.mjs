@@ -281,3 +281,33 @@ tests["第四十五轮 major 2：新截断回执外包区间包含旧重做记�
   t.ok(added, "新截断回执登记为重做记录");
   t.eq(JSON.stringify(added?.seqs), "[6,8,26,28]", "新记录携带实发 seq");
 };
+
+tests["Round 79 major 2：精确重做记录缩窄时裁剪越界 foldedSeqs"] = async (t) => {
+  // 分支 A：成员 [10,50,100]，完成成员 10 ⇒ 缩窄为 [50,100]。foldedSeqs 只能保留新范围
+  // 内的坐标：已折的 10 越界必须丢弃，否则它会进入 ownRedoFolded 并阻断后续重折。
+  const g1 = { nodes: {}, edges: {}, foldMarks: [], closeout: { redoRanges: [{ from: 10, end: 100, events: 3, seqs: [10, 50, 100] }] } };
+  applyOfflineFoldToGraph(g1, {
+    chunks: [{ start: 10, end: 10, text: "首段完成。", messages: 1, seqs: [10], finish: "stop" }],
+  }, { rangeStart: 10, rangeEnd: 10 });
+  const r1 = g1.closeout.redoRanges ?? [];
+  const narrowed = r1.find((r) => Array.isArray(r.seqs) && r.seqs.includes(50));
+  t.ok(narrowed !== undefined, "完成成员 10 后保留 [50,100] 片段");
+  t.eq(narrowed.from, 50, "片段起点收敛到 50");
+  t.eq(narrowed.end, 100, "片段终点收敛到 100");
+  t.eq(JSON.stringify(narrowed.seqs), "[50,100]", "剩余成员 seqs 保留");
+  t.eq(narrowed.foldedSeqs, undefined, "越界已折坐标 10 不随片段保留");
+  t.ok(!Array.isArray(narrowed.foldedSeqs) || narrowed.foldedSeqs.every((s) => s >= 50 && s <= 100), "foldedSeqs 全部落在片段范围内");
+
+  // 分支 B：新截断回执外包旧记录、旧记录仍有未被接管的成员 ⇒ 按实际成员收敛旧记录，
+  // 收敛后越界的旧 foldedSeqs（旧范围 [12,20] 内的 20）不得随记录保留。
+  const g2 = { nodes: {}, edges: {}, foldMarks: [], closeout: { redoRanges: [{ from: 12, end: 20, events: 2, seqs: [13, 15], foldedSeqs: [20] }] } };
+  applyOfflineFoldToGraph(g2, {
+    chunks: [{ start: 5, end: 30, text: "合并截断摘要。", messages: 5, seqs: [6, 8, 15, 26, 28], finish: "max-tokens" }],
+  }, { rangeStart: 5, rangeEnd: 30 });
+  const r2 = g2.closeout.redoRanges ?? [];
+  const kept = r2.find((r) => Array.isArray(r.seqs) && r.seqs.includes(13));
+  t.ok(kept !== undefined, "旧记录未被接管的成员 13 保留");
+  t.eq(kept.from, 13, "收敛起点 13");
+  t.eq(kept.end, 13, "收敛终点 13");
+  t.eq(kept.foldedSeqs, undefined, "收回后越界的旧 foldedSeqs 20 丢弃");
+};

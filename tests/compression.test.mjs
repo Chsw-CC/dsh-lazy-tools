@@ -105,6 +105,10 @@ test('bash also refuses mid-token quote splicing that can assemble structured fl
   ]) assert.equal(outputKind('bash', { command }), undefined, command)
   // A quote that OPENS a token stays supported.
   assert.equal(outputKind('bash', { command: 'git -C "C:/repo path" diff' }), 'diff')
+  // ★ CodeRabbit Round 79 (minor 2): a quoted path containing an astral char (emoji) must
+  //   not look like a mid-token splice - code-point scan vs UTF-16 length mismatch.
+  assert.equal(outputKind('bash', { command: 'git -C "C:/😀 repo" diff' }), 'diff')
+  assert.equal(outputKind('pwsh', { command: 'git -C "C:/😀 repo" diff' }), 'diff')
   // Exact non-flag long options and unrelated prefixes stay classifiable.
   assert.equal(outputKind('bash', { command: 'git diff --stat' }), 'diff')
 })
