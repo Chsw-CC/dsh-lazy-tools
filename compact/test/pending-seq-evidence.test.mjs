@@ -193,6 +193,19 @@ tests["Round 64 major 2：archive-fold 生产者提供逐坐标 coveredSeqs 契�
   t.ok(/tailSeqs:\s*foldableStatus\.tailSeqs/.test(src), "archive-fold 写回必须传尾部逐消息证据");
 };
 
+tests["Round 81 major：preferFile 存在时成员确认只信选中日志，不回退其他候选（源级契约）"] = (t) => {
+  // 双候选 + 工具预算跳过场景的引擎级夹具很重（需 toolShare 预算跳过中间工具调用）；
+  // 这里按 Round 64 的生产者契约风格钉住关键结构，行为逻辑由同名常量注释与回归链共同约束。
+  const src = nodeFs.readFileSync(
+    nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "src", "engine.mjs"), "utf8");
+  t.ok(/#pendingFoldSeqsIn\(session, from, to, parsedCache = null, preferFile = null\)/.test(src),
+    "成员确认函数接受 preferFile 参数");
+  t.ok(/const candidates = typeof preferFile === "string" && preferFile !== ""\s*\n\s*\? \[preferFile\]\s*\n\s*: discovered;/.test(src),
+    "给了 preferFile 时只尝试该文件（不能回退其他候选的空成员集删除 redo）");
+  t.ok(/this\.#pendingFoldSeqsIn\(session, rFrom, rTo, parsedCache, logFile\)/.test(src),
+    "成功写回的成员细化传入本轮实际选中的 logFile");
+};
+
 tests["Round 64 major 3：toJSON/fromJSON 往返保留 pendingSeqs/pendingIncomplete/redo 成员字段"] = (t) => {
   const graph = {
     version: GRAPH_VERSION,

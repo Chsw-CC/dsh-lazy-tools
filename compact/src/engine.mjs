@@ -1025,14 +1025,18 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
       const lookup = this.#findLocalSessionLog(session);
       const discovered = Array.isArray(lookup.files) && lookup.files.length > 0
         ? lookup.files : (lookup.file ? [lookup.file] : []);
-      // ★ CodeRabbit Round 80 (major): member refinement must confirm against the candidate the
-      //   scan ACTUALLY SELECTED when there is one. Re-running discovery could put a step-only
-      //   candidate A first and return an empty member set, deleting a redo record whose
-      //   selected candidate B still holds unfolded content (middle tool calls skipped by the
-      //   toolShare budget while the tail body was folded). Try the selected file first; it
-      //   still has to pass every completeness check below, otherwise the normal order applies.
+      // ★ CodeRabbit Round 80 (major) + Round 81 (major): member refinement must confirm
+      //   against the candidate the scan ACTUALLY SELECTED, and ONLY that candidate. Re-running
+      //   discovery could put a step-only candidate A first and return an empty member set,
+      //   deleting a redo record whose selected candidate B still holds unfolded content
+      //   (middle tool calls skipped by the toolShare budget while the tail body was folded).
+      //   And if the selected B is itself incomplete (e.g. a missing middle seq fails the
+      //   continuity check below), falling back to A's empty set would STILL delete the record
+      //   that B's folded content disproves - so with a preferFile that cannot confirm, report
+      //   unconfirmable (null) and keep the coordinate responsibility. Only the empty-input
+      //   settle paths (no selected candidate) scan the full candidate list.
       const candidates = typeof preferFile === "string" && preferFile !== ""
-        ? [preferFile, ...discovered.filter((f) => f !== preferFile)]
+        ? [preferFile]
         : discovered;
       for (const file of candidates) {
         // ★ CodeRabbit Round 72 (minor 4): one round can refine MANY membersUnconfirmed records -
