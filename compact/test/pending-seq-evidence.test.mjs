@@ -537,3 +537,28 @@ tests["Round 76 minor 3：收窄写回把完整段覆盖的成员记入 foldedSe
   t.ok(Array.isArray(head.foldedSeqs) && head.foldedSeqs.includes(100), "完整段覆盖的成员 100 记入排除证据");
   t.ok(!head.foldedSeqs?.includes(10), "截断段成员 10 归 redoRanges，不入排除集");
 };
+
+tests["Round 78 major 2：切割 redo 区间时 foldedSeqs 只保留在片段范围内"] = (t) => {
+  // 旧 redo [1,100] foldedSeqs [30]：完整段 [1,60] 扣减后只剩右片段 [61,100]，
+  // 越界的 30 不得再进入排除集（否则新截断段重新承担 30 时会被误排除）。
+  const res = applyCloseoutOutcome(
+    { redoRanges: [{ from: 1, end: 100, events: 100, foldedSeqs: [30] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 1, end: 60, events: 60 }], remaining: [] },
+    null, 1000,
+  );
+  const frag = res.redoRanges?.find((r) => Number(r.from) === 61);
+  t.ok(frag !== undefined, "完整段 [1,60] 扣减后保留右片段 [61,100]");
+  t.eq(frag.foldedSeqs, undefined, "越界 foldedSeqs 30 不随片段保留");
+
+  // 截断段 [1,60] 走 cutRedoByCoordinates：带 seqs 的旧 redo [1,100]（seqs [10,50,90]）
+  // 被切成右片段 [61,100]（seqs [90]）；foldedSeqs [30] 越界，必须丢弃。
+  const res2 = applyCloseoutOutcome(
+    { redoRanges: [{ from: 1, end: 100, events: 3, seqs: [10, 50, 90], foldedSeqs: [30] }] },
+    { tier: "chunked", folded: 1, chunks: 1, covered: [{ start: 1, end: 60, events: 60, truncated: true }], remaining: [] },
+    null, 1000,
+  );
+  const right = res2.redoRanges?.find((r) => Number(r.from) === 61);
+  t.ok(right !== undefined, "截断切割保留右片段 [61,100]");
+  t.eq(right.seqs, [90], "右片段保留范围内 seqs");
+  t.eq(right.foldedSeqs, undefined, "越界 foldedSeqs 30 不随右片段保留");
+};

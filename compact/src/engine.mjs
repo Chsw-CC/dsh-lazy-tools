@@ -6298,6 +6298,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
       //   message counts from a span - which would leave a phantom balance (a step coord) that never
       //   settles. Still-unconfirmable records keep their span (round-52 contract) and the marker.
       if (chosenCoversRange && id !== null && Array.isArray(candidate.closeout?.redoRanges)) {
+        // ★ CodeRabbit Round 78 (major 1): the SUCCESS-writeback member confirmation must
+        //   honour the same cross-target body counter-evidence as the empty-input cleanups.
+        //   A step-only candidate A (member set []) beside a content-bearing candidate B
+        //   rejected only for a missing prefix must not delete the unconfirmed redo record:
+        //   the recorded counter-evidence (rangeIncompleteAny/bodyEvidenceAny/sawTailInput or a
+        //   per-target flag of this scan) keeps the record for a later complete-log round.
+        const bodyCounterEvidence = bodyEvidenceAny || rangeIncompleteAny || sawTailInput
+          || sawRangeIncomplete || sawReadError || sawCorrupt;
         const keptRedo = [];
         const parsedCache = new Map();  // ★ Round 72 (minor 4): one parse per candidate for the whole sweep
         for (const r of candidate.closeout.redoRanges) {
@@ -6310,13 +6318,14 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           // ★ CodeRabbit Round 54 (minor): a complete log confirmed NO foldable members in the range -
           //   there is nothing to redo. Drop the record so it can't persist as zero-output dead debt
           //   (otherwise a later pre-selection keeps returning empty-log and the balance never clears).
-          if (members.length === 0) continue;
+          // ★ Round 78 (major 1): only without body counter-evidence.
+          if (members.length === 0) { if (bodyCounterEvidence) keptRedo.push(r); continue; }
           // ★ CodeRabbit Round 57 (major, Finding 2 #3): exclude already-folded coords from the
           //   confirmed members. A prior partial backfill may have folded some members (recorded in
           //   foldedSeqs); re-listing them as redo seqs would re-send / re-deduct folded messages.
           const foldedSet = new Set(Array.isArray(r.foldedSeqs) ? r.foldedSeqs.map(Number) : []);
           const remaining = members.filter((seq) => !foldedSet.has(seq));
-          if (remaining.length === 0) continue;  // every member already folded - nothing left to redo
+          if (remaining.length === 0) { if (bodyCounterEvidence) keptRedo.push(r); continue; }  // every member already folded - nothing left to redo
           r.seqs = remaining;
           r.events = remaining.length;
           delete r.membersUnconfirmed;

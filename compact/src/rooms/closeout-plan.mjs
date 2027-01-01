@@ -889,6 +889,19 @@ function deductRedoRanges(redoRanges, covered) {
     const { seqs: _ignored, ...rest } = r;
     return rest;
   };
+  // ★ CodeRabbit Round 78 (major 2): a shrunk fragment must only carry exclusion evidence
+  //   relevant to its OWN [from, end] - spreading `...r` kept foldedSeqs coords outside the
+  //   fragment, which then leaked into closeoutTargets' ownRedoFolded set and the engine's
+  //   merged exclusion set (a fresh truncation re-taking that coord could stay excluded).
+  //   Mirrors the offline-fold shrunkRedo helper.
+  const shrinkFolded = (r, patch) => {
+    const { foldedSeqs, ...rest } = r;
+    const merged = { ...rest, ...patch };
+    const folded = Array.isArray(foldedSeqs)
+      ? [...new Set(foldedSeqs.map(Number).filter((s) => Number.isFinite(s) && s >= merged.from && s <= merged.end))]
+      : [];
+    return folded.length > 0 ? { ...merged, foldedSeqs: folded } : merged;
+  };
   for (const cut of cuts) {
     const next = [];
     const cutSpan = cut.end - cut.start + 1;
@@ -899,7 +912,7 @@ function deductRedoRanges(redoRanges, covered) {
         const remain = rSeqs.filter((seq) => seq < cut.start || seq > cut.end);
         if (remain.length === rSeqs.length) { next.push(r); continue; }
         if (remain.length === 0) continue;
-        next.push({ ...r, from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain });
+        next.push(shrinkFolded(r, { from: Math.min(...remain), end: Math.max(...remain), events: remain.length, seqs: remain }));
         continue;
       }
       const overlapFrom = Math.max(r.from, cut.start);
@@ -914,9 +927,9 @@ function deductRedoRanges(redoRanges, covered) {
       const remainEvents = Math.max(0, rEvents - coveredEvents);
       if (remainEvents === 0) continue;
       if (overlapFrom === r.from) {
-        next.push({ ...stripSeqs(r), from: overlapTo + 1, events: remainEvents });
+        next.push(shrinkFolded(stripSeqs(r), { from: overlapTo + 1, events: remainEvents }));
       } else if (overlapTo === r.end) {
-        next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: remainEvents });
+        next.push(shrinkFolded(stripSeqs(r), { end: overlapFrom - 1, events: remainEvents }));
       } else {
         const leftSpan = overlapFrom - r.from;
         const rightSpan = r.end - overlapTo;
@@ -924,8 +937,8 @@ function deductRedoRanges(redoRanges, covered) {
           ? Math.min(remainEvents - 1, Math.max(1, Math.round(remainEvents * leftSpan / Math.max(1, leftSpan + rightSpan))))
           : 0;
         const rightEvents = remainEvents - leftEvents;
-        if (leftEvents > 0) next.push({ ...stripSeqs(r), end: overlapFrom - 1, events: leftEvents });
-        if (rightEvents > 0) next.push({ ...stripSeqs(r), from: overlapTo + 1, events: rightEvents });
+        if (leftEvents > 0) next.push(shrinkFolded(stripSeqs(r), { end: overlapFrom - 1, events: leftEvents }));
+        if (rightEvents > 0) next.push(shrinkFolded(stripSeqs(r), { from: overlapTo + 1, events: rightEvents }));
       }
     }
     out = next.filter((r) => r.end >= r.from && (r.events === undefined || r.events > 0));
@@ -983,13 +996,25 @@ function cutRedoByCoordinates(ranges, from, to) {
       // ★ inline 复审（Major，镜像 PR #40 第十五轮）：原范围带精确 seqs 且过滤后为空 ⇒
       //   该碎片没有待重做事件，必须丢弃——比例回退会凭空造出无法清账的假债务。
       if (!(Array.isArray(r.seqs) && seqs !== undefined && seqs.length === 0)) {
-        out.push({ ...r, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}) });
+        // ★ CodeRabbit Round 78 (major 2): keep foldedSeqs to the kept fragment only - a coord
+        //   folded under the old envelope outside [a, from-1] (e.g. old [1,100] foldedSeqs [50]
+        //   cut at [1,60]) must not leak into ownRedoFolded / the merged exclusion set, or a
+        //   fresh truncation re-taking that coord could stay excluded from its redo.
+        const { foldedSeqs: origFolded, ...rBase } = r;
+        const foldedKept = Array.isArray(origFolded)
+          ? [...new Set(origFolded.map(Number).filter((s) => Number.isFinite(s) && s >= a && s <= from - 1))]
+          : [];
+        out.push({ ...rBase, end: from - 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(a, from - 1)), ...(seqs ? { seqs } : {}), ...(foldedKept.length > 0 ? { foldedSeqs: foldedKept } : {}) });
       }
     }
     if (b > to) {
       const seqs = keepSeqs(to + 1, b);
       if (!(Array.isArray(r.seqs) && seqs !== undefined && seqs.length === 0)) {
-        out.push({ ...r, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(to + 1, b)), ...(seqs ? { seqs } : {}) });
+        const { foldedSeqs: origFolded, ...rBase } = r;
+        const foldedKept = Array.isArray(origFolded)
+          ? [...new Set(origFolded.map(Number).filter((s) => Number.isFinite(s) && s >= to + 1 && s <= b))]
+          : [];
+        out.push({ ...rBase, from: to + 1, events: Math.max(1, (Array.isArray(seqs) && seqs.length > 0) ? seqs.length : remainEvents(to + 1, b)), ...(seqs ? { seqs } : {}), ...(foldedKept.length > 0 ? { foldedSeqs: foldedKept } : {}) });
       }
     }
   }

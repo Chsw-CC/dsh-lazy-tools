@@ -92,6 +92,9 @@ test('pwsh classifies only plain single commands into the known formatters', () 
     // ★ CodeRabbit Round 73 (minor 2): the stop-parsing token --% keeps expanding %NAME%
     //   environment variables after it - conservatively unclassifiable.
     'git diff --% %DIFF_ARGS%',
+    // ★ CodeRabbit Round 78 (minor): whitespace INSIDE a quoted token does not split the
+    //   argument - '--color-word= .' is one wrapped abbreviation of --color-words.
+    "git diff '--color-word= .'",
   ]) assert.equal(outputKind('pwsh', { command }), undefined, command)
 })
 
