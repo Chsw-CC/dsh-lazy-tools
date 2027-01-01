@@ -1019,12 +1019,21 @@ export default class ChessCompactionEngine extends BasicCompactionEngine {
    *   foldable members in range (genuinely nothing to redo). Never returns a partial subset: a
    *   candidate with bad frames/lines/read errors can't prove its member set is complete.
    */
-  #pendingFoldSeqsIn(session, from, to, parsedCache = null) {
+  #pendingFoldSeqsIn(session, from, to, parsedCache = null, preferFile = null) {
     try {
       const sid = typeof session?.id === "string" ? session.id : null;
       const lookup = this.#findLocalSessionLog(session);
-      const candidates = Array.isArray(lookup.files) && lookup.files.length > 0
+      const discovered = Array.isArray(lookup.files) && lookup.files.length > 0
         ? lookup.files : (lookup.file ? [lookup.file] : []);
+      // ★ CodeRabbit Round 80 (major): member refinement must confirm against the candidate the
+      //   scan ACTUALLY SELECTED when there is one. Re-running discovery could put a step-only
+      //   candidate A first and return an empty member set, deleting a redo record whose
+      //   selected candidate B still holds unfolded content (middle tool calls skipped by the
+      //   toolShare budget while the tail body was folded). Try the selected file first; it
+      //   still has to pass every completeness check below, otherwise the normal order applies.
+      const candidates = typeof preferFile === "string" && preferFile !== ""
+        ? [preferFile, ...discovered.filter((f) => f !== preferFile)]
+        : discovered;
       for (const file of candidates) {
         // ★ CodeRabbit Round 72 (minor 4): one round can refine MANY membersUnconfirmed records -
         //   parsing the whole candidate log per record is records × log-size of synchronous work
@@ -6328,7 +6337,10 @@ ${constraintsBlock.split("\n").map((l) => `- ${l}`).join("\n")}` });
           const rFrom = Number(r.from);
           const rTo = Number(r.end);
           if (!Number.isFinite(rFrom) || !Number.isFinite(rTo) || rTo < rFrom) { keptRedo.push(r); continue; }
-          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo, parsedCache);
+          // ★ CodeRabbit Round 80 (major): prefer the candidate the scan actually selected
+          //   (logFile) - the successful fold came from IT, and the selected candidate may
+          //   still hold unfolded middle tool messages while a step-only sibling exists.
+          const members = this.#pendingFoldSeqsIn(session, rFrom, rTo, parsedCache, logFile);
           if (members === null) { keptRedo.push(r); continue; }  // still unconfirmable - keep the span + marker
           // ★ CodeRabbit Round 54 (minor): a complete log confirmed NO foldable members in the range -
           //   there is nothing to redo. Drop the record so it can't persist as zero-output dead debt
